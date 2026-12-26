@@ -20,7 +20,7 @@ at the archived qits-runner-javalib); the porting record is kept as it was.
 **Status.** The toolkit half (settings, registration, bearer, session, slot
 ledger, heartbeat, health) and the domain's frame dispatch are ported. Every
 area behind the dispatcher is an interface with a stub that reports
-"not ported" (leases report FAILED with that detail, docker/exec frames answer
+"not ported" (leases report FAILED with that detail, docker frames answer
 FAILED, sign-ins fail). `docs/PORTING.md` is the brief for porting the areas.
 
 ## Layout
@@ -101,18 +101,20 @@ without a project sees the shared files, as before.
 
 ## Replacing the node mirror
 
-A release command reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy
-mirror is stopped only when no release command runs on the node (qits-5199, `internal/nodemirror/hold.go`). This holds for
+A release step reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy
+mirror is stopped only when no release container runs on the node (qits-5199, `internal/nodemirror/hold.go`). This holds for
 a new image or configuration, a reset, and switching the mirror off.
 
-- **The hold:** once the new image is on the node, no new release command starts (`REFUSED`, which qits-release reads as a
-  wait), and no new build of the shared image builder. What runs keeps the old mirror. Workspaces, agents and release
-  containers go on. The runner looks again every 15 seconds.
-- **What counts as running:** read in the release containers, the preparer among them, so it is right after a restart of the
-  runner too. A command that is starting, a running image build lease, and a container that docker says nothing about count.
-- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
-  file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
-  ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.
+The steps run in the step daemon of each release container, which talks to qits-release itself (qits-5338): the runner
+neither starts nor sees them. So it waits for the release containers, not for the steps in them.
+
+- **The hold:** once the new image is on the node, no new build of the shared image builder is made. What runs keeps the old
+  mirror. Workspaces, agents and release containers go on. The runner looks again every 15 seconds.
+- **What counts as running:** a release container that runs, the preparer among them, whether a step runs in it or not; a
+  running image build lease; and a container that docker says nothing about. Read in docker, so it is right after a restart of
+  the runner too.
+- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway, with a warning: a step that reads through it then may
+  fail, and qits-release decides what to do with it.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
 - **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
   the runner does. A restart of the runner begins it anew.

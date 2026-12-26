@@ -5,6 +5,18 @@
 > was written. Its `file:line` references to `qits-system-runner-daemon`'s
 > sources point at the archived repository `archived_qits-system-runner-daemon`,
 > and those to `qits-runner-javalib` (the toolkit) at its archived copy.
+>
+> **The release exec manager is gone (qits-5338).** Release steps run in the
+> step daemon of each release container, which talks to qits-release itself.
+> The runner no longer answers `exec` frames (the dispatcher drops them,
+> unanswered), runs no command in a lease and pushes no `exec-exited`;
+> `internal/leases/execs`, `Leases.Exec`, the `exec/<id>` lane and
+> `wiring.ExecWatchers` are deleted. What leaned on the execs changed with it:
+> a smaller memory limit is applied as asked (qits-release orders resize
+> against steps), a preparer of a changed spec is replaced once its new image
+> is here (qits-release drains it first), and the node mirror's hold waits for
+> the release containers that run. Where this record names those parts it
+> describes the runner before qits-5338.
 
 This is the brief for the agents that port the remaining areas of
 `qits-system-runner-daemon` (Java) into this repository. The session, the
@@ -47,7 +59,7 @@ must carry them.
 - **Frames back** to qits-system go through `env.Session.Send(ctx, frame)`. It
   is always the current session; it answers `runner.ErrNotConnected` while
   disconnected (drop the frame, as the Java does).
-- **Secrets are never logged**: lease spec env values, exec env, sign-in codes,
+- **Secrets are never logged**: lease spec env values, sign-in codes,
   tokens, client secrets, the registration token, the bearer. Log through
   `env.Logger("<area>")`; the handler redacts secret-named attributes and
   secret-shaped text, but you still never pass a secret to it. Use
@@ -64,9 +76,7 @@ must carry them.
   deadline that passed has words. Java: `DockerSilence`.
 - **Slow docker calls are logged for you** (qits-4386): `runner.SlowDockerCalls`
   watches the runner's child processes and logs `system-runner's docker <verb>
-  took N s` for every docker call over 5 s, verb only. A long-lived call that
-  is not slow work (an exec watcher) must be excluded: see the leases section
-  of "Changes since fb7405e".
+  took N s` for every docker call over 5 s, verb only.
 - **Settings** are parsed already (`env.Settings`, `env.Runner`): the area
   only reads them. Defaults and refusals live in `internal/settings`.
 - **Stub contract until ported**: a not-ported operation returns
@@ -94,12 +104,10 @@ Added since the first brief (source-compatible; qits-4383/4386/4390):
     lanes.WithLogger(log)                      // lanes.New(ctx, opts...)
     settings.Cgroup.Pressure("cpu"|"io"|"memory")    // CgroupSettings.pressure
     dispatch.NetworkLeaver { LeaveNetwork(ctx) }     // optional, on the Edge value
-    wiring.ExecWatchers { Watches(pid int) bool }    // optional, on the Leases value
 
 `Env.Kick(ids...)` asks the dispatcher to converge those leases again from the
 newest estate (all when none), each on its own lane; call it when something a
-lease waited for is done (a pull finished, a shrink may go on). Java:
-`reconvergeSoon`, `retryShrinksSoon`. `Env.Report(force)` asks for an
+lease waited for is done (a pull finished). Java: `reconvergeSoon`. `Env.Report(force)` asks for an
 inventory. Neither blocks.
 
 Names (container, helper, state volume, node objects `qits-system-runner-<purpose>-<id8>`,
@@ -117,7 +125,6 @@ has work.
 | Lane                | Jobs (in order)                                                                 |
 |---------------------|---------------------------------------------------------------------------------|
 | `lease/<id>`        | `Leases.Converge(entry, ack.SlotImages)` or `Leases.Remove(id)`, coalesced: while one runs, any number of new estates leave one pending job, which converges to the *newest* entry |
-| `exec/<id>`         | `Leases.Exec(request)` per exec frame, in arrival order                          |
 | `node/converge`     | `Leases.OnAck(ack)` per Ack; per estate: `Leases.Estate(e)`, `Housekeeping.Reconcile(listed)`, `Housekeeping.HostCleanup(e.HostCleanup)`, then it feeds the lanes below |
 | `node/work-volumes` | `Leases.HoldWorkVolumes(e)`, coalesced                                           |
 | `node/purge`        | `Housekeeping.Purge(e)`, once every `lease/<id>` of that estate (and work-volumes) has drained, and only if that estate is still the newest |
@@ -132,7 +139,7 @@ has work.
 
 Rules every area must keep:
 
-1. **Converge/Remove/Exec are per lease.** They may be slow (a 47 s volume
+1. **Converge/Remove are per lease.** They may be slow (a 47 s volume
    create, a 10 min pull) because they only hold that lease's lane. They must
    not take a lock that another lease's Converge also takes for the length of a
    docker call. Shared per-node state (pull room, image digests, the applied
@@ -152,7 +159,7 @@ Rules every area must keep:
 5. **ctx ends** at process exit or decommission: return promptly.
 6. **Decommission**: `Dispatcher.OnDecommission` calls `SignIns.StopAll`,
    closes every lane, then `Leases.StopAll`, and last (deferred, so also after
-   a failure) `LeaveNetwork` when the edge implements `dispatch.NetworkLeaver`. Docker/exec frames after it are
+   a failure) `LeaveNetwork` when the edge implements `dispatch.NetworkLeaver`. Docker frames after it are
    REFUSED by the dispatcher.
 
 The test `TestEachLeaseConvergesIndependently` (`internal/dispatch`) pins rules
@@ -194,7 +201,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | `healthCheck`                 | the registry: docker, nodeInventory, `SignIns.Checks()` (login), session, `BuildPlane.Checks()` (buildkit), `Edge.Checks()` (network, resolvers), `NodeMirror.Checks()` (nodeMirror); each under docker deadline x 3 |
 | `signIn`/`signInCode`/`signInCancel` | `SignIns` on the `signin` lane; a `signIn` with `renew` signs claude in although it is logged in (qits-4997) |
 | `docker`                      | `Housekeeping.Docker` -> one `docker-result`                              |
-| `exec`                        | `Leases.Exec` -> one `exec-result`; after CANCEL, `Kick(lease)`            |
+| `exec` (qits-system before qits-5338) | nothing: logged at DEBUG and dropped, unanswered, as any frame the dispatcher does not handle |
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
 | `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): another version is pulled while the runner still serves; once the pull worked it sends `upgradeReady{version}` and drains the ledger. Its own version calls a pending rollover off and serves again (qits-4786) |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
@@ -216,9 +223,9 @@ constructor to replace is in `internal/wiring/wiring.go`.
 | Java | Go file |
 |---|---|
 | SlotPolicy (+SlotPolicyGoldenTest) | slotpolicy.go |
-| LeaseLauncher (converge, memory changes, shrinks) | launcher.go |
+| LeaseLauncher (converge, memory changes) | launcher.go |
 | LeaseContainers (Seen listing) | containers.go |
-| LeaseExecs | execs.go |
+| LeaseExecs | — (removed, qits-5338) |
 | LeaseNetwork | network.go |
 | TargetVolumes | volumes.go |
 | ExternalVolumes (parsing done: `settings.ExternalVolumes`) | volumes.go |
@@ -239,7 +246,6 @@ constructor to replace is in `internal/wiring/wiring.go`.
         Remove(ctx, id runner.LeaseID) Outcome
         Warm(ctx, images []string)
         Look(ctx) (Look, error)
-        Exec(ctx, request protocol.Exec) protocol.ExecResult
         StopAll(ctx)
         Teardown() []runner.TeardownItem
         Passes() []runner.HousekeepingPass
@@ -252,14 +258,13 @@ Constructor: `newLeases(env, edge.Edge, facts.Facts)` (resolvers from edge,
 cgroup memory from facts).
 
 Checklist: [ ] SlotPolicy plan from the Ack, golden test ported
-[ ] create/start/recreate on specHash; memory change by memoryGeneration;
-shrink held while execs run [ ] spec, adopt and imageBuild arrive as decoded
+[ ] create/start/recreate on specHash; memory change by memoryGeneration,
+a smaller one applied as asked (qits-5338) [ ] spec, adopt and imageBuild arrive as decoded
 protocol values: never log spec env [ ] node volumes (owned + nodeGit) on Ack
 [ ] work volume per lease, idempotent [ ] pulls bounded by PullRoom, STARTING
 with detail, Kick when done, retryReported per server estate
-[ ] Exec START/STATES/LOG_PAGE/CANCEL, exec-exited via Session.Send
 [ ] Look matches the Java inventory fields [ ] Running/StopAll/Teardown
-[ ] per-lease independence test still green; port LeaseLauncher*, LeaseExecs*,
+[ ] per-lease independence test still green; port LeaseLauncher*,
 LeaseContainers, LeaseNetwork, ImagePulls, PullRoom, ReleaseWork,
 TargetVolumes, UserNamespaceProfile, LegacyAdoption, EstateReconcile tests.
 
@@ -379,7 +384,7 @@ all-false mirror is off; resets by generation), `Checks()` ("nodeMirror"),
 `Teardown()` (containers first, then state and git routing volumes; the
 dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
 Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
-Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release command runs, or after 10 minutes (qits-5199, `hold.go`; README, "Replacing the node mirror").
+Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release container runs, or after 10 minutes (qits-5199, qits-5338, `hold.go`; README, "Replacing the node mirror").
 
 ### facts — `internal/facts`
 
