@@ -14,17 +14,16 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 )
 
-// qits-5199: a healthy mirror is not stopped under a release command.
+// qits-5199: a healthy mirror is not stopped under a release container that
+// runs, as a step in it may read through the mirror (qits-5338).
 
-const e1Runs = "exec e1 runs in lease l1"
+const e1Runs = "release lease l1 runs"
 
-// commands is the leases' answer: what runs, and what was marked.
+// commands is the leases' answer: what runs.
 type commands struct {
 	mu   sync.Mutex
 	busy string
 	look func() // called at each Busy
-	cuts []int  // how many docker calls there were at each Cut
-	f    *fixture
 }
 
 func (c *commands) Busy(context.Context) string {
@@ -37,12 +36,6 @@ func (c *commands) Busy(context.Context) string {
 	return busy
 }
 
-func (c *commands) Cut(context.Context) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cuts = append(c.cuts, len(c.f.fake.Calls()))
-}
-
 func (c *commands) set(busy string) { c.mu.Lock(); c.busy = busy; c.mu.Unlock() }
 
 func (c *commands) looks(fn func()) { c.mu.Lock(); c.look = fn; c.mu.Unlock() }
@@ -53,7 +46,7 @@ func (f *fixture) goOn(d time.Duration) {
 	f.mu.Unlock()
 }
 
-// busy is a node whose healthy mirror runs on() while e1 runs, and whose new images can be pulled.
+// busy is a node whose healthy mirror runs on() while release lease l1 runs, and whose new images can be pulled.
 func busy(t *testing.T) (*fixture, *node, *commands) {
 	t.Helper()
 	f, n := running(t)
@@ -61,7 +54,7 @@ func busy(t *testing.T) (*fixture, *node, *commands) {
 	f.mu.Lock()
 	f.clock = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
 	f.mu.Unlock()
-	c := &commands{busy: e1Runs, f: f}
+	c := &commands{busy: e1Runs}
 	f.a.UseCommands(c)
 	n.mu.Lock()
 	n.images[newImg] = true
@@ -69,13 +62,13 @@ func busy(t *testing.T) (*fixture, *node, *commands) {
 	return f, n, c
 }
 
-// holds is the old mirror running and routed as before, with new release commands refused.
+// holds is the old mirror running and routed as before, with new image builds waiting.
 func (f *fixture) holds(n *node) {
 	f.t.Helper()
 	eq(f.t, f.stamp(on(), gateway), n.runs(), "the old mirror runs")
 	eq(f.t, 0, len(f.fake.CallsOf("stop")), f.fake.Calls())
-	eq(f.t, routing, written(f.t, f.a.Written()), "a running command keeps its mirror")
-	eq(f.t, nodemirror.HoldWaits, f.a.ReleaseWaits())
+	eq(f.t, routing, written(f.t, f.a.Written()), "a running release container keeps its mirror")
+	eq(f.t, nodemirror.HoldWaits, f.a.HoldWaitsNow())
 }
 
 func TestAnIdleNodesMirrorIsReplacedAtOnce(t *testing.T) {
@@ -85,42 +78,39 @@ func TestAnIdleNodesMirrorIsReplacedAtOnce(t *testing.T) {
 	f.on(bumped())
 
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, "", f.a.ReleaseWaits())
-	eq(t, 0, len(c.cuts))
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
-func TestABusyNodesMirrorIsReplacedOnceItsCommandsEnded(t *testing.T) {
+func TestABusyNodesMirrorIsReplacedOnceItsReleaseContainersEnded(t *testing.T) {
 	f, n, c := busy(t)
 	for range 4 {
 		f.on(bumped())
 		f.holds(n)
 		f.goOn(15 * time.Second)
 	}
-	eq(t, 1, f.logged("no release command starts for 10 min at most, while "+e1Runs), f.logs.all())
+	eq(t, 1, f.logged("is to be replaced once no release container runs, in 10 min at most; now "+e1Runs), f.logs.all())
 
 	c.set("")
 	f.on(bumped())
 
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, "", f.a.ReleaseWaits())
-	eq(t, 0, len(c.cuts), "nothing is marked")
-	eq(t, 1, f.logged("stops its node mirror after 1m0s: no release command runs any more"), f.logs.all())
+	eq(t, "", f.a.HoldWaitsNow())
+	eq(t, 1, f.logged("stops its node mirror after 1m0s: no release container runs any more"), f.logs.all())
 }
 
-// The hold is on before the look: a command that asks later is refused, and
-// one that asked before is seen by the look (execs' own test).
+// The hold is on before the look: an image build that asks later waits.
 func TestTheHoldIsOnBeforeItIsAskedWhatRuns(t *testing.T) {
 	f, _, c := busy(t)
 	said := ""
-	c.looks(func() { said = f.a.ReleaseWaits() })
+	c.looks(func() { said = f.a.HoldWaitsNow() })
 
 	f.on(bumped())
 
 	eq(t, nodemirror.HoldWaits, said)
 }
 
-func TestAtTheLimitWhatRunsIsMarkedAndTheMirrorReplaced(t *testing.T) {
-	f, n, c := busy(t)
+func TestAtTheLimitTheMirrorIsReplacedAlthoughReleaseContainersRun(t *testing.T) {
+	f, n, _ := busy(t)
 	f.on(bumped())
 	f.goOn(nodemirror.HoldMax - time.Second)
 	f.on(bumped())
@@ -130,16 +120,15 @@ func TestAtTheLimitWhatRunsIsMarkedAndTheMirrorReplaced(t *testing.T) {
 	f.on(bumped())
 
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, "", f.a.ReleaseWaits())
-	eq(t, 1, len(c.cuts))
+	eq(t, "", f.a.HoldWaitsNow())
 	calls := f.fake.Calls()
 	stop := indexOf(calls, is("stop", "-t", "10", mirrorName))
-	truth(t, indexOf(calls, emptied) < c.cuts[0] && c.cuts[0] <= stop, "unrouted, marked, stopped", c.cuts, calls)
-	eq(t, 1, f.logged("stops its node mirror after 10m0s although "+e1Runs), f.logs.all())
+	truth(t, indexOf(calls, emptied) < stop, "unrouted, then stopped", calls)
+	eq(t, 1, f.logged("stops its node mirror after 10m0s although "+e1Runs+": a release step that reads through it now may fail"), f.logs.all())
 }
 
 func TestAMirrorThatIsNotHealthyIsReplacedAtOnceEvenDuringAHold(t *testing.T) {
-	f, n, c := busy(t)
+	f, n, _ := busy(t)
 	f.on(bumped())
 	f.holds(n)
 	n.set("exited")
@@ -147,8 +136,7 @@ func TestAMirrorThatIsNotHealthyIsReplacedAtOnceEvenDuringAHold(t *testing.T) {
 	f.on(bumped())
 
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, "", f.a.ReleaseWaits())
-	eq(t, 0, len(c.cuts))
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
 func TestTheFirstMirrorIsMadeAtOnce(t *testing.T) {
@@ -160,7 +148,7 @@ func TestTheFirstMirrorIsMadeAtOnce(t *testing.T) {
 	f.on(bumped())
 
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
 func TestAWantedImageThatChangesBackEndsTheHold(t *testing.T) {
@@ -222,11 +210,11 @@ func TestADockerThatIsSilentKeepsTheHoldForItsTimeOnly(t *testing.T) {
 	})
 	f.goOn(5 * time.Minute)
 	f.on(bumped())
-	eq(t, nodemirror.HoldWaits, f.a.ReleaseWaits())
+	eq(t, nodemirror.HoldWaits, f.a.HoldWaitsNow())
 	f.goOn(6 * time.Minute)
-	eq(t, "", f.a.ReleaseWaits(), "over by the clock, before any pass")
+	eq(t, "", f.a.HoldWaitsNow(), "over by the clock, before any pass")
 	f.on(bumped())
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 	silent = false
 	f.on(bumped())
 	f.holds(n)
@@ -239,9 +227,9 @@ func TestAPassThatHangsEndsItsHoldByTheClock(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); f.on(bumped()) }()
 	<-in
-	eq(t, nodemirror.HoldWaits, f.a.ReleaseWaits())
+	eq(t, nodemirror.HoldWaits, f.a.HoldWaitsNow())
 	f.goOn(nodemirror.HoldMax + nodemirror.HoldGrace)
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 	close(out)
 	<-done
 }
@@ -257,8 +245,8 @@ func TestAPanicLeavesNoHoldOn(t *testing.T) {
 	f.untouched(n)
 }
 
-func TestAMirrorWhoseRoutingCannotBeWithdrawnIsNotMarkedForAndHoldsForItsTimeOnly(t *testing.T) {
-	f, n, c := busy(t)
+func TestAMirrorWhoseRoutingCannotBeWithdrawnHoldsForItsTimeOnly(t *testing.T) {
+	f, n, _ := busy(t)
 	f.on(bumped())
 	f.goOn(nodemirror.HoldMax)
 	broken := true
@@ -266,19 +254,18 @@ func TestAMirrorWhoseRoutingCannotBeWithdrawnIsNotMarkedForAndHoldsForItsTimeOnl
 		return fakedocker.Answer{Code: 1, Err: "no space left on device"}, broken && emptied(args)
 	})
 	f.on(bumped())
-	eq(t, f.stamp(on(), gateway), n.runs())
-	eq(t, 0, len(c.cuts), "the mirror was not stopped")
+	eq(t, f.stamp(on(), gateway), n.runs(), "the mirror was not stopped")
+	eq(t, 0, len(f.fake.CallsOf("stop")), f.fake.Calls())
 	f.goOn(nodemirror.HoldGrace)
 	f.on(bumped())
-	eq(t, "", f.a.ReleaseWaits(), "commands go on")
+	eq(t, "", f.a.HoldWaitsNow(), "image builds go on")
 
 	broken = false
 	f.on(bumped())
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-	eq(t, 1, len(c.cuts))
 }
 
-func TestAResetWaitsForTheCommandsToo(t *testing.T) {
+func TestAResetWaitsForTheReleaseContainersToo(t *testing.T) {
 	f, n, c := busy(t)
 	f.fake.Volume(stateVol, map[string]string{"qits.system.runner.mirror": "state"})
 	cfg := on()
@@ -292,40 +279,38 @@ func TestAResetWaitsForTheCommandsToo(t *testing.T) {
 	c.set("")
 	f.converge(&cfg, resets(1, 0, 0))
 	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
-func TestAResetAtTheLimitMarksWhatRuns(t *testing.T) {
-	f, _, c := busy(t)
+func TestAResetAtTheLimitGoesOn(t *testing.T) {
+	f, _, _ := busy(t)
 	cfg := on()
 	f.converge(&cfg, resets(1, 0, 0))
 	f.goOn(nodemirror.HoldMax)
 	f.converge(&cfg, resets(1, 0, 0))
 	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, 1, len(c.cuts))
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
-func TestOffWaitsForTheCommandsToo(t *testing.T) {
+func TestOffWaitsForTheReleaseContainersToo(t *testing.T) {
 	f, n, c := busy(t)
 	f.on(off())
 	eq(t, f.stamp(on(), gateway), n.runs())
-	eq(t, nodemirror.HoldWaits, f.a.ReleaseWaits())
+	eq(t, nodemirror.HoldWaits, f.a.HoldWaitsNow())
 	eq(t, "", written(t, f.a.Written()), "the workspaces clone from githost already")
 	c.set("")
 	f.on(off())
 	eq(t, "", n.runs())
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
-func TestOffAtTheLimitMarksWhatRuns(t *testing.T) {
-	f, n, c := busy(t)
+func TestOffAtTheLimitGoesOn(t *testing.T) {
+	f, n, _ := busy(t)
 	f.on(off())
 	f.goOn(nodemirror.HoldMax)
 	f.on(off())
 	eq(t, "", n.runs())
-	eq(t, 1, len(c.cuts))
-	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "", f.a.HoldWaitsNow())
 }
 
 func TestDuringAHoldAnImageBuildWaitsAndNoOtherLease(t *testing.T) {
@@ -351,7 +336,7 @@ func TestTheCheckSaysWhatTheMirrorsEndWaitsFor(t *testing.T) {
 	f.on(m)
 	r := f.check(&m)
 	truth(t, r.OK)
-	truth(t, strings.Contains(r.Detail, "no release command starts while "+e1Runs), r.Detail)
+	truth(t, strings.Contains(r.Detail, "no image build is made while "+e1Runs), r.Detail)
 	eq(t, any(map[string]any{"since": "2026-12-24T18:00:00Z", "waits": e1Runs}), r.Data["hold"])
 	c.set("")
 	f.on(m)

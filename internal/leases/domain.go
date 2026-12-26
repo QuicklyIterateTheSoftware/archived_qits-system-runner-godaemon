@@ -16,7 +16,6 @@ import (
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
@@ -25,11 +24,8 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
-// ShrinkRetryEvery is how often every held shrink is tried again, the Java look's tick.
-const ShrinkRetryEvery = 15 * time.Second
-
 // Domain is the leases area: the lease-related half of the Java
-// SystemRunnerDomain over LeaseLauncher, LeaseExecs, ImagePulls, PullRoom,
+// SystemRunnerDomain over LeaseLauncher, ImagePulls, PullRoom,
 // LeaseImagesPass, ReleaseWork, TargetVolumes and LeaseContainers.
 //
 // Its shared state (the latest Ack and estate, the image digests, the warned
@@ -48,7 +44,6 @@ type Domain struct {
 	pulls       *pulls.Pulls
 	room        *pulls.Room
 	images      *pulls.ImagesPass
-	execs       *execs.Execs
 	launcher    *Launcher
 	deps        Deps
 	own         *ownImage
@@ -75,7 +70,6 @@ type Domain struct {
 	staleWarned  map[string]bool
 	offWarned    map[string]bool
 	ciCachesGone bool
-	quick        map[string]bool
 }
 
 var _ Leases = (*Domain)(nil)
@@ -86,12 +80,8 @@ type Seams struct {
 	Room *pulls.Room
 	// Pulls configures the pulls (Settled and Log are always the domain's).
 	Pulls pulls.Config
-	// Execs adjusts the execs' deps before they are made.
-	Execs func(*execs.Deps)
 	// UserNamespaces is the image builders' profile; nil is the one under the state directory.
 	UserNamespaces *slots.UserNamespaceProfile
-	// NoTicker leaves the shrink retry ticker off.
-	NoTicker bool
 }
 
 // New is the leases area over env, with the other areas' ports in deps.
@@ -107,7 +97,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	}
 	d := &Domain{env: env, log: log, targetID: targetID, names: names.New(targetID), deps: deps, network: network,
 		unnameable: map[string]bool{}, digests: map[string]*string{}, undigested: map[string]time.Time{},
-		staleWarned: map[string]bool{}, offWarned: map[string]bool{}, quick: map[string]bool{}}
+		staleWarned: map[string]bool{}, offWarned: map[string]bool{}}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.own = &ownImage{docker: env.Docker, self: selfContainer}
 	d.volumes = volumes.New(targetID, env.Runner.Volumes)
@@ -130,21 +120,14 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	if userns == nil {
 		userns = slots.NewUserNamespaceProfile(env.Settings.StateDir)
 	}
-	ed := execs.Deps{Docker: env.Docker, Names: d.names, Containers: d.containers, Entry: d.entryOf,
-		Bound: d.holdsReleaseWork, NodeArtifacts: d.artifacts, Policy: policyOf, MirrorWaits: d.mirrorWaits,
-		BuilderRegistries: d.builderRegistries, Exited: d.exited, Log: log, Now: env.Clock}
-	if seams.Execs != nil {
-		seams.Execs(&ed)
-	}
-	d.execs = execs.New(ed)
 	d.launcher = &Launcher{targetID: targetID, docker: env.Docker, names: d.names, volumes: d.volumes,
 		containers: d.containers, pulls: d.pulls, network: network, releaseWork: d.releaseWork, userns: userns,
 		sessions: newProjectSessions(env.Docker, d.names, d.volumes, volumes.NewHelpers(targetID, env.Docker, log),
 			d.containers.Deadline),
-		deps: deps, shrink: d.execs, probeImage: d.probeImage, now: env.Clock, log: log, quick: d.quickRetry,
-		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
-		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]string{}, kept: map[string]keptPreparer{},
+		deps: deps, probeImage: d.probeImage, now: env.Clock, log: log,
+		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{},
+		silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
+		found: map[string]foundContainer{}, replacing: map[string]string{}, kept: map[string]bool{},
 		waitsSince: map[string]time.Time{}}
 	d.launcher.heldKey = d.holdsWorkKey
 	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
@@ -160,10 +143,6 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		d.launcher.marks = statefile.In(env.Settings.StateDir, ReplacingFile)
 		d.launcher.loadReplacing()
 	}
-	if !seams.NoTicker {
-		d.wg.Add(1)
-		go d.tick()
-	}
 	return d, nil
 }
 
@@ -176,38 +155,6 @@ func (d *Domain) ReleaseWork() *volumes.ReleaseWork { return d.releaseWork }
 
 // Volumes is the target's volume names (housekeeping: which volumes a purge may remove).
 func (d *Domain) Volumes() *volumes.Volumes { return d.volumes }
-
-func policyOf(entry protocol.LeaseEntry) (names.NodeArtifacts, bool) {
-	p := slots.For(entry)
-	if p == nil {
-		return names.ArtifactsSpec, false
-	}
-	return p.NodeArtifacts, p.ImageBuilder(entry.Spec)
-}
-
-func (d *Domain) artifacts(kind names.NodeArtifacts) map[string]string {
-	if d.deps.Mirror == nil {
-		return nil
-	}
-	return d.deps.Mirror.Artifacts(kind)
-}
-
-func (d *Domain) mirrorWaits() *string {
-	if d.deps.Mirror == nil {
-		return nil
-	}
-	if why := d.deps.Mirror.ReleaseWaits(); why != "" {
-		return &why
-	}
-	return nil
-}
-
-func (d *Domain) builderRegistries() string {
-	if d.deps.BuildPlane == nil {
-		return ""
-	}
-	return d.deps.BuildPlane.RegistryToml()
-}
 
 func (d *Domain) probeImage() string {
 	d.mu.Lock()
@@ -247,18 +194,6 @@ func (d *Domain) entryOf(leaseID string) (protocol.LeaseEntry, bool) {
 		}
 	}
 	return protocol.LeaseEntry{}, false
-}
-
-// holdsReleaseWork reports whether the latest estate holds workKey's volume
-// on this target, bound into the release work volume, purges none of it, and
-// its directory is made (qits-3601): a preparer command works only there.
-func (d *Domain) holdsReleaseWork(workKey string) bool {
-	e := d.latest()
-	if e == nil || !d.releaseWork.Active() || !slices.Contains(e.WorkVolumes, workKey) || !d.releaseWork.Made(workKey) {
-		return false
-	}
-	volume, err := d.volumes.Work(workKey)
-	return err == nil && !slices.Contains(e.Purges, volume)
 }
 
 // holdsWorkKey reports whether the latest estate holds key's work volume and purges none of it.
@@ -394,18 +329,16 @@ func (d *Domain) prePull(ctx context.Context, kept *protocol.Estate) {
 }
 
 // Estate is the estate's node-level part, before any lease is converged:
-// the release work's preparer, what the execs and the launcher keep, and the
+// the release work's preparer, what the launcher keeps, and the
 // reported failed pulls tried again. Java: onEstate, convergeEstate's head.
 func (d *Domain) Estate(_ context.Context, e protocol.Estate) error {
 	running := map[string]bool{}
-	var runningIDs []string
 	listed := map[string]bool{}
 	preparer := false
 	for _, entry := range e.Leases {
 		listed[entry.LeaseID] = true
 		if entry.Desired == protocol.DesiredRunning {
 			running[entry.LeaseID] = true
-			runningIDs = append(runningIDs, entry.LeaseID)
 			preparer = preparer || slots.For(entry) == slots.Preparer
 		}
 	}
@@ -418,14 +351,9 @@ func (d *Domain) Estate(_ context.Context, e protocol.Estate) error {
 	}
 	d.mu.Unlock()
 	d.releaseWork.SetActive(preparer)
-	d.execs.Retain(runningIDs)
 	d.launcher.Retain(running)
 	// tried again from the server's estate after its pause, never from a re-convergence
 	d.pulls.RetryReported()
-	// a held shrink is tried again by its lease's convergence, which this estate brings
-	for _, id := range d.launcher.HeldShrinks() {
-		d.launcher.RetryShrink(id)
-	}
 	return nil
 }
 
@@ -543,31 +471,13 @@ func warmImages(images []string) []string {
 	return out
 }
 
-// Exec answers an exec frame on the lease's exec lane.
-func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecResult {
-	result := d.execs.Exec(ctx, request)
-	if request.Op == protocol.ExecCancel {
-		// a cancelled command may let a held memory shrink go on; the dispatcher converges the lease
-		d.launcher.RetryShrink(request.LeaseID)
-	}
-	if request.Op == protocol.ExecLogPage && result.Status == protocol.StatusOK && !result.More && d.launcher.Kept(request.LeaseID) {
-		// a container that waited for its logs to be read may go (qits-5044)
-		time.AfterFunc(execs.LogSettle, func() {
-			if !d.closed.Load() && d.env.Kick != nil {
-				d.env.Kick(runner.LeaseID(request.LeaseID))
-			}
-		})
-	}
-	return result
-}
-
-// Busy is why the node mirror may still be read through (qits-5199): a release
-// command that starts or runs, or a build of the shared builder; "" when there
-// is none. What docker does not say counts as running.
+// Busy is why the node mirror may still be read through (qits-5199): a
+// release container that runs, as its step daemon may run a step that reads
+// through it now (qits-5338), or a build of the shared builder; "" when there
+// is none. The runner does not see the steps themselves, so a release
+// container counts while it runs, whether a step runs in it or not. What
+// docker does not say counts as running.
 func (d *Domain) Busy(ctx context.Context) string {
-	if d.execs.Starting() {
-		return "a command starts"
-	}
 	seen, err := d.containers.List(ctx)
 	if err != nil {
 		return err.Error()
@@ -580,38 +490,10 @@ func (d *Domain) Busy(ctx context.Context) string {
 		case protocol.SlotImageBuild:
 			return "image build " + s.LeaseID + " runs"
 		case protocol.SlotRelease, "":
-			ids, err := d.execs.Running(ctx, s.ID, false)
-			if len(ids) > 0 {
-				return "exec " + ids[0] + " runs in lease " + s.LeaseID
-			}
-			if err != nil {
-				return "it is not known what runs in lease " + s.LeaseID + ": " + err.Error()
-			}
+			return "release lease " + s.LeaseID + " runs"
 		}
 	}
 	return ""
-}
-
-// Cut marks every release command that runs now: the node mirror is stopped
-// under it, so its failure says nothing of it (execs.CutDetail).
-func (d *Domain) Cut(ctx context.Context) {
-	seen, err := d.containers.List(ctx)
-	if err != nil {
-		d.log.Warn("system-runner could not mark the commands its node mirror is stopped under: " + err.Error())
-		return
-	}
-	for _, s := range seen {
-		if t := d.typeOf(s); !s.Running() || t != protocol.SlotRelease && t != "" {
-			continue
-		}
-		ids, err := d.execs.Running(ctx, s.ID, true)
-		if len(ids) > 0 {
-			d.log.Warn(fmt.Sprintf("system-runner stops its node mirror under exec %s of lease %s", strings.Join(ids, ", "), s.LeaseID))
-		}
-		if err != nil {
-			d.log.Warn(fmt.Sprintf("system-runner may not have marked the commands of lease %s, under which it stops its node mirror: %s", s.LeaseID, err))
-		}
-	}
 }
 
 // typeOf is seen's slot type: the estate's when docker did not say it, "" when neither does.
@@ -621,79 +503,6 @@ func (d *Domain) typeOf(seen containers.Seen) protocol.SlotType {
 		return entry.SlotType
 	}
 	return protocol.SlotType(seen.SlotType)
-}
-
-// exited pushes an exec-exited frame when a started command finishes; dropped
-// while offline. A memory shrink that waited for the command is tried again,
-// and a preparer that is to be replaced once nothing runs in it (qits-4734).
-func (d *Domain) exited(leaseID string, report protocol.ExecReport) {
-	if d.closed.Load() {
-		return
-	}
-	if d.env.Session != nil {
-		ctx, cancel := context.WithTimeout(d.ctx, 10*time.Second)
-		if err := d.env.Session.Send(ctx, protocol.ExecExited{LeaseID: leaseID, Report: report}); err != nil &&
-			!errors.Is(err, runner.ErrNotConnected) {
-			d.log.Debug("system-runner could not push exec-exited: " + err.Error())
-		}
-		cancel()
-	}
-	// a held shrink, and a preparer to be replaced once nothing runs in it (qits-4734), are tried again
-	retry := d.launcher.RetryShrink(leaseID)
-	if (retry || d.launcher.Kept(leaseID)) && d.env.Kick != nil {
-		d.env.Kick(runner.LeaseID(leaseID))
-	}
-}
-
-// quickRetry tries a shrink that was just held again within seconds (qits-4348).
-func (d *Domain) quickRetry(leaseID string) {
-	d.mu.Lock()
-	if d.quick[leaseID] || d.closed.Load() {
-		d.mu.Unlock()
-		return
-	}
-	d.quick[leaseID] = true
-	d.mu.Unlock()
-	time.AfterFunc(ShrinkRetryQuick, func() {
-		d.mu.Lock()
-		delete(d.quick, leaseID)
-		d.mu.Unlock()
-		if !d.closed.Load() && d.launcher.RetryShrink(leaseID) && d.env.Kick != nil {
-			d.env.Kick(runner.LeaseID(leaseID))
-		}
-	})
-}
-
-// tick tries every held shrink, and every container to be replaced, again
-// every ShrinkRetryEvery, as the Java look does.
-func (d *Domain) tick() {
-	defer d.wg.Done()
-	t := time.NewTicker(ShrinkRetryEvery)
-	defer t.Stop()
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case <-t.C:
-			d.RetryShrinks()
-		}
-	}
-}
-
-// RetryShrinks asks every lease whose smaller memory or new container waits to try it again.
-func (d *Domain) RetryShrinks() {
-	var ids []runner.LeaseID
-	for _, id := range d.launcher.HeldShrinks() {
-		if d.launcher.RetryShrink(id) {
-			ids = append(ids, runner.LeaseID(id))
-		}
-	}
-	for _, id := range d.launcher.KeptBusy() {
-		ids = append(ids, runner.LeaseID(id))
-	}
-	if len(ids) > 0 && d.env.Kick != nil {
-		d.env.Kick(ids...)
-	}
 }
 
 // StopAll stops every running lease container (decommission). Java: stopOwnWork.
@@ -728,7 +537,6 @@ func (d *Domain) Close() {
 	d.bgMu.Unlock()
 	d.cancel()
 	d.pulls.Close()
-	d.execs.Close()
 	d.wg.Wait()
 }
 

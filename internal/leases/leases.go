@@ -1,8 +1,10 @@
 // Package leases converges the leases qits-system places on the target: their
-// containers, networks, volumes, images and execs.
+// containers, networks, volumes and images. Release steps run in the step
+// daemon of each release container, which talks to qits-release itself
+// (qits-5338): nothing here runs a command in a lease.
 //
 // Java classes this area ports (system-runner/src/main/java/.../systemrunner):
-// SlotPolicy, LeaseLauncher, LeaseContainers, LeaseExecs, LeaseNetwork,
+// SlotPolicy, LeaseLauncher, LeaseContainers, LeaseNetwork,
 // TargetVolumes, ExternalVolumes (parsing already in internal/settings),
 // ImagePulls, PullRoom, UserNamespaceProfile, ReleaseWork, LeaseImagesPass,
 // LegacyAdoption, TargetNames, NodeVolumeRecord (resolution already in
@@ -55,8 +57,8 @@ type Leases interface {
 	// owned and nodeGit) and pre-pulls the slot images. Called on the node lane.
 	OnAck(ctx context.Context, ack protocol.Ack) error
 	// Estate is the estate's node-level part, before any lease is converged:
-	// ReleaseWork.active(preparer running), LeaseExecs.retain(running),
-	// LeaseLauncher.retainAppliedMemory(running), ImagePulls.retryReported.
+	// ReleaseWork.active(preparer running), LeaseLauncher.retainAppliedMemory(running),
+	// ImagePulls.retryReported.
 	Estate(ctx context.Context, e protocol.Estate) error
 	// HoldWorkVolumes makes the estate's workVolumes not yet on the node
 	// (qits-3371), skipping the ones the estate purges. Its own lane: a slow

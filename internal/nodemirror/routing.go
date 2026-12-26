@@ -396,32 +396,6 @@ func (a *Area) publishRelease(values []KV) {
 
 // --- what leases read ------------------------------------------------------------------------
 
-// ReleaseWaitsFor is why a RELEASE command must not start now under cfg
-// (qits-3986): the parts it runs that are not routed yet; "" when none.
-func (a *Area) ReleaseWaitsFor(cfg *protocol.NodeMirror) string {
-	if cfg == nil || !cfg.Any() || Refusal(*cfg) != "" {
-		return ""
-	}
-	a.mu.Lock()
-	arts, git := len(a.leaseArtifacts), a.leaseGit
-	a.mu.Unlock()
-	var parts []string
-	if cfg.Artifacts && arts == 0 {
-		parts = append(parts, "artifacts")
-	}
-	if cfg.Git && git == "" {
-		parts = append(parts, "git")
-	}
-	if cfg.Images && a.ImageCacheGateway(cfg) == "" {
-		parts = append(parts, "image cache")
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "the node mirror does not serve its " + strings.Join(parts, ", ") +
-		" yet; a release command reads through it only, so it waits"
-}
-
 // GitWaitsFor is why a release container that sees the git mirror's objects
 // is not made now (qits-4030); "" while git is routed, off or refused.
 func (a *Area) GitWaitsFor(cfg *protocol.NodeMirror) string {
@@ -464,14 +438,6 @@ func (a *Area) Artifacts(kind names.NodeArtifacts) map[string]string {
 		values[names.NodeGitURL] = a.leaseGit
 	}
 	return values
-}
-
-// ReleaseWaits is the leases port: why a release command waits for the mirror now.
-func (a *Area) ReleaseWaits() string {
-	if a.holding() {
-		return HoldWaits
-	}
-	return a.ReleaseWaitsFor(a.current())
 }
 
 func (a *Area) current() *protocol.NodeMirror {

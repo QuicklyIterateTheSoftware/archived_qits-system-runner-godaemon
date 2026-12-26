@@ -11,7 +11,7 @@ import (
 const area = "leases"
 
 // Stub is the not-yet-ported area: every lease reports FAILED with a detail
-// saying so, every exec is FAILED, nothing on the node is touched.
+// saying so, nothing on the node is touched.
 type Stub struct {
 	env  runner.Env
 	once runner.WarnOnce

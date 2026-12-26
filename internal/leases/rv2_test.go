@@ -4,11 +4,8 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
-
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
 )
 
 // N1a: Go is cut off in a replacement; a Java runner finishes it and ignores the file; Go comes back later.
@@ -56,22 +53,6 @@ func TestRv2AMarkReadDuringAReplacementRemovesNotTheNewContainer(t *testing.T) {
 	next.Converge(context.Background(), workspace(l1, h2), fx.images)
 	if fx.touched("stop", lease(l1)) || fx.touched("rm", lease(l1)) {
 		t.Fatalf("the container the old runner just made was removed: %v", fx.fake.Joined())
-	}
-}
-
-// N5: a preparer nothing can be read of, docker answering an error or timing out in turns.
-func TestRv2APreparerWhoseLooksAlwaysTimeOutIsReplacedSomeDay(t *testing.T) {
-	fx := newFixture(t, withLook(20*time.Millisecond))
-	fx.node.image(releaseImage)
-	fx.fake.Hang("exec", 200*time.Millisecond)
-	fx.oldPreparerRuns()
-	e := protocol.Estate{Leases: []protocol.LeaseEntry{preparer(l1, h2)}}
-	for range 24 {
-		fx.apply(e)
-		fx.clock.add(execs.BackoffMax + time.Second)
-	}
-	if !fx.stopped() {
-		t.Fatal("the old preparer still runs after two hours")
 	}
 }
 

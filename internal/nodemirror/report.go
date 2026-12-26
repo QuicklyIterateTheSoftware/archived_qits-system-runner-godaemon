@@ -53,7 +53,7 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 		}
 	}
 	if hold, ok := data["hold"].(map[string]any); ok {
-		detail += fmt.Sprintf(", to be stopped since %s, no release command starts while %s", hold["since"], hold["waits"])
+		detail += fmt.Sprintf(", to be stopped since %s, no image build is made while %s", hold["since"], hold["waits"])
 	}
 	return runner.CheckResult{OK: true, Detail: detail, Data: data}
 }
@@ -63,7 +63,7 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 // {git, artifacts}: the last probe of each part, reached, unreachable or
 // unknown (timed out). routing is mirror, githost, unreachable, unwritten, or
 // unknown (timed out) while the last git probe timed out and the file names
-// no mirror. While release commands wait for the mirror's end there is hold
+// no mirror. While image builds wait for the mirror's end there is hold
 // {since, waits}: since when, and what for.
 func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]any {
 	seen := a.Mirror(ctx)

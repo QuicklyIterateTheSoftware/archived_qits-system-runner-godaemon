@@ -38,9 +38,9 @@ func TestHousekeepingProtectsTheLeasesAreasKeptImages(t *testing.T) {
 	}
 }
 
-// qits-5199: the mirror and the leases as wired: a new mirror waits for the
-// command that runs in a release container.
-func TestTheMirrorsReplacementWaitsForTheReleaseCommands(t *testing.T) {
+// qits-5199, qits-5338: the mirror and the leases as wired: a new mirror waits
+// for the release container that runs, as a step in it may read through it.
+func TestTheMirrorsReplacementWaitsForTheReleaseContainers(t *testing.T) {
 	const lease = "8273c743-e0bb-4d93-90d4-391aa10d9151"
 	fake := fakedocker.New()
 	fake.Func(func(args []string) (fakedocker.Answer, bool) {
@@ -52,8 +52,6 @@ func TestTheMirrorsReplacementWaitsForTheReleaseCommands(t *testing.T) {
 			out = "0123456789abcdef|running|healthy\n"
 		case args[0] == "inspect":
 			out = "c1|running|0|" + lease + "|RELEASE|h|m|false|null|0|net |1073741824\n"
-		case args[0] == "exec":
-			out = "runs e1\ndone\n"
 		case fakedocker.Key(args) == "network-inspect":
 			out = "127.0.0.1\n"
 		default:
@@ -74,6 +72,6 @@ func TestTheMirrorsReplacementWaitsForTheReleaseCommands(t *testing.T) {
 		ClientID: word("c"), ClientSecret: word("s"), TokenURL: word("https://idp.example"), GithostURL: word("https://githost.example/git"),
 		EventsURL: word("https://events.example"), ProjectsURL: word("https://projects.example")}})
 	if n := len(fake.CallsOf("stop")); n != 0 {
-		t.Fatalf("the mirror was stopped under a command: %v", fake.Calls())
+		t.Fatalf("the mirror was stopped under a release container: %v", fake.Calls())
 	}
 }

@@ -80,7 +80,7 @@ func MountsLabel() string { return identity.DriverNamespace() + MountsLabelSuffi
 // GenerationLabel is qits.system.runner.generation.
 func GenerationLabel() string { return identity.DriverNamespace() + GenerationLabelSuffix }
 
-// Paths and variables shared by the policy, the launcher and the execs.
+// Paths and variables shared by the policy and the launcher.
 const (
 	// WorkspaceTarget is where a lease sees its work volume. Java: SlotPolicy.WORKSPACE_TARGET.
 	WorkspaceTarget = "/workspace"

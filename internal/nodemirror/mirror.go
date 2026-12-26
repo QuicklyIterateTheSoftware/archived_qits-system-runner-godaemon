@@ -39,7 +39,7 @@ import (
 //     `docker run --rm --network <lease network> wget`. A probe that timed out
 //     says nothing about the mirror: while the mirror's own health check says
 //     healthy it is taken as reached (unless the last real answer was a
-//     refusal), so release commands are not refused for it, and the check
+//     refusal), so nothing waits for it, and the check
 //     reports "unknown (timed out)".
 //   - Every helper container (the routing writer, the state opener) gets a
 //     unique per-call name <base>-<6 hex> under the owner label, and one that
@@ -48,11 +48,11 @@ import (
 //   - A replacement's image is on the node before the old mirror is touched
 //     (qits-5049): it is pulled beside the passes, which go on looking at and
 //     routing the old mirror, and one that cannot be had leaves it as it is.
-//   - A healthy mirror is stopped once no release command runs (qits-5199, hold.go).
+//   - A healthy mirror is stopped once no release container runs (qits-5199, hold.go).
 //
 // Converge runs on the node/mirror lane and on the area's own look ticker,
 // one at a time (its own lock, which no lease lane takes). What leases read
-// (Artifacts, GitWaits, GitObjects, ReleaseWaits) takes only a short lock.
+// (Artifacts, GitWaits, GitObjects) takes only a short lock.
 
 const (
 	Mirror           = "mirror"
@@ -1102,11 +1102,6 @@ func (a *Area) createVolume(ctx context.Context, volume, purpose string) bool {
 }
 
 func (a *Area) remove(ctx context.Context) bool {
-	if a.hold.overdue {
-		cut, cancel := context.WithTimeout(ctx, CutWithin)
-		a.commands.Cut(cut)
-		cancel()
-	}
 	argv, err := a.docker.Argv.StopByReference(a.container, 10)
 	if stopped := a.run(ctx, argv, err); !stopped.OK() && !names.Absent(stopped.Detail()) {
 		a.log.Warn("system-runner could not stop its node mirror: " + stopped.Detail())

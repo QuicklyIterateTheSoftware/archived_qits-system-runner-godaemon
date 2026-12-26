@@ -30,8 +30,7 @@ func offlaneWithin(t *testing.T, what string, d time.Duration, fn func()) {
 func offlaneP(s string) *string { return &s }
 
 // A convergence that hangs on a cold pull of the mirror's image holds up no
-// lease: what a lease's create, exec or teardown reads of the mirror answers
-// at once, and the newest Ack's configuration is what they read.
+// lease: what a lease's create or teardown reads of the mirror answers at once.
 func TestASlowMirrorConvergenceBlocksNoLease(t *testing.T) {
 	const image = "registry.example/qits/qits-mirror-node:1"
 	fake := fakedocker.New()
@@ -63,23 +62,10 @@ func TestASlowMirrorConvergenceBlocksNoLease(t *testing.T) {
 	}
 	entry := protocol.LeaseEntry{LeaseID: "l1", Repository: &protocol.LeaseRepository{ProjectID: "p", Name: "r"}}
 	offlaneWithin(t, "Artifacts", time.Second, func() { _ = a.Artifacts(names.ArtifactsLeaseNetwork) })
-	offlaneWithin(t, "ReleaseWaits", time.Second, func() {
-		if a.ReleaseWaits() == "" {
-			t.Error("a release command did not wait for a mirror that serves nothing yet")
-		}
-	})
 	offlaneWithin(t, "GitWaits", time.Second, func() { _ = a.GitWaits(slots.Release, entry) })
 	offlaneWithin(t, "GitObjects", time.Second, func() { _, _ = a.GitObjects(slots.Preparer, entry) })
 	offlaneWithin(t, "the nodeMirror check", time.Second, func() { _ = a.Checks()[0].Run(ctx) })
 	offlaneWithin(t, "Teardown", time.Second, func() { _ = a.Teardown() })
-	// the newest Ack is read at once, though its convergence waits its turn
-	go a.Converge(ctx, protocol.Ack{})
-	time.Sleep(50 * time.Millisecond)
-	offlaneWithin(t, "ReleaseWaits after an Ack that turns the mirror off", time.Second, func() {
-		if why := a.ReleaseWaits(); why != "" {
-			t.Errorf("a mirror the newest Ack turned off still holds release commands: %s", why)
-		}
-	})
 	cancel()
 	select {
 	case <-converged:

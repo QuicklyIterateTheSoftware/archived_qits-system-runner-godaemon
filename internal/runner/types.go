@@ -81,8 +81,8 @@ type Env struct {
 	Now func() time.Time
 	// Kick asks the dispatcher to converge the named leases again from the
 	// newest estate (all of them when none is named), on their own lanes.
-	// An area calls it when something it waited on is done (a pull, a shrink).
-	// Never blocks. Java: reconvergeSoon / retryShrinksSoon.
+	// An area calls it when something it waited on is done (a pull).
+	// Never blocks. Java: reconvergeSoon.
 	Kick func(ids ...LeaseID)
 	// Report asks the dispatcher to send the inventory soon, forced when force.
 	// Never blocks. Java: look(session, force).

@@ -3,19 +3,15 @@ package leases
 import (
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
-
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 )
 
 // EstateReconcileTest's memory cases: a running lease's memory changed in
-// place (qits-3601), the generation the limit is (qits-3983), and the
-// smaller limit held back while processes live (qits-4348).
+// place (qits-3601) and the generation the limit is (qits-3983). A smaller
+// limit is no longer held back while processes live (qits-4348): qits-release
+// shrinks a lease only once its step's exit is in (qits-5338).
 
 const oneG, twoG = int64(1 << 30), int64(2 << 30)
 
@@ -131,208 +127,28 @@ func TestTheInventoryReportsTheMemoryGenerationOnlyOfTheLimitTheRunnerApplied(t 
 	}
 }
 
-func TestASmallerMemoryWaitsForACancelledCommandsProcessesAndIsTriedAgainWithoutAnEstate(t *testing.T) {
+// qits-5338: qits-release orders a lease's memory against its steps, so a
+// smaller limit is applied as asked, at once, and nothing is looked into first.
+func TestASmallerMemoryIsAppliedAsAsked(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
 	fx.converge(granted(l1, "2g", 5))
 	if generation(fx.look()[l1]) != 5 {
 		t.Fatal(fx.look())
 	}
-	fx.node.shrinkLook("left e1 2\nneed 1048576\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	if len(fx.updates()) != 0 {
-		t.Fatal("the limit stays")
-	}
-	r := fx.look()[l1]
-	if *r.MemoryLimitBytes != twoG || generation(r) != 6 {
-		t.Fatalf("reported at the size it has, as the answer to the current entry: %+v", r)
-	}
-	// tried again: each retry the dispatcher's kick brings
-	for i := 0; i < ShrinkWarnAttempt; i++ {
-		fx.d.RetryShrinks()
-		fx.converge(granted(l1, "1g", 6))
-	}
-	kept := strings.Count(fx.logs.String(), "cancelled exec e1 still has 2")
-	if kept != 2 || !strings.Contains(fx.logs.String(), "level=WARN msg=\"system-runner keeps lease") {
-		t.Fatalf("one INFO, one WARN: %s", fx.logs)
-	}
-	// memory in use that cannot be reclaimed holds it as well
-	fx.node.shrinkLook("need " + itoa(oneG+1) + "\ndone\n")
-	fx.d.RetryShrinks()
-	fx.converge(granted(l1, "1g", 6))
-	if len(fx.updates()) != 0 {
-		t.Fatal(fx.updates())
-	}
-	// gone, 32 MiB of headroom left: applied at the next retry, with no estate sent
-	fx.node.shrinkLook("need " + itoa(oneG-execs.ShrinkMargin) + "\ndone\n")
-	fx.d.RetryShrinks()
 	fx.converge(granted(l1, "1g", 6))
 	eq(t, []string{updateTo(oneG)}, fx.updates())
 	if r := fx.look()[l1]; *r.MemoryLimitBytes != oneG || generation(r) != 6 {
 		t.Fatalf("%+v", r)
 	}
+	eq(t, 0, len(fx.fake.CallsOf("exec")))
 }
 
-func TestAConvergenceOfAHeldShrinkWithoutARetryOnlyNotesTheEntry(t *testing.T) {
+// A restarted runner applies a smaller limit at once too: it noted none.
+func TestTheFirstShrinkARestartedRunnerSeesIsAppliedAtOnce(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook("left e1 2\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	looks := len(fx.fake.CallsOf("exec"))
-	fx.converge(granted(l1, "1g", 7))
-	if len(fx.fake.CallsOf("exec")) != looks {
-		t.Fatal("a convergence of a lease whose shrink waits just notes the entry")
-	}
-	if generation(fx.look()[l1]) != 7 {
-		t.Fatal(fx.look())
-	}
-}
-
-func TestAHeldShrinkWaitsForTheCommandThatRunsAndIsThenApplied(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.converge(granted(l1, "2g", 5))
-	fx.node.shrinkLook("left e1 2\ndone\n")
-	fx.converge(granted(l1, "128m", 6))
-	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 6 {
-		t.Fatalf("%+v", r)
-	}
-	before := strings.Count(fx.logs.String(), "level=WARN")
-	fx.node.shrinkLook("runs e2 " + itoa(twoG) + "\nneed 1048576\ndone\n")
-	fx.d.RetryShrinks()
-	fx.converge(granted(l1, "1g", 7))
-	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 7 {
-		t.Fatalf("%+v", r)
-	}
-	for i := 0; i < ShrinkWarnAttempt+1; i++ {
-		fx.d.RetryShrinks()
-		fx.converge(granted(l1, "1g", 7))
-	}
-	if len(fx.updates()) != 0 || strings.Count(fx.logs.String(), "level=WARN") != before {
-		t.Fatalf("the limit stays while e2 runs, unwarned: %v %s", fx.updates(), fx.logs)
-	}
-	fx.node.shrinkLook("need 1048576\ndone\n")
-	fx.d.RetryShrinks()
-	fx.converge(granted(l1, "1g", 7))
-	eq(t, []string{updateTo(oneG)}, fx.updates())
-	if r := fx.look()[l1]; generation(r) != 7 || *r.MemoryLimitBytes != oneG {
-		t.Fatalf("%+v", r)
-	}
-}
-
-func TestAShrinkHeldForAMomentIsTriedAgainWithinSeconds(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.converge(granted(l1, "2g", 5))
-	fx.node.shrinkLook("left e1 2\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	fx.node.shrinkLook("done\n")
-	select {
-	case ids := <-fx.kicks:
-		eq(t, []string{l1}, ids)
-	case <-time.After(ShrinkRetryQuick + 5*time.Second):
-		t.Fatal("no quick retry")
-	}
 	fx.converge(granted(l1, "1g", 6))
 	eq(t, []string{updateTo(oneG)}, fx.updates())
-}
-
-func TestAShrinkThatRunningWorkHoldsForTenMinutesIsWarnedOfOnce(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook("runs e2 " + itoa(twoG) + "\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	for i := 0; i < ShrinkWarnAttempt+1; i++ {
-		fx.d.RetryShrinks()
-		fx.converge(granted(l1, "1g", 6))
-	}
-	if strings.Contains(fx.logs.String(), "level=WARN") {
-		t.Fatal(fx.logs)
-	}
-	fx.clock.add(ShrinkWarnAfter)
-	for i := 0; i < 3; i++ {
-		fx.d.RetryShrinks()
-		fx.converge(granted(l1, "1g", 6))
-	}
-	if n := strings.Count(fx.logs.String(), "level=WARN"); n != 1 || !strings.Contains(fx.logs.String(), "exec e2 started under a larger limit") {
-		t.Fatalf("%d %s", n, fx.logs)
-	}
-}
-
-func TestALookThatHangsHoldsNoOtherLeaseUp(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.node.image(wsImage)
-	fx.fake.Hang("exec", 3*time.Second)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); fx.converge(granted(l1, "1g", 6)) }()
-	await(t, "the look began", func() bool { return len(fx.fake.CallsOf("exec")) > 0 })
-	began := time.Now()
-	if o := fx.converge(workspace(l2, h2)); !o.Running {
-		t.Fatalf("%+v %s", o, detail(o))
-	}
-	if took := time.Since(began); took > 2*time.Second {
-		t.Fatalf("the other lease took %s", took)
-	}
-	wg.Wait()
-}
-
-func TestAnOrdinaryShrinkIsAppliedWhileACommandRuns(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.converge(granted(l1, "2g", 5))
-	fx.node.shrinkLook("runs e2 " + itoa(twoG) + "\nneed 1048576\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	eq(t, []string{updateTo(oneG)}, fx.updates())
-}
-
-func TestTheFirstShrinkARestartedRunnerSeesWaitsForTheCommandThatRuns(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook("runs e2 " + itoa(twoG) + "\nneed 1048576\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	if len(fx.updates()) != 0 || generation(fx.look()[l1]) != 6 {
-		t.Fatal(fx.updates())
-	}
-	fx.node.shrinkLook("done\n")
-	fx.d.RetryShrinks()
-	fx.converge(granted(l1, "1g", 6))
-	eq(t, []string{updateTo(oneG)}, fx.updates())
-}
-
-func TestANewCommandsLargerMemoryIsSetWhileAShrinkWaited(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook("left e1 2\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	fx.converge(granted(l1, "3g", 7))
-	eq(t, []string{updateTo(3 << 30)}, fx.updates())
-	if generation(fx.look()[l1]) != 7 || len(fx.d.launcher.HeldShrinks()) != 0 {
-		t.Fatal(fx.look())
-	}
-}
-
-func TestACancelOrACommandsEndTriesAHeldShrinkAgain(t *testing.T) {
-	fx := newFixture(t)
-	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook("left e1 2\ndone\n")
-	fx.converge(granted(l1, "1g", 6))
-	fx.d.exited(l1, protocol.ExecReport{ExecID: "e1", State: protocol.ExecStateCancelled})
-	select {
-	case ids := <-fx.kicks:
-		eq(t, []string{l1}, ids)
-	case <-time.After(time.Second):
-		t.Fatal("no kick")
-	}
-	fx.session.mu.Lock()
-	frames := len(fx.session.frames)
-	fx.session.mu.Unlock()
-	if frames != 1 {
-		t.Fatal("the exec-exited push")
-	}
-	fx.node.shrinkLook("done\n")
-	fx.converge(granted(l1, "1g", 6))
-	eq(t, []string{updateTo(oneG)}, fx.updates())
-	_ = fakedocker.Safe
+	eq(t, int64(6), generation(fx.look()[l1]))
 }

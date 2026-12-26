@@ -85,7 +85,7 @@ func newNodeMirror(env runner.Env, bp buildplane.BuildPlane, registry nodemirror
 	return nm
 }
 
-// useCommands has the mirror's end wait for the leases' release commands (qits-5199).
+// useCommands has the mirror's end wait for the leases' release containers (qits-5199, qits-5338).
 func useCommands(nm nodemirror.NodeMirror, l leases.Leases) {
 	a, mirror := nm.(*nodemirror.Area)
 	if c, ok := l.(nodemirror.Commands); ok && mirror {

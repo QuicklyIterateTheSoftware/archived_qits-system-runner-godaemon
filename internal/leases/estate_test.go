@@ -206,24 +206,6 @@ func countArg(argv []string, a string) int {
 	return n
 }
 
-func TestAPreparerCommandMayNameOnlyAWorkKeyTheEstateHoldsAndDoesNotPurge(t *testing.T) {
-	// here: no image of the runner's own to make a directory with
-	fx := newFixture(t, withDeps(func(d *Deps) { d.OwnImage = func(context.Context) string { return "" } }))
-	fx.node.image(releaseImage)
-	fx.node.script("volume-inspect+"+work(rr), 0, work(rr)+"|/var/lib/docker/volumes/w/_data/"+rr+"\n", "")
-	fx.node.script("volume-inspect+"+work("rel-plain"), 0, work("rel-plain")+"|\n", "")
-	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{preparer(l1, h1)}, Purges: []string{work("rel-gone")},
-		WorkVolumes: []string{rr, "rel-gone", "bad key", "rel-plain", "rel-unmade"}})
-	if !fx.d.holdsReleaseWork(rr) {
-		t.Fatal(fx.logs)
-	}
-	for _, no := range []string{"rel-gone", "rel-other", "bad key", "rel-plain", "rel-unmade"} {
-		if fx.d.holdsReleaseWork(no) {
-			t.Fatal(no)
-		}
-	}
-}
-
 func TestARequestHeldBeforeTheNodesFirstPreparerIsReachedByIt(t *testing.T) {
 	fx := newFixture(t)
 	fx.apply(protocol.Estate{WorkVolumes: []string{rr, "ws-42"}})
@@ -247,7 +229,7 @@ func TestARequestHeldBeforeTheNodesFirstPreparerIsReachedByIt(t *testing.T) {
 	}
 	fx.node.image(releaseImage)
 	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{preparer(l1, h1)}, WorkVolumes: []string{rr, "ws-42"}})
-	if !fx.d.holdsReleaseWork(rr) {
+	if !fx.d.releaseWork.Active() || !fx.d.releaseWork.Made(rr) {
 		t.Fatal(fx.logs)
 	}
 }
@@ -453,7 +435,6 @@ func TestASlowVolumeCreateOfOneLeaseDelaysNoOtherLease(t *testing.T) {
 	if o := fx.d.Remove(t.Context(), "other"); o.State != protocol.LeaseEnded {
 		t.Fatalf("%+v", o)
 	}
-	fx.d.Exec(t.Context(), protocol.Exec{RequestID: "q1", LeaseID: l2, Op: protocol.ExecStates})
 	if took := time.Since(began); took > 2*time.Second {
 		t.Fatalf("the other leases took %s behind one volume create", took)
 	}

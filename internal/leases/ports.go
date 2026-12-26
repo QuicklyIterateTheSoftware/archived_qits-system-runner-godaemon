@@ -74,8 +74,6 @@ type Mirror interface {
 	GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) string
 	// GitObjects is what of the mirror's git a release container sees (qits-3545): its env and views.
 	GitObjects(policy *slots.Policy, entry protocol.LeaseEntry) (env map[string]string, views []docker.VolumeView)
-	// ReleaseWaits is why a release command waits for the mirror now (qits-3986); "" when it need not.
-	ReleaseWaits() string
 }
 
 // FirstRun writes claude's first-run keys on the credential volume before an

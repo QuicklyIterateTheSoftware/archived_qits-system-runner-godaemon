@@ -16,7 +16,6 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
@@ -72,14 +71,6 @@ type node struct {
 	answers    map[string]fakedocker.Answer
 	seq        int
 	format     string
-	// shrink is what the look before a smaller memory limit answers (execs.Shrink).
-	shrink string
-}
-
-func (n *node) shrinkLook(out string) {
-	n.mu.Lock()
-	n.shrink = out
-	n.mu.Unlock()
 }
 
 func newNode(t *testing.T) *node {
@@ -247,12 +238,6 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 			return noSuch(last), true
 		}
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
-	case "exec":
-		// the shrink's look into a container: nothing runs, nothing holds the memory
-		if n.shrink == "" {
-			return fakedocker.Answer{Out: "need 1048576\ndone\n"}, true
-		}
-		return fakedocker.Answer{Out: n.shrink}, true
 	case "volume-inspect":
 		vols := n.fake.Volumes()
 		if _, ok := vols[last]; !ok {
@@ -497,9 +482,7 @@ func newFixture(t *testing.T, opts ...option) *fixture {
 	}
 	env.Docker.PullDeadline = 20 * time.Second
 	deps := Deps{OwnImage: func(context.Context) string { return "registry.example/qits-system-runner:1" }}
-	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true},
-		NoTicker: true,
-		Execs:    func(d *execs.Deps) { d.WatchRun = nil }}
+	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true}}
 	for _, o := range opts {
 		o(&env, &deps, &seams)
 	}

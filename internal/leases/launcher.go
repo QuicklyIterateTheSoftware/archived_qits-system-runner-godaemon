@@ -15,7 +15,6 @@ import (
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
@@ -24,70 +23,13 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
-const (
-	// ShrinkQuickTries is how many tries of a held shrink follow each other
-	// within seconds; later ones come at the look's 15 s (qits-4348).
-	ShrinkQuickTries = 3
-	// ShrinkWarnAttempt is the attempt at a held shrink that is warned of.
-	ShrinkWarnAttempt = ShrinkQuickTries + 4
-	// ShrinkWarnAfter is how long a shrink may wait for running commands alone before that is warned of too.
-	ShrinkWarnAfter = 10 * time.Minute
-	// ShrinkRetryQuick is the pause before a quick try of a held shrink.
-	ShrinkRetryQuick = 2500 * time.Millisecond
-	// SilentMax is how long docker may leave a lease without a container
-	// unmade, or its container unstarted, while it answers that this is so (qits-4383).
-	SilentMax = 30 * time.Minute
-	// UnreadMax is how long a preparer that cannot be looked into is kept
-	// (qits-4734): nothing can run in one that is broken, so it is then replaced.
-	UnreadMax = 5 * time.Minute
-	// UnansweredMax is how long a kept preparer is kept while docker answers
-	// no look into it at all (qits-4294 second review, N7). The looks get
-	// longer each time one times out, up to execs.LookDeadlineMax, so a docker
-	// that is merely slow answers one long before this and the preparer is
-	// replaced only when nothing runs in it. One that answers no look of two
-	// minutes for an hour cannot start a release step in the preparer either,
-	// and every release request of the node waits for its new image meanwhile.
-	UnansweredMax = time.Hour
-	// UnansweredWarn is when that is warned of, once.
-	UnansweredWarn = 15 * time.Minute
-)
-
-// ShrinkCheck sets a container's smaller memory limit once it may (LeaseExecs, qits-4348).
-type ShrinkCheck interface {
-	Look(ctx context.Context, leaseID, container string, wanted int64, kept, clear bool) execs.Look
-	Set(leaseID string, look execs.Look, set func()) *execs.ShrinkWait
-	// WhenIdle runs act while no command runs in container and none starts,
-	// else answers why not (qits-4734).
-	WhenIdle(ctx context.Context, leaseID, container string, act func()) *execs.ShrinkWait
-}
-
-// keptPreparer is a preparer whose old container keeps running although the
-// estate names another spec (qits-4734), and since when it could not be
-// looked into (zero: it could).
-type keptPreparer struct {
-	unread time.Time
-	// looked is when it was last looked into: the time up to a look docker
-	// did not answer is not counted as unread (qits-4294 review, 13).
-	looked time.Time
-	// silentSince is since when docker has answered no look into it at all,
-	// zero while it answers; warned: that was warned of (qits-4294 second
-	// review, N7).
-	silentSince time.Time
-	warned      bool
-	// busy: its new image is here, and it is kept for its commands alone.
-	busy bool
-}
+// SilentMax is how long docker may leave a lease without a container unmade,
+// or its container unstarted, while it answers that this is so (qits-4383).
+const SilentMax = 30 * time.Minute
 
 type appliedMemory struct {
 	generation int64
 	bytes      int64
-}
-
-type heldShrink struct {
-	since  time.Time
-	tries  int
-	faults int
-	warned bool
 }
 
 type foundContainer struct {
@@ -113,18 +55,13 @@ type Launcher struct {
 	sessions    *projectSessions
 	userns      *slots.UserNamespaceProfile
 	deps        Deps
-	shrink      ShrinkCheck
 	probeImage  func() string
 	now         func() time.Time
 	log         *slog.Logger
-	// quick is told a lease whose shrink was just held and is to be tried again within seconds.
-	quick func(leaseID string)
 
 	mu             sync.Mutex
 	awaitingMirror map[string]bool
 	applied        map[string]appliedMemory
-	held           map[string]heldShrink
-	retry          map[string]bool
 	silentSince    map[string]time.Time
 	unstarted      map[string][]string
 	found          map[string]foundContainer
@@ -132,7 +69,9 @@ type Launcher struct {
 	// the id of the container that goes (qits-4294 second review, N1): a mark
 	// holds for that container alone, never for the one made in its place.
 	replacing map[string]string
-	kept      map[string]keptPreparer
+	// kept is the leases whose old release container runs on until the image
+	// of their new spec is here (qits-4734).
+	kept map[string]bool
 
 	// marks keeps replacing across a restart (qits-4383): a container this
 	// process stopped to replace it, cut off before its removal, is not its
@@ -312,11 +251,9 @@ func (l *Launcher) Retain(running map[string]bool) {
 			l.saveReplacing()
 		}
 	}()
-	for _, m := range []map[string]bool{l.awaitingMirror, l.retry} {
-		for id := range m {
-			if !running[id] {
-				delete(m, id)
-			}
+	for id := range l.awaitingMirror {
+		if !running[id] {
+			delete(l.awaitingMirror, id)
 		}
 	}
 	for id := range l.replacing {
@@ -327,11 +264,6 @@ func (l *Launcher) Retain(running map[string]bool) {
 	for id := range l.applied {
 		if !running[id] {
 			delete(l.applied, id)
-		}
-	}
-	for id := range l.held {
-		if !running[id] {
-			delete(l.held, id)
 		}
 	}
 	for id := range l.silentSince {
@@ -362,26 +294,12 @@ func (l *Launcher) Retain(running map[string]bool) {
 }
 
 // Kept reports whether the lease's old container still runs in the place of
-// a new one (qits-4734): a command's end may let it be replaced.
+// a new one, as the new one's image is not here yet (qits-4734).
 func (l *Launcher) Kept(leaseID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, ok := l.kept[leaseID]
 	return ok
-}
-
-// KeptBusy is the leases of Kept whose new image is here, so that only their
-// commands keep the old container.
-func (l *Launcher) KeptBusy() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []string
-	for id, k := range l.kept {
-		if k.busy {
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 // changes tells the listings that the lease's container is made, started,
@@ -460,55 +378,10 @@ func (l *Launcher) honoursMark(leaseID string, seen containers.Seen, there bool)
 	return false
 }
 
-// HeldShrinks is the leases whose smaller memory limit waits (qits-4348).
-func (l *Launcher) HeldShrinks() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make([]string, 0, len(l.held))
-	for id := range l.held {
-		out = append(out, id)
-	}
-	return out
-}
-
-// QuickShrinks is those of HeldShrinks still tried within seconds.
-func (l *Launcher) QuickShrinks() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []string
-	for id, h := range l.held {
-		if h.tries <= ShrinkQuickTries {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
-// RetryShrink asks the lease's next convergence to try its held shrink again
-// (Java: retryShrinks' lookAgain and settle, which here run on the lease's own
-// lane, so nothing changes its container from outside it). False when no
-// shrink of it waits.
-func (l *Launcher) RetryShrink(leaseID string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, ok := l.held[leaseID]; !ok {
-		return false
-	}
-	l.retry[leaseID] = true
-	return true
-}
-
 func (l *Launcher) setApplied(entry protocol.LeaseEntry, bytes int64) {
 	l.mu.Lock()
 	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: bytes}
-	held, wasHeld := l.held[entry.LeaseID]
-	delete(l.held, entry.LeaseID)
-	delete(l.retry, entry.LeaseID)
 	l.mu.Unlock()
-	if wasHeld {
-		l.log.Info(fmt.Sprintf("system-runner's lease %s has its memory of %s after %d s of waiting",
-			entry.LeaseID, deref(entry.Memory), int64(l.now().Sub(held.since)/time.Second)))
-	}
 }
 
 // removed forgets what was kept of a lease's container that is gone.
@@ -522,8 +395,6 @@ func (l *Launcher) removed(leaseID string) {
 		}
 	}()
 	delete(l.applied, leaseID)
-	delete(l.held, leaseID)
-	delete(l.retry, leaseID)
 	delete(l.unstarted, leaseID)
 	delete(l.found, leaseID)
 	delete(l.replacing, leaseID)
@@ -687,11 +558,11 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		gone = l.stopAndRemove(ctx, driver, name, deadline)
 	}
 	if there && entry.SlotType == protocol.SlotRelease && seen.Running() && !seen.Goes() && !replacing {
-		// commands run in a request's container as in a preparer (qits-5044).
+		// steps run in a request's container as in a preparer (qits-5044).
 		// qits-4734: the old preparer runs on, on this lease's lane alone. Its
 		// new image is asked after, and its memory set, without a turn: it
 		// takes one only around its replacement (qits-4294 second review, N6).
-		switch l.keepsPreparer(ctx, entry, name, func() bool {
+		switch l.keepsPreparer(ctx, entry, func() bool {
 			if !l.inTurn(entry, policy, workVolume) {
 				return false
 			}
@@ -751,29 +622,20 @@ const (
 // for now (qits-4734), else runs replace, which reports false when the lease
 // has no turn and so did nothing. Every release request of the node needs it,
 // so it goes only once the new image is here (gigabytes, minutes on a slow
-// line), no command runs in it and the logs of its commands were read. A
-// pull that fails is tried again from a later estate, as the pulls say; one
-// that cannot be looked into for UnreadMax is replaced all the same, and one
-// that docker leaves every look into unanswered for UnansweredMax too. Never waits on the pull, and holds nothing
-// but this lease's lane and, around replace, its exec limit.
-func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, name string, replace func() bool) preparerFate {
+// line). A pull that fails is tried again from a later estate, as the pulls
+// say. It does not wait for the steps that run in it: qits-release drains a
+// release container before it changes its spec (qits-5338). Never waits on the
+// pull, and holds nothing but this lease's lane.
+func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, replace func() bool) preparerFate {
 	leaseID := entry.LeaseID
 	image := entry.Spec.Image
 	l.mu.Lock()
-	was, had := l.kept[leaseID]
+	had := l.kept[leaseID]
 	l.mu.Unlock()
-	keep := func(k keptPreparer) {
-		k.looked = l.now()
+	keep := func() {
 		l.mu.Lock()
-		l.kept[leaseID] = k
+		l.kept[leaseID] = true
 		l.mu.Unlock()
-	}
-	gone := func() preparerFate {
-		if replace() {
-			return preparerReplaced
-		}
-		keep(was)
-		return preparerWaits
 	}
 	status := pulls.Status{Phase: pulls.Ready}
 	if !l.present(ctx, image) {
@@ -781,77 +643,22 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 	}
 	switch {
 	case status.IsFailed():
-		keep(keptPreparer{})
+		keep()
 		l.log.Warn(fmt.Sprintf("system-runner keeps lease %s's old container: could not pull %s: %s", leaseID, image,
 			names.Brief(status.Detail)))
 		return preparerKept
 	case status.IsPulling():
-		keep(keptPreparer{})
+		keep()
 		if !had {
 			l.log.Info(fmt.Sprintf("system-runner keeps lease %s's old container until %s is pulled", leaseID, image))
 		}
 		return preparerKept
 	}
-	if l.shrink == nil {
-		return gone()
-	}
-	turnless := false
-	busy := l.shrink.WhenIdle(ctx, leaseID, name, func() { turnless = !replace() })
-	if busy == nil {
-		if turnless {
-			keep(was)
-			return preparerWaits
-		}
+	if replace() {
 		return preparerReplaced
 	}
-	now := l.now()
-	next := keptPreparer{busy: true}
-	// Only a look docker answered with an error counts as one that could not
-	// be read: on a slow node a look that times out, or is backed off after
-	// one, says nothing of the container, and replacing it would kill the
-	// release steps that run in it (qits-4294 review, 13); the time unread
-	// stands still meanwhile. One that found a command at work is an answer.
-	if !busy.ByWork {
-		next.unread = was.unread
-		if busy.Unanswered && !next.unread.IsZero() && !was.looked.IsZero() {
-			next.unread = next.unread.Add(now.Sub(was.looked))
-		}
-	}
-	if !busy.ByWork && !busy.Unanswered {
-		if next.unread.IsZero() {
-			next.unread = now
-		}
-		if !now.Before(next.unread.Add(UnreadMax)) {
-			l.log.Warn(fmt.Sprintf("system-runner replaces lease %s's container: %s", leaseID, busy.Why))
-			return gone()
-		}
-	}
-	if busy.Unanswered {
-		// qits-4294 second review, N7: the looks get longer each time one
-		// times out (execs.WhenIdle), so a slow docker answers one in the
-		// end; one that leaves every look unanswered for UnansweredMax cannot
-		// start a release step in it either, and it is replaced.
-		next.silentSince, next.warned = was.silentSince, was.warned
-		if next.silentSince.IsZero() {
-			next.silentSince = now
-		}
-		silent := now.Sub(next.silentSince)
-		if silent >= UnansweredMax {
-			l.log.Warn(fmt.Sprintf("system-runner of target %s replaces lease %s's container %s: docker answered no look into it for %d min (%s)",
-				l.targetID, leaseID, name, int64(silent/time.Minute), busy.Why))
-			return gone()
-		}
-		if silent >= UnansweredWarn && !next.warned {
-			next.warned = true
-			l.log.Warn(fmt.Sprintf("system-runner of target %s keeps lease %s's old container %s, as docker answered no look into it for %d min; it is replaced after %d min of that",
-				l.targetID, leaseID, name, int64(silent/time.Minute), int64(UnansweredMax/time.Minute)))
-		}
-	}
-	keep(next)
-	if !had {
-		l.log.Info(fmt.Sprintf("system-runner keeps lease %s's old container: %s", leaseID, busy.Why))
-	}
-	return preparerKept
+	keep()
+	return preparerWaits
 }
 
 // resume is a container of the entry's own spec that docker made and never
@@ -895,9 +702,10 @@ func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy
 
 // resize applies the entry's memory to its running container with docker
 // update when docker reports another limit (qits-3601), swap at twice the
-// memory. A smaller limit waits while the ShrinkCheck names a reason
-// (qits-4348); a held one is tried again only when RetryShrink asked for it,
-// with the look that clears the way, and otherwise only noted. A larger limit never waits.
+// memory. A smaller limit is applied as asked, as a larger one is: qits-release
+// orders a lease's memory against its steps (qits-5338), growing it before it
+// offers a step that needs more and shrinking it only once that step's exit is
+// in. An update docker refuses is tried again at the next convergence.
 func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen containers.Seen, name string) {
 	wanted, ok := Bytes(deref(entry.Memory))
 	if !ok {
@@ -907,36 +715,6 @@ func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen c
 		l.setApplied(entry, wanted)
 		return
 	}
-	if seen.MemoryBytes == nil || wanted < *seen.MemoryBytes {
-		l.mu.Lock()
-		_, held := l.held[entry.LeaseID]
-		retry := l.retry[entry.LeaseID]
-		delete(l.retry, entry.LeaseID)
-		_, applied := l.applied[entry.LeaseID]
-		l.mu.Unlock()
-		if l.shrink == nil {
-			l.update(ctx, entry, seen, name, wanted)
-			return
-		}
-		var look execs.Look
-		switch {
-		case held && !retry:
-			l.keeps(entry, seen)
-			return
-		case held:
-			look = l.shrink.Look(ctx, entry.LeaseID, name, wanted, true, true)
-		default:
-			look = l.shrink.Look(ctx, entry.LeaseID, name, wanted, !applied, false)
-		}
-		if waits := l.shrink.Set(entry.LeaseID, look, func() { l.update(ctx, entry, seen, name, wanted) }); waits != nil {
-			l.holdShrink(entry, seen, *waits)
-		}
-		return
-	}
-	l.mu.Lock()
-	delete(l.held, entry.LeaseID)
-	delete(l.retry, entry.LeaseID)
-	l.mu.Unlock()
 	l.update(ctx, entry, seen, name, wanted)
 }
 
@@ -959,56 +737,6 @@ func (l *Launcher) update(ctx context.Context, entry protocol.LeaseEntry, seen c
 	}
 	l.log.Warn(fmt.Sprintf("system-runner could not set lease %s's memory to %s: %s", entry.LeaseID, deref(entry.Memory),
 		names.Brief(updated.Detail())))
-}
-
-// keeps records the larger limit a held shrink keeps as the entry's generation.
-func (l *Launcher) keeps(entry protocol.LeaseEntry, seen containers.Seen) {
-	if seen.MemoryBytes == nil {
-		return
-	}
-	l.mu.Lock()
-	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: *seen.MemoryBytes}
-	l.mu.Unlock()
-}
-
-// holdShrink keeps a shrink that waits, logged at its first attempt and once
-// as a warning when it goes on: at ShrinkWarnAttempt, not counting an attempt
-// that waits only for a running command, or after ShrinkWarnAfter.
-func (l *Launcher) holdShrink(entry protocol.LeaseEntry, seen containers.Seen, wait execs.ShrinkWait) {
-	l.keeps(entry, seen)
-	now := l.now()
-	l.mu.Lock()
-	before, had := l.held[entry.LeaseID]
-	since := now
-	if had {
-		since = before.since
-	}
-	faults := before.faults
-	if !wait.ByWork {
-		faults++
-	}
-	held := now.Sub(since)
-	warn := !before.warned && ((!wait.ByWork && faults >= ShrinkWarnAttempt) || held >= ShrinkWarnAfter)
-	tries := before.tries + 1
-	l.held[entry.LeaseID] = heldShrink{since: since, tries: tries, faults: faults, warned: before.warned || warn}
-	l.mu.Unlock()
-	if tries <= ShrinkQuickTries && l.quick != nil {
-		l.quick(entry.LeaseID)
-	}
-	if had && !warn {
-		return
-	}
-	has := "null"
-	if seen.MemoryBytes != nil {
-		has = strconv.FormatInt(*seen.MemoryBytes, 10)
-	}
-	msg := fmt.Sprintf("system-runner keeps lease %s's memory at %s bytes and does not set %s yet, for %d s now: %s",
-		entry.LeaseID, has, deref(entry.Memory), int64(held/time.Second), wait.Why)
-	if warn {
-		l.log.Warn(msg)
-	} else {
-		l.log.Info(msg)
-	}
 }
 
 // Bytes is docker's size format in bytes: a whole number with an optional b,
