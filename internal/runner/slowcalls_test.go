@@ -45,9 +45,9 @@ func (f *fakeProcs) clock() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return
 
 func (f *fakeProcs) tick(d time.Duration) { f.mu.Lock(); f.now = f.now.Add(d); f.mu.Unlock() }
 
-func watched(quiet func(int) bool) (*SlowDockerCalls, *fakeProcs, *bytes.Buffer) {
+func watched() (*SlowDockerCalls, *fakeProcs, *bytes.Buffer) {
 	var buf bytes.Buffer
-	s := NewSlowDockerCalls(slog.New(slog.NewJSONHandler(&buf, nil)), "docker", quiet, time.Second, 100*time.Millisecond)
+	s := NewSlowDockerCalls(slog.New(slog.NewJSONHandler(&buf, nil)), "docker", time.Second, 100*time.Millisecond)
 	f := &fakeProcs{argv: map[int][]string{}, now: time.Unix(1000, 0)}
 	s.children, s.cmdline, s.now = f.children, f.cmdline, f.clock
 	return s, f, &buf
@@ -71,7 +71,7 @@ func messages(t *testing.T, buf *bytes.Buffer) []string {
 
 // Java: SlowDockerCallsTest.aSlowCallIsLoggedOnceWithItsVerbAndTimeAndNoArgument.
 func TestASlowCallIsLoggedOnceWithItsVerbAndTimeAndNoArgument(t *testing.T) {
-	s, f, buf := watched(nil)
+	s, f, buf := watched()
 	f.argv[10] = []string{"docker", "run", "--rm", "-e", "TOKEN=s3cr3t", "i"}
 	f.argv[11] = []string{"docker", "ps"}
 	s.look()
@@ -112,24 +112,8 @@ func TestTheVerbIsOneWordOrTwoAndNeverAnArgument(t *testing.T) {
 	}
 }
 
-// A watcher is registered a moment after its process was started. Java:
-// SlowDockerCallsTest.aWatcherSeenBeforeItIsRegisteredIsNotLogged.
-func TestAWatcherSeenBeforeItIsRegisteredIsNotLogged(t *testing.T) {
-	asked := map[int]bool{}
-	s, f, buf := watched(func(pid int) bool { seen := asked[pid]; asked[pid] = true; return seen })
-	f.argv[20] = []string{"docker", "exec", "c", "sh"}
-	s.look()
-	f.tick(2 * time.Second)
-	s.look()
-	delete(f.argv, 20)
-	s.look()
-	if got := messages(t, buf); len(got) != 0 {
-		t.Fatal(got)
-	}
-}
-
 func TestAWatchThatCannotListEndsWithOneLine(t *testing.T) {
-	s, f, buf := watched(nil)
+	s, f, buf := watched()
 	f.err = errors.New("no /proc")
 	if s.look() || s.look() {
 		t.Fatal("the watch went on")

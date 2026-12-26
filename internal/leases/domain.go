@@ -177,10 +177,6 @@ func (d *Domain) ReleaseWork() *volumes.ReleaseWork { return d.releaseWork }
 // Volumes is the target's volume names (housekeeping: which volumes a purge may remove).
 func (d *Domain) Volumes() *volumes.Volumes { return d.volumes }
 
-// Watches reports whether pid is an exec watcher's docker exec, which the
-// slow-call log skips (wiring.ExecWatchers).
-func (d *Domain) Watches(pid int) bool { return d.execs.Watches(pid) }
-
 func policyOf(entry protocol.LeaseEntry) (names.NodeArtifacts, bool) {
 	p := slots.For(entry)
 	if p == nil {

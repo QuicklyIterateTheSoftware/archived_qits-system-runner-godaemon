@@ -132,13 +132,6 @@ type Runner struct {
 	SlowCalls *runner.SlowDockerCalls
 }
 
-// ExecWatchers is what the leases area implements to keep its exec watchers'
-// docker calls, open for as long as a command runs, out of the slow-call log
-// (Java: LeaseExecs.watches). Optional: without it every call is timed.
-type ExecWatchers interface {
-	Watches(pid int) bool
-}
-
 // sessionRef forwards to the runtime once it exists, so the areas built before
 // it hold a Session that is always the current one.
 type sessionRef struct{ rt *session.Runtime }
@@ -249,12 +242,7 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 		},
 	})
 	ref.rt = rt
-	var quiet func(pid int) bool
-	if w, ok := l.(ExecWatchers); ok {
-		quiet = w.Watches
-	}
-	slow := runner.NewSlowDockerCalls(env.Logger("docker"), s.DockerBinary, quiet,
-		runner.SlowDockerCall, runner.SlowDockerEvery)
+	slow := runner.NewSlowDockerCalls(env.Logger("docker"), s.DockerBinary, runner.SlowDockerCall, runner.SlowDockerEvery)
 	return &Runner{Env: env, Runtime: rt, Dispatcher: d, Shipper: shipper, SlowCalls: slow}, nil
 }
 

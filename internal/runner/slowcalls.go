@@ -38,14 +38,12 @@ type slowCall struct {
 // over: its verb and how long it took (qits-4386). The calls are made in many
 // places (RunWithin, the integrations driver, the areas' streams), so this does
 // not time each call but watches the runner's own child processes, once a
-// second; a time is therefore exact to about a second. An event stream, a
-// sign-in and the watcher of a lease's command (quiet) are open for as long as
-// they are wanted and are never logged. Only the verb is read off a command
+// second; a time is therefore exact to about a second. An event stream and a
+// sign-in are open for as long as they are wanted and are never logged. Only the verb is read off a command
 // line, as its arguments may hold secrets. Java: SlowDockerCalls.
 type SlowDockerCalls struct {
 	log    *slog.Logger
 	binary string
-	quiet  func(pid int) bool
 	slow   time.Duration
 	every  time.Duration
 
@@ -62,16 +60,12 @@ type SlowDockerCalls struct {
 }
 
 // NewSlowDockerCalls watches this process's children for docker calls of
-// binary over slow, looking every period. quiet reports a pid that is a lease
-// command's watcher (leases: LeaseExecs.watches); nil is none. Start starts it.
-func NewSlowDockerCalls(log *slog.Logger, binary string, quiet func(pid int) bool, slow, every time.Duration) *SlowDockerCalls {
+// binary over slow, looking every period. Start starts it.
+func NewSlowDockerCalls(log *slog.Logger, binary string, slow, every time.Duration) *SlowDockerCalls {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	if quiet == nil {
-		quiet = func(int) bool { return false }
-	}
-	return &SlowDockerCalls{log: log, binary: binary, quiet: quiet, slow: slow, every: every,
+	return &SlowDockerCalls{log: log, binary: binary, slow: slow, every: every,
 		children: procChildren, cmdline: procCmdline, now: time.Now,
 		calls: map[int]slowCall{}, stop: make(chan struct{})}
 }
@@ -118,10 +112,6 @@ func (s *SlowDockerCalls) look() bool {
 		call, known := s.calls[pid]
 		if !known {
 			call = slowCall{verb: s.verbOf(pid), since: now}
-		}
-		// asked at every look: a watcher is only known to be one a moment after it was started
-		if call.verb != "" && s.quiet(pid) {
-			call.verb = ""
 		}
 		s.calls[pid] = call
 	}
