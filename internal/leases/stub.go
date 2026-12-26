@@ -68,11 +68,6 @@ func (s *Stub) Warm(_ context.Context, images []string) {
 
 func (s *Stub) Look(context.Context) (Look, error) { return Look{}, nil }
 
-func (s *Stub) Exec(_ context.Context, r protocol.Exec) protocol.ExecResult {
-	detail := s.warn("exec").Error()
-	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusFailed, Detail: &detail}
-}
-
 func (s *Stub) StopAll(context.Context)           { _ = s.warn("stopping the leases") }
 func (s *Stub) Teardown() []runner.TeardownItem   { return nil }
 func (s *Stub) Passes() []runner.HousekeepingPass { return nil }

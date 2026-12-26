@@ -43,8 +43,8 @@ type Look struct {
 	Volumes []string
 }
 
-// Leases is the area's interface. Concurrency: Converge, Remove and Exec are
-// called on per-lease lanes (never twice at once for one lease id, never
+// Leases is the area's interface. Concurrency: Converge and Remove are called
+// on per-lease lanes (never twice at once for one lease id, never
 // waiting on another lease); every other method is node-level and must return
 // quickly or do its slow part on its own goroutine.
 type Leases interface {
@@ -75,8 +75,6 @@ type Leases interface {
 	// Look lists the lease containers and work volumes for the inventory.
 	// An error means "do not send an inventory now".
 	Look(ctx context.Context) (Look, error)
-	// Exec answers an exec frame (LeaseExecs). Called on the lease's exec lane.
-	Exec(ctx context.Context, request protocol.Exec) protocol.ExecResult
 	// StopAll stops every running lease container (decommission).
 	StopAll(ctx context.Context)
 	// Teardown is the area's named objects for the decommission (the lease network).

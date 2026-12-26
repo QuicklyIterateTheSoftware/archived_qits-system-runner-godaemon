@@ -342,13 +342,17 @@ var hostToRunner = map[string]bool{
 	protocol.TypeRetire: true, protocol.TypeQuarantined: true, protocol.TypeReinstated: true,
 	protocol.TypeEstate: true, protocol.TypeProbeLogin: true, protocol.TypeHealthCheck: true,
 	protocol.TypeSignIn: true, protocol.TypeSignInCode: true, protocol.TypeSignInCancel: true,
-	protocol.TypeDocker: true, protocol.TypeExec: true,
+	protocol.TypeDocker: true, execType: true,
 }
+
+// execType is qits-system's exec of before qits-5338: the session still hands
+// it to the domain while the codec knows it, and the dispatcher drops it.
+const execType = "exec"
 
 var domainTypes = map[string]bool{
 	protocol.TypeEstate: true, protocol.TypeProbeLogin: true, protocol.TypeHealthCheck: true,
 	protocol.TypeSignIn: true, protocol.TypeSignInCode: true, protocol.TypeSignInCancel: true,
-	protocol.TypeDocker: true, protocol.TypeExec: true,
+	protocol.TypeDocker: true, execType: true,
 }
 
 // Every host->runner domain golden frame, sent as its exact bytes, reaches the

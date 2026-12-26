@@ -1,7 +1,6 @@
 package wiring
 
 import (
-	"context"
 	"log/slog"
 	"slices"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
 )
@@ -41,7 +39,7 @@ func TestHousekeepingProtectsTheLeasesAreasKeptImages(t *testing.T) {
 }
 
 // qits-5199: the mirror and the leases as wired: a new mirror waits for the
-// command that runs in a release container, and a new command waits for it.
+// command that runs in a release container.
 func TestTheMirrorsReplacementWaitsForTheReleaseCommands(t *testing.T) {
 	const lease = "8273c743-e0bb-4d93-90d4-391aa10d9151"
 	fake := fakedocker.New()
@@ -77,13 +75,5 @@ func TestTheMirrorsReplacementWaitsForTheReleaseCommands(t *testing.T) {
 		EventsURL: word("https://events.example"), ProjectsURL: word("https://projects.example")}})
 	if n := len(fake.CallsOf("stop")); n != 0 {
 		t.Fatalf("the mirror was stopped under a command: %v", fake.Calls())
-	}
-	entry := protocol.LeaseEntry{LeaseID: lease, SlotType: protocol.SlotRelease, Desired: protocol.DesiredRunning}
-	if err := l.Estate(context.Background(), protocol.Estate{Leases: []protocol.LeaseEntry{entry}}); err != nil {
-		t.Fatal(err)
-	}
-	r := l.Exec(t.Context(), protocol.Exec{RequestID: "r", Op: protocol.ExecStart, LeaseID: lease, ExecID: word("e2"), Argv: []string{"true"}})
-	if r.Status != protocol.StatusRefused || r.Detail == nil || *r.Detail != nodemirror.HoldWaits {
-		t.Fatalf("%+v", r)
 	}
 }

@@ -6,7 +6,6 @@
 //
 //	lease/<id>        one lease's convergence and removal, in order, coalesced
 //	                  to the newest estate entry: Leases.Converge / Leases.Remove
-//	exec/<id>         one lease's exec frames, in arrival order: Leases.Exec
 //	node/converge     Ack handling and each estate's node-level part, in order
 //	node/work-volumes Leases.HoldWorkVolumes, coalesced
 //	node/purge        Housekeeping.Purge, after the estate's leases converged
@@ -20,8 +19,8 @@
 //	docker/<request>  one docker frame each: concurrent
 //
 // So a slow docker call for lease A (a 47 s volume create inside Converge)
-// holds only lease/A: lease B's memory change, B's execs, the inventory and
-// any teardown run meanwhile; and two changes to A never overtake each other.
+// holds only lease/A: lease B's memory change, the inventory and any
+// teardown run meanwhile; and two changes to A never overtake each other.
 package dispatch
 
 import (
@@ -99,9 +98,6 @@ func finishes(key string) bool {
 
 // LeaseLane is lease id's convergence lane.
 func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
-
-// ExecLane is lease id's exec lane.
-func ExecLane(id runner.LeaseID) string { return "exec/" + string(id) }
 
 // Dispatcher implements session.Domain.
 type Dispatcher struct {
@@ -350,7 +346,10 @@ func (d *Dispatcher) OnSessionLost() {
 	d.mu.Unlock()
 }
 
-// OnFrame dispatches one domain frame onto its lane and returns at once.
+// OnFrame dispatches one domain frame onto its lane and returns at once. A
+// frame it does not handle is logged and dropped, unanswered: among them an
+// exec of a qits-system from before qits-5338, as release steps run in the
+// step daemon of each release container, which talks to qits-release itself.
 func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Session) {
 	switch m := f.(type) {
 	case protocol.Estate:
@@ -371,8 +370,6 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Cancel(ctx, m) })
 	case protocol.Docker:
 		d.onDocker(ctx, m, s)
-	case protocol.Exec:
-		d.onExec(ctx, m, s)
 	default:
 		d.log.Debug("system-runner ignored a " + f.FrameType())
 	}
@@ -402,29 +399,6 @@ func (d *Dispatcher) onDocker(ctx context.Context, r protocol.Docker, s runner.S
 	}
 }
 
-func (d *Dispatcher) onExec(ctx context.Context, r protocol.Exec, s runner.Session) {
-	answer := func(status protocol.DockerStatus, msg string) {
-		_ = s.Send(ctx, protocol.ExecResult{RequestID: r.RequestID, Status: status, Detail: &msg})
-	}
-	if d.decommissioning.Load() {
-		answer(protocol.StatusRefused, refusedDecommissioning)
-		return
-	}
-	id := runner.LeaseID(r.LeaseID)
-	if !d.lanes.Submit(ExecLane(id), func(ctx context.Context) {
-		if d.closing.Load() {
-			answer(protocol.StatusFailed, failedStopping)
-			return
-		}
-		_ = s.Send(ctx, d.a.Leases.Exec(ctx, r))
-		if r.Op == protocol.ExecCancel {
-			d.Kick(id) // a cancelled command may let a held memory shrink go on
-		}
-	}) {
-		answer(protocol.StatusFailed, failedStopping)
-	}
-}
-
 // Quiescent reports no work queued or running on a lane that changes the
 // node (changesNode): the rollover waits for it before it starts the
 // successor. Java: SystemRunnerDomain.inFlight, which counts only estates
@@ -441,8 +415,7 @@ func (d *Dispatcher) Quiescent() bool { return d.lanes.Idle(changesNode) }
 var readsOnly = map[string]bool{laneReport: true, laneUsage: true, laneHealth: true, laneWarm: true}
 
 // changesNode reports whether a lane's work changes the node, so that a
-// hand-over waits for it (Quiescent): a lease's convergence and its execs, the
-// estate's node part, the work volumes, a purge, an operator's docker request,
+// hand-over waits for it (Quiescent): a lease's convergence, the estate's node part, the work volumes, a purge, an operator's docker request,
 // the node mirror, the build plane, and a sign-in. A lane key that is not
 // named in readsOnly counts: a lane added later is waited for until it is
 // known to read only. Waiting on one that does not change anything costs a
@@ -743,7 +716,7 @@ func (d *Dispatcher) kickOne(id runner.LeaseID) {
 // convergeLease runs on lease/<id>: the newest entry, or the removal when the
 // newest estate no longer lists it. Nothing at all before an estate came on
 // this connection (qits-4383): a new process lists no lease yet, so a kick
-// then (an exec's cancel, a pull that settled) would remove a running one; and
+// then (a pull that settled) would remove a running one; and
 // a lost connection's estate may hand out leases the server gave away.
 func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
 	d.mu.Lock()

@@ -35,9 +35,6 @@ func (l *rvLeases) Remove(_ context.Context, id runner.LeaseID) leases.Outcome {
 	l.removed <- id
 	return leases.Outcome{State: protocol.LeaseEnded}
 }
-func (l *rvLeases) Exec(_ context.Context, r protocol.Exec) protocol.ExecResult {
-	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusNotFound}
-}
 
 func start(t *testing.T, l *rvLeases) (*Dispatcher, *fakeSession, context.Context) {
 	l.removed = make(chan runner.LeaseID, 9)
@@ -107,11 +104,10 @@ func TestRvALeaseEndedWhileItIsMadeIsNotReportedEnded(t *testing.T) {
 	}
 }
 
-// a new process, a cancel before the first estate
-func TestRvACancelBeforeTheFirstEstateRemovesNothing(t *testing.T) {
-	d, s, ctx := start(t, &rvLeases{})
-	_ = d
-	d.OnFrame(ctx, protocol.Exec{RequestID: "x", Op: protocol.ExecCancel, LeaseID: "preparer"}, s)
+// a new process, a kick before the first estate (a pull that settled)
+func TestRvAKickBeforeTheFirstEstateRemovesNothing(t *testing.T) {
+	d, _, _ := start(t, &rvLeases{})
+	d.Kick("preparer")
 	select {
 	case id := <-d.a.Leases.(*rvLeases).removed:
 		t.Fatalf("Leases.Remove(%s) before any estate", id)

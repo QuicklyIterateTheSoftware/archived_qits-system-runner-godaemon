@@ -131,10 +131,6 @@ func (l *slowLeases) Remove(_ context.Context, id runner.LeaseID) leases.Outcome
 	l.record("remove", string(id))
 	return leases.Outcome{State: protocol.LeaseEnded}
 }
-func (l *slowLeases) Exec(_ context.Context, r protocol.Exec) protocol.ExecResult {
-	l.record("exec "+r.RequestID, r.LeaseID)
-	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusOK}
-}
 
 func (l *slowLeases) seen(what, id string) (time.Time, bool) {
 	l.mu.Lock()
@@ -214,8 +210,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatal(what)
 }
 
-// A slow docker operation on lease A never delays lease B's memory change or
-// exec, and two operations on A keep their order.
+// A slow docker operation on lease A never delays lease B's memory change,
+// and two operations on A keep their order.
 func TestEachLeaseConvergesIndependently(t *testing.T) {
 	l := &slowLeases{releaseA: make(chan struct{}), slowID: "lease-a"}
 	d, s := newDispatcher(t, l)
@@ -227,13 +223,9 @@ func TestEachLeaseConvergesIndependently(t *testing.T) {
 	waitFor(t, "lease A's slow create started", func() bool { _, ok := l.seen("converge start", "lease-a"); return ok })
 	waitFor(t, "lease B converged beside it", func() bool { _, ok := l.seen("converge done", "lease-b"); return ok })
 
-	// While A's create still runs: B's memory change, B's exec, and two execs on A.
+	// While A's create still runs: B's memory change.
 	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil), entry("lease-b", protocol.Ptr("8g"))}}, s)
-	d.OnFrame(ctx, protocol.Exec{RequestID: "b1", Op: protocol.ExecStates, LeaseID: "lease-b"}, s)
-	d.OnFrame(ctx, protocol.Exec{RequestID: "a1", Op: protocol.ExecStates, LeaseID: "lease-a"}, s)
-	d.OnFrame(ctx, protocol.Exec{RequestID: "a2", Op: protocol.ExecStates, LeaseID: "lease-a"}, s)
 	waitFor(t, "B's memory change was applied while A was busy", func() bool { _, ok := l.seen("memory 8g done", "lease-b"); return ok })
-	waitFor(t, "B's exec was answered while A was busy", func() bool { _, ok := l.seen("exec b1", "lease-b"); return ok })
 	if _, done := l.seen("converge done", "lease-a"); done {
 		t.Fatal("A finished early; the test proves nothing")
 	}
@@ -249,8 +241,7 @@ func TestEachLeaseConvergesIndependently(t *testing.T) {
 	order := l.order("lease-a")
 	convergeAt := slices.Index(order, "converge done")
 	removeAt := slices.Index(order, "remove")
-	a1, a2 := slices.Index(order, "exec a1"), slices.Index(order, "exec a2")
-	if convergeAt < 0 || removeAt < convergeAt || a1 < 0 || a2 < a1 {
+	if convergeAt < 0 || removeAt < convergeAt {
 		t.Fatalf("lease A's order: %v", order)
 	}
 	waitFor(t, "A's slot released", func() bool { return !slices.Contains(s.Held(), "lease-a") && slices.Contains(s.Held(), "lease-b") })
@@ -282,18 +273,15 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 	d.OnSessionStart(ctx, s, nil)
 	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 1}, s)
 	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
-	d.OnFrame(ctx, protocol.Exec{RequestID: "6f1c0b8e-2a4d-4d6b-9c1e-0a1b2c3d4e5f", Op: protocol.ExecStates, LeaseID: "lease-a"}, s)
 	d.OnFrame(ctx, protocol.Docker{RequestID: "7a2d1c9f-3b5e-4e7c-8d2f-1b2c3d4e5f60", Op: protocol.DockerListContainers}, s)
 	d.OnFrame(ctx, protocol.SignIn{SignInID: "s1", Harness: "claude"}, s)
 	d.OnFrame(ctx, protocol.HealthCheck{RequestID: protocol.Ptr("h1")}, s)
-	var exec, dock, sign, healthy, failedLease bool
+	var dock, sign, healthy, failedLease bool
 	waitFor(t, "every frame answered", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, f := range s.sent {
 			switch m := f.(type) {
-			case protocol.ExecResult:
-				exec = m.Status == protocol.StatusFailed
 			case protocol.DockerResult:
 				dock = m.Status == protocol.StatusFailed
 			case protocol.SignInProgress:
@@ -308,7 +296,7 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 				}
 			}
 		}
-		return exec && dock && sign && healthy && failedLease
+		return dock && sign && healthy && failedLease
 	})
 	for _, f := range s.sent {
 		if _, err := protocol.Encode(f); err != nil {
@@ -325,15 +313,54 @@ func TestTheHealthChecksAreTheJavasInTheJavasOrder(t *testing.T) {
 	}
 }
 
-func TestADecommissioningTargetRefusesDockerAndExec(t *testing.T) {
+func TestADecommissioningTargetRefusesDocker(t *testing.T) {
 	d, s := newDispatcher(t, &slowLeases{})
 	ctx := context.Background()
 	d.OnDecommission(ctx, s)
 	d.OnFrame(ctx, protocol.Docker{RequestID: "7a2d1c9f-3b5e-4e7c-8d2f-1b2c3d4e5f60", Op: protocol.DockerListContainers}, s)
-	d.OnFrame(ctx, protocol.Exec{RequestID: "6f1c0b8e-2a4d-4d6b-9c1e-0a1b2c3d4e5f", Op: protocol.ExecStates, LeaseID: "x"}, s)
-	r1, r2 := <-s.frame, <-s.frame
-	if r1.(protocol.DockerResult).Status != protocol.StatusRefused || r2.(protocol.ExecResult).Status != protocol.StatusRefused {
-		t.Fatal(r1, r2)
+	if r := <-s.frame; r.(protocol.DockerResult).Status != protocol.StatusRefused {
+		t.Fatal(r)
+	}
+}
+
+// qits-5338: release steps run in the step daemon of each release container,
+// not by an exec of qits-system's. An exec frame of a qits-system from before
+// that is dropped unanswered, as any frame the dispatcher does not handle: it
+// reaches no lease, holds no lane and does not panic. Once the codec no longer
+// knows the frame, the session drops it before it reaches the dispatcher.
+func TestAStrayExecFrameIsDroppedUnanswered(t *testing.T) {
+	l := &slowLeases{releaseA: make(chan struct{})}
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 1}, s)
+	waitFor(t, "quiescent after the ack", d.Quiescent)
+	f, err := protocol.Decode([]byte(`{"type":"exec","requestId":"6f1e2d3c-4b5a-4968-8776-655443322110","op":"START",` +
+		`"leaseId":"lease-a","execId":"e1","argv":["true"],"env":{},"workdir":null,"offset":null,"workVolume":null,` +
+		`"secretEnv":null,"execIds":null}`))
+	if err != nil {
+		if !protocol.IsUnknownType(err) {
+			t.Fatal(err)
+		}
+		t.Skip("the codec no longer knows exec frames: the session drops them")
+	}
+	s.mu.Lock()
+	before := len(s.sent)
+	s.mu.Unlock()
+	d.OnFrame(ctx, f, s)
+	time.Sleep(50 * time.Millisecond)
+	if !d.Quiescent() {
+		t.Fatal("a lane took the exec")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sent := range s.sent[before:] {
+		if sent.FrameType() != protocol.TypeInventory && sent.FrameType() != protocol.TypeUsage {
+			t.Fatalf("answered with %T", sent)
+		}
+	}
+	if _, touched := l.seen("converge start", "lease-a"); touched {
+		t.Fatal("the exec reached its lease")
 	}
 }
 
