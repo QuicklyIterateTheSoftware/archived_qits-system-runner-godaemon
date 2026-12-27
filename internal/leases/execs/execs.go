@@ -1114,7 +1114,7 @@ func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act fun
 func (e *Execs) startsBy(n int) { e.mu.Lock(); e.starting += n; e.mu.Unlock() }
 
 // Starting reports whether a START is under way, or may yet begin its command
-// as docker did not answer it. Asked before Running, so that a start is seen by
+// as docker did not answer it. Asked before Reads, so that a start is seen by
 // one of the two (qits-5199).
 func (e *Execs) Starting() bool {
 	e.mu.Lock()
