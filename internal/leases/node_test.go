@@ -218,7 +218,17 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		if c == nil {
 			return noSuch(last), true
 		}
+		if slices.Contains(c.networks, plain[2]) {
+			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: endpoint with name " + c.name + " already exists in network " + plain[2] + "\n"}, true
+		}
 		c.networks = append(c.networks, plain[2])
+		return fakedocker.Answer{}, true
+	case "network-disconnect":
+		c := n.find(last)
+		if c == nil {
+			return noSuch(last), true
+		}
+		c.networks = slices.DeleteFunc(c.networks, func(on string) bool { return on == plain[len(plain)-2] })
 		return fakedocker.Answer{}, true
 	case "network-inspect":
 		return fakedocker.Answer{Out: "bridge\n"}, true
@@ -375,6 +385,10 @@ func (n *node) ps(args []string) string {
 	for _, c := range all {
 		ok := true
 		for _, f := range filters {
+			if network, is := strings.CutPrefix(f, "network="); is {
+				ok = ok && c.status == "running" && slices.Contains(c.networks, network)
+				continue
+			}
 			if !strings.HasPrefix(f, "label=") {
 				ok = false
 				continue

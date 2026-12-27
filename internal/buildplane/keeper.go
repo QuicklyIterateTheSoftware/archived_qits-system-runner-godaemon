@@ -38,9 +38,15 @@ type Keeper struct {
 	reserve int64
 
 	cleaning sync.Mutex
+	// network is held over a container's joining or leaving of the build
+	// network, so that the end of one build takes no other's container off.
+	// Taken before mu.
+	network sync.Mutex
 
-	mu      sync.Mutex
-	state   keeperState
+	mu    sync.Mutex
+	state keeperState
+	// begins is the builds a Begin is under way for.
+	begins  map[string]*begins
 	open    func(request string) (open, known bool)
 	pulling bool
 }
@@ -53,6 +59,18 @@ type keeperState struct {
 type sharedBuild struct {
 	Build
 	Container string `json:"container"`
+	// Over: its end was told (Finish), and its layers are not read yet. For
+	// what stays in the store it ends only then, with its layers noted.
+	Over bool `json:"over,omitempty"`
+}
+
+func (b sharedBuild) runs() bool { return !b.Ended && !b.Over }
+
+// begins is the Begins of one build under way; ok: it is to stay on record,
+// as one of them, or one before them, joined it to the builder.
+type begins struct {
+	n  int
+	ok bool
 }
 
 // NewKeeper is the keeper of plane's builder, with what stateDir remembers.
@@ -63,7 +81,8 @@ func NewKeeper(d *runner.Docker, plane func() *Plane, stateDir string, disk pull
 	if now == nil {
 		now = time.Now
 	}
-	k := &Keeper{docker: d, plane: plane, log: log, now: now, disk: disk, reserve: reserve}
+	k := &Keeper{docker: d, plane: plane, log: log, now: now, disk: disk, reserve: reserve,
+		begins: map[string]*begins{}}
 	if stateDir != "" {
 		k.file = statefile.In(stateDir, KeeperFile)
 		if text, ok := k.file.Read(); ok {
@@ -122,36 +141,69 @@ func (k *Keeper) short() string {
 
 // Begin joins container to the shared builder for the build exec of image,
 // and answers the builder's address; "" and why when the build uses its
-// request's own builder.
+// request's own builder. Asked again for a build that has not ended, it joins
+// it again and answers the address again; when that fails, the build stays on
+// record, as it may run already.
 func (k *Keeper) Begin(ctx context.Context, exec, request, image, container string) (address, why string) {
-	if k.knows(exec) {
-		return "", "it was started before"
-	}
 	p := k.plane()
 	if !p.ImagePresent(ctx) {
 		k.pullLater(p)
 		return "", "the shared builder's image is still being pulled"
 	}
 	// On record first: a clean-up that runs now then keeps what the build may use.
-	k.mu.Lock()
-	k.state.Builds = append(k.state.Builds, sharedBuild{Build{Exec: exec, Request: request, Image: image, Started: k.now().UTC()}, container})
-	k.save()
-	k.mu.Unlock()
-	if why = p.Ensure(ctx); why == "" {
-		why = p.Connect(ctx, container)
+	if !k.record(sharedBuild{Build: Build{Exec: exec, Request: request, Image: image, Started: k.now().UTC()}, Container: container}) {
+		return "", "it has ended already"
 	}
-	if why != "" {
-		k.Abandon(exec)
+	defer func() { k.begun(exec, why == "") }()
+	if why = p.Ensure(ctx); why != "" {
+		return "", why
+	}
+	k.network.Lock()
+	defer k.network.Unlock()
+	if why = p.Connect(ctx, container); why != "" {
 		return "", why
 	}
 	return p.Names().Address(), ""
 }
 
-// knows reports whether exec is on record, running or ended.
-func (k *Keeper) knows(exec string) bool {
+// index is where exec is on record, -1 when it is not; called with mu held.
+func (k *Keeper) index(exec string) int {
+	return slices.IndexFunc(k.state.Builds, func(b sharedBuild) bool { return b.Exec == exec })
+}
+
+// record puts b on record unless it is there, and counts its Begin; false when it has ended.
+func (k *Keeper) record(b sharedBuild) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return slices.ContainsFunc(k.state.Builds, func(b sharedBuild) bool { return b.Exec == exec })
+	i := k.index(b.Exec)
+	if i >= 0 && !k.state.Builds[i].runs() {
+		return false
+	}
+	if k.begins[b.Exec] == nil {
+		k.begins[b.Exec] = &begins{ok: i >= 0}
+	}
+	k.begins[b.Exec].n++
+	if i < 0 {
+		k.state.Builds = append(k.state.Builds, b)
+		k.save()
+	}
+	return true
+}
+
+// begun is a Begin's end. The last one forgets a build that none of them joined.
+func (k *Keeper) begun(exec string, joined bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	b := k.begins[exec]
+	b.n--
+	b.ok = b.ok || joined
+	if b.n > 0 {
+		return
+	}
+	delete(k.begins, exec)
+	if !b.ok {
+		k.forget(exec)
+	}
 }
 
 func (k *Keeper) pullLater(p *Plane) {
@@ -175,6 +227,11 @@ func (k *Keeper) pullLater(p *Plane) {
 func (k *Keeper) Abandon(exec string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.forget(exec)
+}
+
+// forget takes exec off the record; called with mu held.
+func (k *Keeper) forget(exec string) {
 	k.state.Builds = slices.DeleteFunc(k.state.Builds, func(b sharedBuild) bool { return b.Exec == exec })
 	k.save()
 }
@@ -183,7 +240,67 @@ func (k *Keeper) Abandon(exec string) {
 func (k *Keeper) Runs(exec string) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return slices.ContainsFunc(k.state.Builds, func(b sharedBuild) bool { return b.Exec == exec && !b.Ended })
+	return slices.ContainsFunc(k.state.Builds, func(b sharedBuild) bool { return b.Exec == exec && b.runs() })
+}
+
+// Building is the builds that have not ended and whose container runs on the
+// build network, of those whose id is says; one whose container went is none.
+// While docker does not say who is on it, all that have not ended.
+func (k *Keeper) Building(ctx context.Context, is func(exec string) bool) []string {
+	k.mu.Lock()
+	builds := slices.DeleteFunc(slices.Clone(k.state.Builds), func(b sharedBuild) bool { return !b.runs() || !is(b.Exec) })
+	k.mu.Unlock()
+	if len(builds) == 0 {
+		return nil
+	}
+	users, known := k.plane().Users(ctx)
+	var out []string
+	for _, b := range builds {
+		if !known || slices.Contains(users, b.Container) {
+			out = append(out, b.Exec)
+		}
+	}
+	return out
+}
+
+// Finish says that the build exec is over: written down, and its container
+// taken off the build network, before it returns. It reports whether End is
+// still to be called, which reads the builder's store and may take minutes;
+// when nobody does, the next clean-up makes up for it (settle). Asked again,
+// it takes the container off again.
+func (k *Keeper) Finish(ctx context.Context, exec string) bool {
+	k.mu.Lock()
+	i := k.index(exec)
+	if i < 0 {
+		k.mu.Unlock()
+		return false
+	}
+	b := &k.state.Builds[i]
+	if b.runs() {
+		b.Over, b.EndedAt = true, k.now().UTC()
+		k.save()
+	}
+	container, owed := b.Container, !b.Ended
+	k.mu.Unlock()
+	k.leave(ctx, container)
+	return owed
+}
+
+// leave takes container off the build network when no build runs in it.
+func (k *Keeper) leave(ctx context.Context, container string) {
+	k.network.Lock()
+	defer k.network.Unlock()
+	k.mu.Lock()
+	busy := slices.ContainsFunc(k.state.Builds, func(b sharedBuild) bool { return b.Container == container && b.runs() })
+	k.mu.Unlock()
+	if busy {
+		return
+	}
+	p := k.plane()
+	argv, err := k.docker.Argv.NetworkDisconnect(p.Names().Network, container)
+	if left := p.run(ctx, argv, err); !left.OK() && !Gone(left) && !strings.Contains(left.Detail(), "is not connected") {
+		k.log.Warn("system-runner could not take " + container + " off the build network: " + left.Detail())
+	}
 }
 
 // End notes the layers the build exec used, takes its container off the build
@@ -199,23 +316,23 @@ func (k *Keeper) End(ctx context.Context, exec string) {
 		return
 	}
 	b := &k.state.Builds[i]
-	b.Ended, b.EndedAt = true, k.now().UTC()
+	b.end(k.now())
 	if err == nil {
 		k.note(records, i)
 	} // else nil: whatever was used since it started stays
 	container := b.Container
-	busy := slices.ContainsFunc(k.state.Builds, func(o sharedBuild) bool { return o.Container == container && !o.Ended })
 	k.save()
 	k.mu.Unlock()
 	k.cleaning.Unlock()
-	if !busy {
-		p := k.plane()
-		argv, err := k.docker.Argv.NetworkDisconnect(p.Names().Network, container)
-		if left := p.run(ctx, argv, err); !left.OK() && !Gone(left) && !strings.Contains(left.Detail(), "is not connected") {
-			k.log.Warn("system-runner could not take " + container + " off the build network: " + left.Detail())
-		}
-	}
+	k.leave(ctx, container)
 	k.Clean(ctx, false)
+}
+
+// end marks b as ended: at now, or when that was told (Finish).
+func (b *sharedBuild) end(now time.Time) {
+	if b.Ended = true; !b.Over {
+		b.EndedAt = now.UTC()
+	}
 }
 
 // note writes down the layers of the build at i; called with mu held.
@@ -285,13 +402,14 @@ func (k *Keeper) Clean(ctx context.Context, dryRun bool) (out Cleaned) {
 		return Cleaned{Skipped: why}
 	}
 	for round := 0; ; round++ {
+		asked := k.now()
 		records, err := k.records(ctx)
 		if err != nil {
 			out.Err = err.Error()
 			return out
 		}
 		if round == 0 {
-			k.settle(records, users)
+			k.settle(records, asked, users)
 		}
 		keep, why := k.keep(records)
 		if why != "" {
@@ -377,17 +495,20 @@ func (k *Keeper) keep(records []Record) (map[string]bool, string) {
 // build network: Begin records it first and then connects it.
 const lostAfter = 10 * time.Minute
 
-// settle ends the builds whose container went without a word, and notes the
-// layers of the ended ones the builder did not list at their end, so that
-// neither keeps all that was used since it started.
-func (k *Keeper) settle(records []Record, users []string) {
+// settle ends the builds whose container went without a word, and those whose
+// end was told and not worked off (Finish), and notes the layers of the ended
+// ones the builder did not list at their end, so that none keeps all that was
+// used since it started. records were asked for at asked: they may lack what a
+// build used that was over only after that.
+func (k *Keeper) settle(records []Record, asked time.Time, users []string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	changed := false
 	for i := range k.state.Builds {
 		b := &k.state.Builds[i]
-		if !b.Ended && !slices.Contains(users, b.Container) && k.now().Sub(b.Started) > lostAfter {
-			b.Ended, b.EndedAt = true, k.now().UTC()
+		if !b.Ended && (b.Over && !b.EndedAt.After(asked) ||
+			!b.Over && !slices.Contains(users, b.Container) && k.now().Sub(b.Started) > lostAfter) {
+			b.end(k.now())
 		}
 		if b.Ended && b.Layers == nil {
 			k.note(records, i)

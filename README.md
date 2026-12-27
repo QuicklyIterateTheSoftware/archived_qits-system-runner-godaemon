@@ -125,6 +125,13 @@ image is unpacked once for the node (qits-5447).
 - **Who uses it:** a release command that sets `QITS_IMAGE_BUILD_SHARED` to a name for its image. The runner connects the
   command's container to the build network and gives it the address in `QITS_IMAGE_BUILD_BUILDKIT_HOST`. When the builder
   cannot be had, the address is missing and the command uses its request's own BuildKit.
+- **A build without a command** (qits-5338, `internal/leases/imagebuilds.go`): qits-release asks with an `image-build` frame
+  before it gives a step to the step daemon of the container. `BEGIN` is answered with the address, or with why there is none
+  (`OK` without an address), or `REFUSED`: wait and ask again, as for a short disk or a node mirror that is about to go.
+  Asked again for a build that has not ended, it answers the address again, also during such a wait. `END` says that the
+  build is over; it is written down before it is answered, and needs neither the lease nor its container. It is `OK` for a
+  build the runner does not know too. A build whose `END` never comes ends with its container. The hello says
+  `sharedBuilder`.
 - **What stays:** what is in use, plus the latest. That is the base images a pin names, the newest release of each image, all
   layers of the builds of open release requests, and all layers of the latest build of each image, its earlier stages too.
   No size and no age decides; BuildKit's own clean-up is off.
@@ -137,7 +144,8 @@ image is unpacked once for the node (qits-5447).
   runner has no record of builds there.
 - **A short disk:** with less free than the pull reserve, no build starts (`REFUSED`, which qits-release reads as a wait) and
   the runner cleans up. It deletes nothing that is in use to make room.
-- **Its memory** is the state file `shared-builds.json`: the pins, and the layers of each build.
+- **Its memory** is the state file `shared-builds.json`: the pins, and the layers of each build. A command's build is
+  `<lease>/<exec id>` there, one begun by a frame `<lease>/build/<build id>`.
 
 ## Replacing the node mirror
 
@@ -150,6 +158,7 @@ a new image or configuration, a reset, and switching the mirror off.
   containers go on. The runner looks again every 15 seconds.
 - **What counts as running:** read in the release containers, the preparer among them, so it is right after a restart of the
   runner too. A command that is starting, a running image build lease, and a container that docker says nothing about count.
+  So does a build begun by an `image-build` frame that has not ended, as long as its container runs on the build network.
 - **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
   file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
   ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.
