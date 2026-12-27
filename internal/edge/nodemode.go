@@ -68,11 +68,9 @@ func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerR
 		a.log.Info("system-runner pauses qits-node-tunnel for "+strconv.Itoa(*r.Minutes)+" minutes, as an admin asked", "request", r.RequestID, "backAt", backAt)
 		return answer(protocol.StatusOK, map[string]string{"backAt": backAt}, "")
 	case protocol.DockerUseOff:
-		// Not during an update: the agent starts again, which would look as if the new one did not stay up.
-		ran, turn := a.turn.now(func() runner.DockerResult { return a.agents.UseOff(ctx) })
-		if !turn {
-			return answer(protocol.StatusRefused, nil, busy)
-		}
+		// The emergency way, so it does not need the turn: an update is watched for minutes. While the helper itself installs, restores or
+		// mends, Docker refuses a second one of its name. To the watch, the agent's new start is one by hand (restartedSince).
+		ran := a.agents.UseOff(ctx)
 		if !ran.OK() {
 			return answer(modeStatus(ran, 0), nil, modeWhy(ran, "nodes-agent is not installed on this machine"))
 		}

@@ -317,7 +317,8 @@ Two fixed modes of the same privileged helper, for the trials of the shared netw
   nodes-agent until the tunnel is back. Deleting the target ends the pause for good.
 - **`USE_OFF`**: `nodes-agent use off`, which takes away only the routes that the agent has set for shared networks.
 
-Neither waits: while the runner changes the tunnel, or goes through its round of nodes-agent, both are refused with "try again". qits-system allows a pause only in a maintenance window and without
+Neither waits. A pause is refused with "try again" while the runner changes the tunnel or goes through its round of nodes-agent, which can take 10 minutes. `USE_OFF` is the
+emergency way: it is refused only for the seconds in which the helper itself changes nodes-agent, not while the runner watches the new one. qits-system allows a pause only in a maintenance window and without
 releases on the target, as an offline target loses those.
 
 ## Contracts

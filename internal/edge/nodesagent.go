@@ -520,7 +520,7 @@ type hostTurn struct {
 	last time.Time // the end of the last change of qits-node-tunnel; of a pause it is still to come
 }
 
-// now does what an admin asks, or nothing while an update of either service runs: whoever asks does not wait for that.
+// now does a pause that an admin asks for, or nothing while an update of either service runs: whoever asks does not wait for that.
 func (h *hostTurn) now(do func() runner.DockerResult) (runner.DockerResult, bool) {
 	if !h.mu.TryLock() {
 		return runner.DockerResult{}, false

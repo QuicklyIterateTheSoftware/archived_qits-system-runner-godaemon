@@ -230,6 +230,7 @@ func TestTheRunnerAnswersTheModes(t *testing.T) {
 		"without minutes":        {protocol.DockerTunnelPause, nil, ok("1\n"), protocol.StatusRefused, "1 to 15 minutes"},
 		"too long":               {protocol.DockerTunnelPause, minutes(16), ok("1\n"), protocol.StatusRefused, "1 to 15 minutes"},
 		"use off":                {protocol.DockerUseOff, nil, ok("Shared networks: 1.\nThe agent runs again.\n"), protocol.StatusOK, `{"said":"Shared networks: 1. The agent runs again."}`},
+		"use off in a swap":      {protocol.DockerUseOff, nil, failed(125, "The container name is already in use by container c1."), protocol.StatusRefused, "being changed right now"},
 		"use off, no agent":      {protocol.DockerUseOff, nil, failed(10, "absent"), protocol.StatusRefused, "nodes-agent is not installed on this machine"},
 		"use off does not work":  {protocol.DockerUseOff, nil, failed(14, "the agent stays off"), protocol.StatusFailed, "the agent stays off"},
 		"nothing that it can do": {protocol.DockerStop, nil, ok(""), protocol.StatusRefused, "no mode STOP"},
@@ -293,7 +294,7 @@ func modes(f *areaFixture, during func(ctx context.Context) runner.DockerResult)
 	}
 }
 
-func TestAModeDoesNotWaitForAnUpdate(t *testing.T) {
+func TestAPauseIsRefusedDuringAnUpdateAndUseOffIsNot(t *testing.T) {
 	f := newAreaFixture(t)
 	h, ask := modes(f, func(context.Context) runner.DockerResult { return ok("1798392600") })
 	check(t, f.area.turn.agentBegins(time.Now()))
@@ -302,30 +303,47 @@ func TestAModeDoesNotWaitForAnUpdate(t *testing.T) {
 		go func() { answered <- mode(bg) }()
 		select {
 		case r := <-answered:
+			if op == protocol.DockerUseOff { // the emergency way
+				eq(t, protocol.StatusOK, r.Status)
+				continue
+			}
 			eq(t, protocol.StatusRefused, r.Status)
 			check(t, strings.Contains(*r.Stderr, "try again"), *r.Stderr)
 		case <-time.After(5 * time.Second):
 			t.Fatal(op, "waits for the update, and would be done long after its caller has given up")
 		}
 	}
-	eq(t, 0, h.asked, "the machine is not asked")
+	eq(t, 1, h.asked, "for a pause the machine is not asked")
 	f.area.turn.agentEnds()
 	for _, mode := range ask {
 		eq(t, protocol.StatusOK, mode(bg).Status)
 	}
 }
 
-func TestNoUpdateBeginsDuringAMode(t *testing.T) {
+// The agent starts again in the middle of the watch of a new one: by hand, and not by systemd.
+func TestUseOffDuringTheProofPutsNothingBack(t *testing.T) {
+	n := newAgentNode(t)
+	n.look = func(n *agentNode) bool {
+		if n.looked == 3 {
+			n.started()
+		}
+		return n.looked != 2 // the helper's name is taken meanwhile
+	}
+	n.round()
+	n.round()
+	eq(t, []string{"install"}, n.did)
+	eq(t, buildB, n.on.Build)
+}
+
+func TestNoUpdateBeginsDuringAPause(t *testing.T) {
 	f := newAreaFixture(t)
 	var began []bool
 	_, ask := modes(f, func(context.Context) runner.DockerResult {
 		began = append(began, f.area.turn.agentBegins(time.Now().Add(time.Hour)))
 		return failed(14, "no")
 	})
-	for _, mode := range ask {
-		mode(bg)
-	}
-	eq(t, []bool{false, false}, began)
+	ask[protocol.DockerTunnelPause](bg)
+	eq(t, []bool{false}, began)
 }
 
 func TestTheAgentIsNotUpdatedUntilTheTunnelIsBack(t *testing.T) {
