@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -165,7 +166,6 @@ func newHarness(t *testing.T, shell string) *harness {
 		}
 	})
 	h.execs = h.newExecs(filepath.Join(dir, "docker"), func(d *Deps) {})
-	t.Cleanup(h.execs.Close)
 	return h
 }
 
@@ -206,7 +206,25 @@ func (h *harness) newExecs(dockerPath string, with func(d *Deps)) *Execs {
 		deps.Shm = filepath.Join(h.shmRoot, "x.")
 	}
 	with(&deps)
-	return New(deps)
+	watch := deps.WatchRun
+	if watch == nil {
+		watch = Watched
+	}
+	var watchers atomic.Int32
+	deps.WatchRun = func(ctx context.Context, argv []string, pid func(int)) (string, bool) {
+		watchers.Add(1)
+		defer watchers.Add(-1)
+		return watch(ctx, argv, pid)
+	}
+	x := New(deps)
+	// A watcher left behind never ends: its command's directory goes with the test (qits-5338).
+	h.t.Cleanup(func() {
+		x.Close()
+		if !waitFor(func() bool { return watchers.Load() == 0 }, 20*time.Second) {
+			h.t.Error("a watcher outlived its test")
+		}
+	})
+	return x
 }
 
 // awaitDetachedShells waits for each command's detached shell: it writes exit after the answer has

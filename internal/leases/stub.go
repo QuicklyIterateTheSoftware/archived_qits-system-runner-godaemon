@@ -80,6 +80,13 @@ func (s *Stub) Exec(_ context.Context, r protocol.Exec) protocol.ExecResult {
 	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusFailed, Detail: &detail}
 }
 
+func (s *Stub) ImageBuild(_ context.Context, r protocol.SharedImageBuild) protocol.ImageBuildResult {
+	detail := s.warn("image builds").Error()
+	return protocol.ImageBuildResult{RequestID: r.RequestID, Status: protocol.StatusFailed, Detail: &detail}
+}
+
+func (s *Stub) SharesBuilder() bool { return false }
+
 func (s *Stub) StopAll(context.Context)           { _ = s.warn("stopping the leases") }
 func (s *Stub) Teardown() []runner.TeardownItem   { return nil }
 func (s *Stub) Passes() []runner.HousekeepingPass { return nil }

@@ -74,6 +74,23 @@ type node struct {
 	format     string
 	// shrink is what the look before a smaller memory limit answers (execs.Shrink).
 	shrink string
+	// tops is what docker top says of a container, by id; topIdle without one.
+	tops map[string]string
+}
+
+const topHead = "PID                 PPID                STAT                COMMAND\n"
+
+// topIdle is docker top of a release container whose step daemon waits, as
+// seen with qits-release's own daemon (qits-5338).
+const topIdle = topHead +
+	"5000                4980                Ss                  /sbin/docker-init -- /bin/sh -c cd /workspace || exit exec 2>&1\n" +
+	"5020                5000                S                   bash -c /usr/local/bin/qits-release-service step-daemon; exec tail -f /dev/null\n" +
+	"5021                5020                Sl                  /usr/local/bin/qits-release-service step-daemon\n"
+
+func (n *node) top(c *ctr, out string) {
+	n.mu.Lock()
+	n.tops[c.id] = out
+	n.mu.Unlock()
 }
 
 func (n *node) shrinkLook(out string) {
@@ -84,7 +101,7 @@ func (n *node) shrinkLook(out string) {
 
 func newNode(t *testing.T) *node {
 	n := &node{t: t, fake: fakedocker.New(), containers: map[string]*ctr{}, images: map[string]bool{},
-		logs: map[string]string{}, answers: map[string]fakedocker.Answer{}}
+		logs: map[string]string{}, answers: map[string]fakedocker.Answer{}, tops: map[string]string{}}
 	n.fake.Func(n.answer)
 	return n
 }
@@ -160,7 +177,7 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 	last := plain[len(plain)-1]
 	// a container the fake's own model runs (the release work keeper's run -d, qits-5028)
 	ref := last
-	if key == "exec" && len(plain) > 1 {
+	if (key == "exec" || key == "top") && len(plain) > 1 {
 		ref = plain[1]
 	}
 	if n.find(ref) == nil && n.fake.Holds(ref) {
@@ -218,7 +235,17 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		if c == nil {
 			return noSuch(last), true
 		}
+		if slices.Contains(c.networks, plain[2]) {
+			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: endpoint with name " + c.name + " already exists in network " + plain[2] + "\n"}, true
+		}
 		c.networks = append(c.networks, plain[2])
+		return fakedocker.Answer{}, true
+	case "network-disconnect":
+		c := n.find(last)
+		if c == nil {
+			return noSuch(last), true
+		}
+		c.networks = slices.DeleteFunc(c.networks, func(on string) bool { return on == plain[len(plain)-2] })
 		return fakedocker.Answer{}, true
 	case "network-inspect":
 		return fakedocker.Answer{Out: "bridge\n"}, true
@@ -247,6 +274,11 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 			return noSuch(last), true
 		}
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
+	case "top":
+		if out, ok := n.tops[ref]; ok {
+			return fakedocker.Answer{Out: out}, true
+		}
+		return fakedocker.Answer{Out: topIdle}, true
 	case "exec":
 		// the shrink's look into a container: nothing runs, nothing holds the memory
 		if n.shrink == "" {
@@ -375,6 +407,10 @@ func (n *node) ps(args []string) string {
 	for _, c := range all {
 		ok := true
 		for _, f := range filters {
+			if network, is := strings.CutPrefix(f, "network="); is {
+				ok = ok && c.status == "running" && slices.Contains(c.networks, network)
+				continue
+			}
 			if !strings.HasPrefix(f, "label=") {
 				ok = false
 				continue

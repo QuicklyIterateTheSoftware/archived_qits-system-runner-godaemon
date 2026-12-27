@@ -373,6 +373,18 @@ func TestSecretFilesOutsideATmpfsAreRefusedWith73BeforeAnythingIsWritten(t *test
 		disk := filepath.Join(h.dir, "not-shm")
 		must(t, os.MkdirAll(disk, 0o755))
 		h.execs.d.Shm = filepath.Join(disk, "x.")
+		// The script reads a mount table of the test's own, so that the temporary directory may be a tmpfs.
+		mounts := filepath.Join(h.dir, "mounts")
+		h.writeFile(mounts, "test / ext4 rw 0 0\n")
+		real, read := h.execs.d.RunStdin, 0
+		h.execs.d.RunStdin = func(ctx context.Context, argv []string, stdin string, deadline time.Duration) runner.DockerResult {
+			argv = slices.Clone(argv)
+			for i, a := range argv {
+				read += strings.Count(a, "< /proc/mounts")
+				argv[i] = strings.ReplaceAll(a, "< /proc/mounts", "< '"+mounts+"'")
+			}
+			return real(ctx, argv, stdin, deadline)
+		}
 		r := h.startFiles("sf5", map[string]string{"QITS_STEP_TOKEN": "step-token-abcdef"}, "true")
 		status(t, protocol.StatusRefused, r)
 		if !strings.Contains(*r.Detail, "not a tmpfs") || !strings.Contains(*r.Detail, "was not started") {
@@ -382,6 +394,7 @@ func TestSecretFilesOutsideATmpfsAreRefusedWith73BeforeAnythingIsWritten(t *test
 			t.Fatal("written")
 		}
 		eq(t, 0, h.execs.Held())
+		eq(t, 1, read, "the START reads the test's mount table")
 		status(t, protocol.StatusOK, h.startFiles("sf6", map[string]string{"PLAIN": "x"}, "true"))
 		h.awaitEnd("sf6")
 	})

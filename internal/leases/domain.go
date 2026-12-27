@@ -54,6 +54,8 @@ type Domain struct {
 	deps        Deps
 	own         *ownImage
 	leftovers   leftovers
+	// beginning is how many image builds are being begun (imagebuilds.go).
+	beginning atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -598,11 +600,15 @@ func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecR
 }
 
 // Busy is why the node mirror may still be read through (qits-5199): a release
-// command that starts or runs, or a build of the shared builder; "" when there
-// is none. What docker does not say counts as running.
+// command that starts or runs, a step of a container's step daemon (qits-5338),
+// or a build on the shared builder; "" when there is none. What docker does not
+// say counts as running. One docker top per running release container at most.
 func (d *Domain) Busy(ctx context.Context) string {
 	if d.execs.Starting() {
 		return "a command starts"
+	}
+	if why := d.imageBuilds(ctx); why != "" {
+		return why
 	}
 	seen, err := d.containers.List(ctx)
 	if err != nil {
@@ -616,12 +622,12 @@ func (d *Domain) Busy(ctx context.Context) string {
 		case protocol.SlotImageBuild:
 			return "image build " + s.LeaseID + " runs"
 		case protocol.SlotRelease, "":
-			ids, err := d.execs.Running(ctx, s.ID, false)
-			if len(ids) > 0 {
-				return "exec " + ids[0] + " runs in lease " + s.LeaseID
-			}
+			what, err := d.execs.Reads(ctx, s.ID)
 			if err != nil {
 				return "it is not known what runs in lease " + s.LeaseID + ": " + err.Error()
+			}
+			if what != "" {
+				return what + " runs in lease " + s.LeaseID
 			}
 		}
 	}
@@ -629,7 +635,8 @@ func (d *Domain) Busy(ctx context.Context) string {
 }
 
 // Cut marks every release command that runs now: the node mirror is stopped
-// under it, so its failure says nothing of it (execs.CutDetail).
+// under it, so its failure says nothing of it (execs.CutDetail). A step of a
+// step daemon cannot be marked: its end goes to qits-release, not through here.
 func (d *Domain) Cut(ctx context.Context) {
 	seen, err := d.containers.List(ctx)
 	if err != nil {

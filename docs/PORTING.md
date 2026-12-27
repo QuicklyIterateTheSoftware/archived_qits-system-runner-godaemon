@@ -118,6 +118,7 @@ has work.
 |---------------------|---------------------------------------------------------------------------------|
 | `lease/<id>`        | `Leases.Converge(entry, ack.SlotImages)` or `Leases.Remove(id)`, coalesced: while one runs, any number of new estates leave one pending job, which converges to the *newest* entry |
 | `exec/<id>`         | `Leases.Exec(request)` per exec frame, in arrival order                          |
+| `image-build/<id>`  | `Leases.ImageBuild(request)` per image-build frame, in arrival order (qits-5338)  |
 | `node/converge`     | `Leases.OnAck(ack)` per Ack; per estate: `Leases.Estate(e)`, `Housekeeping.Reconcile(listed)`, `Housekeeping.HostCleanup(e.HostCleanup)`, then it feeds the lanes below |
 | `node/work-volumes` | `Leases.HoldWorkVolumes(e)`, coalesced                                           |
 | `node/purge`        | `Housekeeping.Purge(e)`, once every `lease/<id>` of that estate (and work-volumes) has drained, and only if that estate is still the newest |
@@ -187,7 +188,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | When                          | The dispatcher calls                                                      |
 |-------------------------------|---------------------------------------------------------------------------|
 | session start (every connect) | `Leases.Running()` -> `Session.Taken` for each not held                    |
-| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997; `projectSessions` unless docker is older than 26, qits-4739); the session sets `pullsBeforeDrain` to SELF_UPDATE |
+| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997; `sharedBuilder` when `Leases.SharesBuilder()`, qits-5338; `projectSessions` unless docker is older than 26, qits-4739); the session sets `pullsBeforeDrain` to SELF_UPDATE |
 | Ack (blank prefixes read nil) | `Facts.Start` (once), `node/converge: Leases.OnAck`, `node/mirror`, `node/buildplane`, `SignIns.OnAck`, `SignIns.ScheduleProbe(0)`, `Edge.Start`, a forced inventory, the 15 s / 5 s ticks; `Kick()` all when an estate already came this session |
 | dropped carried leases        | `Leases.Running()` -> re-hold the dropped ones still running              |
 | `estate`                      | the lanes above                                                           |
@@ -196,6 +197,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | `signIn`/`signInCode`/`signInCancel` | `SignIns` on the `signin` lane; a `signIn` with `renew` signs claude in although it is logged in (qits-4997) |
 | `docker`                      | `Housekeeping.Docker` -> one `docker-result`                              |
 | `exec`                        | `Leases.Exec` -> one `exec-result`; after CANCEL, `Kick(lease)`            |
+| `image-build`                 | `Leases.ImageBuild` -> one `image-build-result` (qits-5338)                |
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
 | `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): another version is pulled while the runner still serves; once the pull worked it sends `upgradeReady{version}` and drains the ledger. Its own version calls a pending rollover off and serves again (qits-4786) |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
@@ -241,6 +243,8 @@ constructor to replace is in `internal/wiring/wiring.go`.
         Warm(ctx, images []string)
         Look(ctx) (Look, error)
         Exec(ctx, request protocol.Exec) protocol.ExecResult
+        ImageBuild(ctx, request protocol.SharedImageBuild) protocol.ImageBuildResult
+        SharesBuilder() bool
         StopAll(ctx)
         Teardown() []runner.TeardownItem
         Passes() []runner.HousekeepingPass

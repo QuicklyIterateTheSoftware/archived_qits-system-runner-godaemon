@@ -6,12 +6,12 @@ require (
 	github.com/coder/websocket v1.8.16
 	github.com/pact-foundation/pact-go/v2 v2.9.1
 	qits.wohlben.eu/qits-egress-golden-masters v0.20261225.111327
-	qits.wohlben.eu/qits-idp-golden-masters v0.20261227.105632
+	qits.wohlben.eu/qits-idp-golden-masters v0.20261227.132202
 	qits.wohlben.eu/qits-integrations-golib v0.20261227.95558
 	qits.wohlben.eu/qits-network-access-golden-masters v0.20261227.105624
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261225.61424
-	qits.wohlben.eu/qits-system-golden-masters v0.20261227.23927
-	qits.wohlben.eu/qits-system-golib v0.20261227.102545
+	qits.wohlben.eu/qits-system-golden-masters v0.20261227.130513
+	qits.wohlben.eu/qits-system-golib v0.20261227.123316
 )
 
 require (
