@@ -192,7 +192,8 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
 - **The proof (qits-5502):** the update counts only when systemd has not restarted the new agent within 90 seconds of its
   start (`NRestarts`; by its process ID where systemd does not count). The runner looks every 10 seconds, and puts the old
   program and unit back together otherwise. It tells the control service of the new build only after that, so the next node
-  waits. This needs no network. A good update takes about 100 seconds.
+  waits. This needs no network. A good update takes about 100 seconds. One log line then says how long the proof took, and
+  `MainPID` and `NRestarts` before and after it.
   - The 90 seconds begin anew when a person restarts the agent, after a boot, and when 70 seconds or more lie between two
     looks, as when a laptop slept or the runner was replaced. The next runner goes on with a proof that this one began. A
     restart in such a gap does not count; an agent with a fault is restarted again.

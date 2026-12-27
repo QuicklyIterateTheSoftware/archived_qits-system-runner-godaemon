@@ -234,6 +234,15 @@ type agentRun struct {
 	Boot     string `json:"boot"`
 }
 
+// String is the run in systemd's words.
+func (r agentRun) String() string {
+	restarts := "not known"
+	if r.Restarts >= 0 {
+		restarts = strconv.Itoa(r.Restarts)
+	}
+	return fmt.Sprintf("MainPID %d, NRestarts %s", r.PID, restarts)
+}
+
 // restartedSince reports whether systemd has restarted the agent since the earlier run. A person's restart sets the counter to
 // 0, and so does a boot. Without the counter any other process counts.
 func (r agentRun) restartedSince(earlier agentRun) bool {
