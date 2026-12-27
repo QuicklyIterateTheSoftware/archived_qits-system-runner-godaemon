@@ -82,6 +82,7 @@ func (n *agentNode) InstallAgent(_ context.Context, sha, installed string) runne
 	}
 	return n.result
 }
+func (n *agentNode) UseOff(context.Context) runner.DockerResult { panic("only an admin asks for it") }
 func (n *agentNode) RestoreAgent(context.Context, string) runner.DockerResult {
 	n.did = append(n.did, "restore")
 	if n.restored.OK() {

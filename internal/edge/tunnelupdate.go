@@ -62,11 +62,13 @@ const (
 	RolledBack = 20
 	// NotPutBack is the helper's exit when the old one could not be put back, or not whole.
 	NotPutBack = 22
+	// Paused is the helper's exit when nothing was changed because the tunnel is paused (nodes-15).
+	Paused = 13
 )
 
 // TunnelScript is the helper's script; $1 is the mode (digest, install,
-// tunnel-read, tunnel-install, tunnel-restore or leave), $2 the staged file's
-// digest. QITS_HOST_ROOT and QITS_STAGE are unset in production and point a
+// tunnel-read, tunnel-install, tunnel-restore, leave or tunnel-pause), $2 the
+// staged file's digest, or the minutes of a pause, whose $3 is the last second it may begin in. QITS_HOST_ROOT and QITS_STAGE are unset in production and point a
 // test at a directory.
 //
 // Both installs keep the old one as .old, and put it back by renaming, which
@@ -75,7 +77,16 @@ const (
 //   - 0: updated;
 //   - 10, 11: not joined, or not prepared: nothing was changed;
 //   - 20 (RolledBack), 21: the old one is back, and stays up or does not;
-//   - 22 (NotPutBack): the old one is not back: the new one is still installed.
+//   - 22 (NotPutBack): the old one is not back: the new one is still installed;
+//   - 13 (Paused): the tunnel is paused, and either would start it. Nothing was changed.
+//
+// tunnel-pause stops the tunnel for $2 minutes, 1 to 15 (nodes-15). The machine's own systemd starts it again, whatever
+// becomes of this helper, the runner or the platform: the timer $T is there before the stop, which looks for it once more.
+// It has two clocks, because the first one stands still while the machine sleeps. After a boot there is no timer, but the
+// tunnel starts by itself: one that would not is not paused. The stop comes after 5 s, by systemd too, so that the answer
+// still gets through the tunnel. After the stop it looks whether the timer still waits, and else starts the tunnel itself:
+// the machine may have slept in between, and the timer gone off just before the stop. Its exits: 0; 10 not joined;
+// 14 refused; 15 the timer could not be made. Only at 0 is the tunnel stopped.
 const TunnelScript = `set -u
 H=${QITS_HOST_ROOT:-/proc/1/root}
 S=${QITS_STAGE:-/state}
@@ -93,7 +104,26 @@ if [ "$1" = tunnel-read ]; then
   exit 0
 fi
 host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+T=qits-node-tunnel-back
+paused() { [ "$(host systemctl is-active "$T.timer" 2>/dev/null)" = active ]; }
+if [ "$1" = tunnel-pause ]; then
+  case "$2" in [1-9]|1[0-5]) ;; *) echo "a pause is 1 to 15 minutes"; exit 14 ;; esac
+  [ "$(date +%s)" -le "$3" ] || { echo "the machine was too slow; nothing was done, try again"; exit 14; }
+  if paused; then echo "a pause runs already"; exit 14; fi
+  [ "$(host systemctl is-active "$U" 2>/dev/null)" = active ] || { echo "the tunnel does not run"; exit 14; }
+  [ "$(host systemctl is-enabled "$U" 2>/dev/null)" = enabled ] || { echo "the tunnel would not start after a restart of the machine"; exit 14; }
+  end=$(($(date +%s) + $2 * 60))
+  host systemd-run --quiet --collect --unit="$T" --description="Ends the pause of $U. Who and why: qits targets docker audit" \
+    --on-active="$2m" --on-calendar="@$end" --timer-property=AccuracySec=1s systemctl start "$U" && paused \
+    || { echo "the way back could not be set"; exit 15; }
+  host systemd-run --quiet --collect --unit="$U-pause" --description="Pauses $U" \
+    sh -c "sleep 5; systemctl is-active --quiet $T.timer || exit 0; systemctl stop $U; ! systemctl is-active --quiet $T.service && systemctl is-active --quiet $T.timer || systemctl start $U" \
+    || { host systemctl stop "$T.timer"; echo "the pause could not be set"; exit 15; }
+  echo "$end"; exit 0
+fi
+case "$1" in install|tunnel-install|tunnel-restore) if paused; then echo "the tunnel is paused"; exit 13; fi ;; esac
 if [ "$1" = leave ]; then
+  host systemctl stop "$U-pause.service" "$T.timer" 2>/dev/null # it would start the tunnel again
   host systemctl disable --now "$U" || { echo "could not disable $U"; exit 12; }
   echo left; exit 0
 fi
@@ -385,6 +415,8 @@ func (u *TunnelUpdate) Check(ctx context.Context) bool {
 		u.refused = append(u.refused, served)
 		u.log.Warn(fmt.Sprintf("system-runner put qits-node-tunnel %s back: %s (qits-network-access %s) did not stay up",
 			briefDigest(u.hostDigest), briefDigest(served), release))
+	case result.ExitCode == Paused:
+		u.log.Info("system-runner updates qits-node-tunnel after its pause")
 	case result.ExitCode == NotPutBack:
 		u.refused = append(u.refused, served)
 		u.log.Error(fmt.Sprintf("system-runner could not update qits-node-tunnel from %s to %s (qits-network-access %s): %s. On the node: %s",
@@ -625,6 +657,14 @@ func (h *dockerTunnelHost) Leave(ctx context.Context) runner.DockerResult {
 		return runner.DockerResult{ExitCode: 1, Stderr: err.Error()}
 	}
 	return h.docker.Run(ctx, argv)
+}
+
+func (h *dockerTunnelHost) PauseTunnel(ctx context.Context, minutes int, latest time.Time) runner.DockerResult {
+	image := h.image(ctx)
+	if image == "" {
+		return noImage
+	}
+	return tunnelHelper.run(ctx, h.docker, h.runnerID, image, h.log, "tunnel-pause", strconv.Itoa(minutes), strconv.FormatInt(latest.Unix(), 10))
 }
 
 func (h *dockerTunnelHost) SharedWithAnotherRunner(ctx context.Context) (bool, bool) {

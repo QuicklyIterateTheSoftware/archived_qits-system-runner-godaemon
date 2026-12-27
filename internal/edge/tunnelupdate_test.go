@@ -386,6 +386,7 @@ func TestTheLeaveHelperRunsTheScriptsLeaveMode(t *testing.T) {
 // binary is a new PID at every look (a crash loop).
 const binarySystemctl = "#!/bin/sh\n" +
 	"B=\"$QITS_HOST_ROOT/usr/local/bin/qits-node-tunnel\"\n" +
+	"[ \"$2\" != qits-node-tunnel-back.timer ] || { echo inactive; exit; }\n" + // no pause (nodes-15)
 	"echo \"$*\" >> \"$QITS_HOST_ROOT/systemctl.log\"\n" +
 	"case \"$1\" in\n" +
 	"  restart) exit 0 ;;\n" +
@@ -414,7 +415,8 @@ func TestTheScriptStopsAndDisablesTheUnit(t *testing.T) {
 	joinedBinaryHost(t, dir)
 	r := runScript(t, dir, binarySystemctl, "leave", "")
 	eq(t, scriptRun{0, "left"}, r)
-	eq(t, "disable --now qits-node-tunnel\n", readFile(t, filepath.Join(dir, "host/systemctl.log")))
+	eq(t, "stop qits-node-tunnel-pause.service qits-node-tunnel-back.timer\ndisable --now qits-node-tunnel\n", readFile(t, filepath.Join(dir, "host/systemctl.log")),
+		"the end of a pause would start it again")
 }
 
 func TestTheScriptHasNothingToLeaveOnAHostThatNeverJoined(t *testing.T) {

@@ -285,6 +285,9 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 		a.failed(ctx, offer, notBack(result, "the old program"))
 	case result.ExitCode == agentNoProgram:
 		a.failed(ctx, offer, "the new program does not start on this machine, or its unit could not be written; nothing was changed")
+	case result.ExitCode == agentPaused: // it counts as no try
+		a.say(slog.LevelInfo, "system-runner updates nodes-agent after the pause of qits-node-tunnel")
+		a.save(state)
 	case result.ExitCode == agentMoved:
 		a.say(slog.LevelInfo, "system-runner did not update nodes-agent: "+clip(result.Detail()))
 		a.save(agentState{})
@@ -514,7 +517,16 @@ func (a *NodesAgent) save(s agentState) bool {
 // whether it works, the other one stays. qits-node-tunnel is this runner's own way to the platform.
 type hostTurn struct {
 	mu   sync.Mutex
-	last time.Time // the end of the last change of qits-node-tunnel
+	last time.Time // the end of the last change of qits-node-tunnel; of a pause it is still to come
+}
+
+// now does a pause that an admin asks for, or nothing while an update of either service runs: whoever asks does not wait for that.
+func (h *hostTurn) now(do func() runner.DockerResult) (runner.DockerResult, bool) {
+	if !h.mu.TryLock() {
+		return runner.DockerResult{}, false
+	}
+	defer h.mu.Unlock()
+	return do(), true
 }
 
 // agentBegins reports whether the agent may be changed now. agentEnds has to follow.
@@ -535,6 +547,8 @@ func (h *hostTurn) agentEnds() { h.mu.Unlock() }
 type nodeHost interface {
 	TunnelHost
 	FileHost
+	// PauseTunnel stops the host's unit for so many minutes, or does nothing once it is later than latest: the helper's result.
+	PauseTunnel(ctx context.Context, minutes int, latest time.Time) runner.DockerResult
 }
 
 // tunnelTurn is a host whose changes of qits-node-tunnel wait until the agent's round ends: at most twice AgentWatch and an
@@ -548,7 +562,11 @@ type tunnelTurn struct {
 func (t tunnelTurn) change(do func() runner.DockerResult) runner.DockerResult {
 	t.turn.mu.Lock()
 	defer t.turn.mu.Unlock()
-	defer func() { t.turn.last = t.now() }()
+	defer func() {
+		if now := t.now(); now.After(t.turn.last) { // a try during a pause does not make its end earlier
+			t.turn.last = now
+		}
+	}()
 	return do()
 }
 

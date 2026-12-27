@@ -22,6 +22,7 @@ const (
 	agentMoved      = 10 // absent, stopped or replaced meanwhile: nothing was done
 	agentNotStaged  = 11 // could not prepare: nothing was changed
 	agentNoProgram  = 12 // the new program prints no unit: nothing was changed
+	agentPaused     = 13 // the tunnel is paused (nodes-15): nothing was changed. Only of install; look has a 13 of its own
 	agentBothFailed = 21 // the old one is back and does not stay up either
 	// agentDockerDown: the new agent is installed and up, but its service for containers did not stay up, or its unit could
 	// not be installed; that unit is back as it was, from what was kept beside it on the host, or the answer says that it
@@ -39,7 +40,9 @@ const (
 //     the new program prints, and puts both back when the new one does not stay up. The old ones stay as .old. It says
 //     "started <main PID> <NRestarts> <boot id>" of right after the restart, for whoever compares it with a later look;
 //   - restore <sha256 of the installed one>: puts the .old ones back;
-//   - mend: ends an update that was cut off, with the old ones.
+//   - mend: ends an update that was cut off, with the old ones;
+//   - use-off: "nodes-agent use off" on the host, which takes the routes of the shared networks away until an admin begins a
+//     new trial, and nothing else (nodes-15). Also for an agent that is stopped or half updated. Exit 14 when it did not work.
 //
 // nodes-agent.swap beside the program is there from before the first change until the new or the old pair is up. It has the
 // SHA-256 of both programs. When a read finds it, the helper itself was ended in between: a crash of the runner does not end
@@ -74,6 +77,8 @@ W=$B.swap
 no() { echo "$1"; case "$2" in read|look) exit 0 ;; esac; exit 10; }
 [ -f "$F" ] && [ -f "$B" ] || no absent "$1"
 host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+if [ "$1" = install ] && [ "$(host systemctl is-active qits-node-tunnel-back.timer 2>/dev/null)" = active ]; then echo "the tunnel is paused"; exit 13; fi
+if [ "$1" = use-off ]; then host /usr/local/bin/nodes-agent use off 2>&1 || exit 14; exit 0; fi
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 running() {
   case "$(host systemctl is-active "$1" 2>/dev/null)" in
@@ -274,6 +279,8 @@ type AgentHost interface {
 	MendAgent(ctx context.Context) runner.DockerResult
 	// RestoreAgent puts the kept program back in the place of the installed one: the helper's result.
 	RestoreAgent(ctx context.Context, installed string) runner.DockerResult
+	// UseOff takes the routes of the shared networks away: the helper's result.
+	UseOff(ctx context.Context) runner.DockerResult
 }
 
 // dockerAgentHost is the production node: helpers from the runner's own image.
@@ -325,6 +332,10 @@ func (h *dockerAgentHost) RestoreAgent(ctx context.Context, installed string) ru
 
 func (h *dockerAgentHost) MendAgent(ctx context.Context) runner.DockerResult {
 	return h.help(ctx, "mend")
+}
+
+func (h *dockerAgentHost) UseOff(ctx context.Context) runner.DockerResult {
+	return h.help(ctx, "use-off")
 }
 
 func (h *dockerAgentHost) LookAgent(ctx context.Context) (agentLook, error) {

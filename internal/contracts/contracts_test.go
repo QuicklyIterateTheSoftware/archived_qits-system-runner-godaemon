@@ -322,7 +322,8 @@ func (n *node) ReadTunnel(context.Context) (string, bool)            { return n.
 func (n *node) InstallTunnel(context.Context, string) runner.DockerResult {
 	return runner.DockerResult{}
 }
-func (n *node) RestoreTunnel(context.Context) runner.DockerResult { return runner.DockerResult{} }
+func (n *node) RestoreTunnel(context.Context) runner.DockerResult    { return runner.DockerResult{} }
+func (n *node) PauseTunnel(context.Context, int) runner.DockerResult { return runner.DockerResult{} }
 
 // --- helpers ------------------------------------------------------------------------------------
 
