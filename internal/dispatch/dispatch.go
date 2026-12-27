@@ -578,9 +578,6 @@ func (d *Dispatcher) onEstate(e protocol.Estate, unread map[runner.LeaseID]strin
 		}
 	}
 	d.mu.Unlock()
-	if len(e.WorkVolumes) == 0 { // here, as a newer estate may overtake this one's jobs
-		d.a.Leases.ForgetLeftovers()
-	}
 	if d.decommissioning.Load() {
 		return
 	}

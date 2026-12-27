@@ -37,8 +37,6 @@ type leftovers struct {
 	last   time.Time
 	// found is what the last look that got every answer found, by Leftover.String.
 	found map[string]foundLeftover
-	// forgot counts Forget, so that a look under way notices one.
-	forgot uint64
 	// warned is why the last look failed, "" when it did not.
 	warned string
 }
@@ -50,32 +48,17 @@ type foundLeftover struct {
 	holds uint64
 }
 
-// ForgetLeftovers begins the search anew (qits-5464): the estate holds no work
-// volume, which may be qits-system's own failure to read them.
-func (d *Domain) ForgetLeftovers() {
-	d.leftovers.mu.Lock()
-	defer d.leftovers.mu.Unlock()
-	d.leftovers.forgot++
-	d.leftovers.found = nil
-}
-
-func (d *Domain) forgottenSince(forgot uint64) bool {
-	d.leftovers.mu.Lock()
-	defer d.leftovers.mu.Unlock()
-	return d.leftovers.forgot != forgot
-}
-
 // LookForLeftovers is one look, when one is due. It asks all its questions
 // first; when docker or the keeper leaves one open, it removes nothing. What it
 // finds for the first time it only logs. What an earlier look found at least
 // LeftoversEvery ago, and every look since, it removes.
+//
+// An estate without work volumes is no look, and the names found are kept: a
+// quiet node often holds nothing for a while. When qits-system could not read
+// the volumes, it sends no estate at all (qits-5465).
 func (d *Domain) LookForLeftovers(ctx context.Context, newest func() (protocol.Estate, bool)) {
 	e, ok := newest()
-	if !ok {
-		return
-	}
-	if len(e.WorkVolumes) == 0 {
-		d.ForgetLeftovers()
+	if !ok || len(e.WorkVolumes) == 0 {
 		return
 	}
 	now := d.env.Clock()
@@ -86,7 +69,6 @@ func (d *Domain) LookForLeftovers(ctx context.Context, newest func() (protocol.E
 		return
 	}
 	s.looked, s.last = true, now
-	forgot := s.forgot
 	s.mu.Unlock()
 
 	holds := d.releaseWork.Holds() // before the questions: a hold beside them is seen
@@ -104,10 +86,6 @@ func (d *Domain) LookForLeftovers(ctx context.Context, newest func() (protocol.E
 
 	s.mu.Lock()
 	s.warned = ""
-	if s.forgot != forgot {
-		s.mu.Unlock()
-		return
-	}
 	before := s.found
 	s.found = map[string]foundLeftover{}
 	var due []volumes.Leftover
@@ -133,8 +111,8 @@ func (d *Domain) LookForLeftovers(ctx context.Context, newest func() (protocol.E
 			switch {
 			case ctx.Err() != nil || !ok:
 				return "there is no estate now that may decide it"
-			case len(e.WorkVolumes) == 0 || d.forgottenSince(forgot):
-				return "an estate holds no work volume"
+			case len(e.WorkVolumes) == 0:
+				return "the newest estate holds no work volume"
 			case d.estateNames(e, l.WorkKey):
 				return "the newest estate names it"
 			}

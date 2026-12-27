@@ -605,9 +605,10 @@ after its start that allows it, then every 30 minutes (`LeftoversEvery`).
   before each removal, never a snapshot): it came on the live connection, the
   codec refused no lease of it, and the runner is not decommissioned, closing or
   on its way out (`Session.Draining`). The Ack's slots do not count: a target for
-  release leases alone has 0 for good. It must hold a work volume: qits-system sends an empty
-  list also when it could not read them. One that holds none makes the looks
-  begin anew (`Leases.ForgetLeftovers`, called for every such estate).
+  release leases alone has 0 for good. It must hold a work volume: one that
+  holds none is no look, and nothing is removed for it. A quiet node often holds
+  nothing for a while, so the names found before are kept (qits-system sends no
+  estate at all when it could not read the volumes, qits-5465).
 - *What a leftover is*: a volume with the owner label; a directory `/work/rel-*`
   whose work volume docker says does not exist; a git volume with the owner label
   whose work volume does not exist. Its key is a request's (`names.IsRequestKey`),

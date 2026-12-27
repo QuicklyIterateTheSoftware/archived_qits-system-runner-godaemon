@@ -52,9 +52,6 @@ func (fx *leaving) give(e protocol.Estate) {
 	fx.mu.Lock()
 	fx.estate = e
 	fx.mu.Unlock()
-	if len(e.WorkVolumes) == 0 {
-		fx.d.ForgetLeftovers()
-	}
 	_ = fx.d.Estate(context.Background(), e)
 }
 
@@ -232,10 +229,6 @@ func TestNothingIsRemovedWithoutAnEstateThatMayDecideIt(t *testing.T) {
 			fx.round(held(other))
 		},
 		"it holds no work volume": func(fx *leaving) { fx.round(held()) },
-		"one between held no work volume": func(fx *leaving) {
-			fx.give(held())
-			fx.round(held(other))
-		},
 		// each question docker and the keeper are asked
 		"volume ls": func(fx *leaving) {
 			fx.node.script("volume-ls", 1, "", noDocker)
@@ -295,8 +288,8 @@ func TestNoEstateIsNoLook(t *testing.T) {
 }
 
 // A look that got no answer keeps the names it knew, says the cause once, and
-// the next one removes them. One after an estate without work volumes begins anew.
-func TestAFailedLookForgetsNothingAndAnEmptyEstateEverything(t *testing.T) {
+// the next one removes them.
+func TestAFailedLookKeepsTheNames(t *testing.T) {
 	fx := newLeaving(t)
 	fx.folder(aged4, weeks)
 	fx.round(held(other))
@@ -312,37 +305,27 @@ func TestAFailedLookForgetsNothingAndAnEmptyEstateEverything(t *testing.T) {
 	if fx.at(aged4) || fx.said("found a leftover") != 1 {
 		t.Fatal(fx.logs.String())
 	}
-
-	fx.folder(aged4, weeks)
-	fx.clock.add(half)
-	fx.round(held(other))
-	eq(t, 2, fx.said("found a leftover"))
-	fx.clock.add(half)
-	fx.round(held())
-	fx.round(held(other))
-	if !fx.at(aged4) {
-		t.Fatal("the names were forgotten")
-	}
-	eq(t, 3, fx.said("found a leftover"))
-	fx.clock.add(half)
-	fx.round(held(other))
-	if fx.at(aged4) {
-		t.Fatal(fx.logs.String())
-	}
 }
 
-// The leases area itself asks nothing for an estate without work volumes.
+// An estate without work volumes is no look: the leases area asks docker
+// nothing for it, and the names found before are kept.
 func TestAnEstateWithoutWorkVolumesIsNoLook(t *testing.T) {
 	fx := newLeaving(t)
 	fx.folder(aged4, weeks)
 	fx.round(held(other))
-	fx.clock.add(half)
-	fx.fake.Reset()
-	empty := func() (protocol.Estate, bool) { return held(), true }
-	fx.d.LookForLeftovers(context.Background(), empty)
-	eq(t, 0, len(fx.fake.Calls()))
-	fx.lookOnly()
-	if !fx.at(aged4) || fx.said("found a leftover") != 2 {
+	eq(t, 1, fx.said("found a leftover"))
+	for range 2 { // between two looks, and when one is due
+		fx.clock.add(half * 3 / 4)
+		fx.give(held())
+		fx.fake.Reset()
+		fx.lookOnly()
+		eq(t, 0, len(fx.fake.Calls()))
+		if !fx.at(aged4 + "/in") {
+			t.Fatal(fx.logs.String())
+		}
+	}
+	fx.round(held(other))
+	if fx.at(aged4) || fx.said("found a leftover") != 1 {
 		t.Fatal(fx.logs.String())
 	}
 }
@@ -366,8 +349,7 @@ func TestTheLastQuestionIsAskedOfTheNewestEstate(t *testing.T) {
 			fx.estate = held()
 			fx.mu.Unlock()
 		}},
-		"one held nothing": {change: func(fx *leaving) { fx.give(held()); fx.give(held(other)) }},
-		"purged":           {change: func(fx *leaving) { e := held(other); e.Purges = []string{work(stts4)}; fx.give(e) }},
+		"purged": {change: func(fx *leaving) { e := held(other); e.Purges = []string{work(stts4)}; fx.give(e) }},
 		"held and let go": {
 			at: func(argv []string) bool { return slices.Contains(argv, volumes.Folders) },
 			change: func(fx *leaving) {

@@ -35,7 +35,6 @@ func (l *lookingLeases) LookForLeftovers(_ context.Context, newest func() (proto
 }
 
 func (l *lookingLeases) SweepPurged(context.Context) { l.add("sweep") }
-func (l *lookingLeases) ForgetLeftovers()            { l.add("forget") }
 
 func (l *lookingLeases) add(call string) {
 	l.mu.Lock()
@@ -154,23 +153,6 @@ func TestALookMayUseTheEstateAfterAnUnreadableOne(t *testing.T) {
 	if give(e) || !give(holding("rel-a")) {
 		t.Fatal(l.usable)
 	}
-}
-
-// Every estate without work volumes makes the looks begin anew, also one a
-// newer estate overtakes before its own jobs run.
-func TestAnEstateWithoutWorkVolumesIsNeverMissed(t *testing.T) {
-	l := &lookingLeases{}
-	d, s, give := looking(t, l)
-	give(holding("rel-a"))
-	at, end := make(chan struct{}), make(chan struct{})
-	d.lanes.Submit(laneConverge, func(context.Context) { close(at); <-end })
-	<-at
-	d.OnFrame(context.Background(), holding(), s)
-	d.OnFrame(context.Background(), holding("rel-a"), s)
-	if did := l.did(); !slices.Equal(did, []string{"look", "sweep", "forget"}) {
-		t.Fatal(did)
-	}
-	close(end)
 }
 
 var _ leases.Leases = (*lookingLeases)(nil)

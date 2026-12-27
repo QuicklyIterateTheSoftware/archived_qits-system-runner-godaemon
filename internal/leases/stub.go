@@ -51,8 +51,6 @@ func (s *Stub) SweepPurged(context.Context) {}
 
 func (s *Stub) LookForLeftovers(context.Context, func() (protocol.Estate, bool)) {}
 
-func (s *Stub) ForgetLeftovers() {}
-
 func (s *Stub) Converge(_ context.Context, entry protocol.LeaseEntry, _ protocol.SlotImages) Outcome {
 	if entry.Desired == protocol.DesiredEnded {
 		return Outcome{State: protocol.LeaseEnded}
