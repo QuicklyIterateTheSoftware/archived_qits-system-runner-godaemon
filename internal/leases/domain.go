@@ -54,6 +54,8 @@ type Domain struct {
 	deps        Deps
 	own         *ownImage
 	leftovers   leftovers
+	// beginning is how many image builds are being begun (imagebuilds.go).
+	beginning atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -598,11 +600,14 @@ func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecR
 }
 
 // Busy is why the node mirror may still be read through (qits-5199): a release
-// command that starts or runs, or a build of the shared builder; "" when there
+// command that starts or runs, or a build on the shared builder; "" when there
 // is none. What docker does not say counts as running.
 func (d *Domain) Busy(ctx context.Context) string {
 	if d.execs.Starting() {
 		return "a command starts"
+	}
+	if why := d.imageBuilds(ctx); why != "" {
+		return why
 	}
 	seen, err := d.containers.List(ctx)
 	if err != nil {

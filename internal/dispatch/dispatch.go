@@ -7,6 +7,9 @@
 //	lease/<id>        one lease's convergence and removal, in order, coalesced
 //	                  to the newest estate entry: Leases.Converge / Leases.Remove
 //	exec/<id>         one lease's exec frames, in arrival order: Leases.Exec
+//	image-build/<id>  one lease's image-build frames, in arrival order, so that
+//	                  no end overtakes its begin; apart from exec/<id>, as a
+//	                  begin may start the builder: Leases.ImageBuild
 //	node/converge     Ack handling and each estate's node-level part, in order
 //	node/work-volumes Leases.HoldWorkVolumes, coalesced
 //	node/purge        Housekeeping.Purge, after the estate's leases converged
@@ -108,6 +111,9 @@ func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
 
 // ExecLane is lease id's exec lane.
 func ExecLane(id runner.LeaseID) string { return "exec/" + string(id) }
+
+// ImageBuildLane is the lane of lease id's image builds on the shared builder.
+func ImageBuildLane(id runner.LeaseID) string { return "image-build/" + string(id) }
 
 // Dispatcher implements session.Domain.
 type Dispatcher struct {
@@ -240,6 +246,8 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
 		// A signIn with renew signs in although claude is logged in (qits-4997).
 		RenewsSignIn: true,
+		// It answers image-build frames with a builder of its own (qits-5338).
+		SharedBuilder: d.a.Leases.SharesBuilder(),
 		// qits-4739: only an engine too old says no. One whose version is not
 		// known counts as able: the launch asks again, and never shows a
 		// project's lease the shared session files.
@@ -385,6 +393,8 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 		d.onDocker(ctx, m, s)
 	case protocol.Exec:
 		d.onExec(ctx, m, s)
+	case protocol.SharedImageBuild:
+		d.onImageBuild(ctx, m, s)
 	default:
 		d.log.Debug("system-runner ignored a " + f.FrameType())
 	}
@@ -437,6 +447,34 @@ func (d *Dispatcher) onExec(ctx context.Context, r protocol.Exec, s runner.Sessi
 	}
 }
 
+func (d *Dispatcher) onImageBuild(ctx context.Context, r protocol.SharedImageBuild, s runner.Session) {
+	answer := func(status protocol.DockerStatus, msg string) {
+		_ = s.Send(ctx, protocol.ImageBuildResult{RequestID: r.RequestID, Status: status, Detail: &msg})
+	}
+	if d.decommissioning.Load() {
+		if r.Op == protocol.ImageBuildEnd { // the builder goes with the target; asked again, nobody could end it
+			answer(protocol.StatusOK, refusedDecommissioning)
+			return
+		}
+		answer(protocol.StatusRefused, refusedDecommissioning)
+		return
+	}
+	if !d.lanes.Submit(ImageBuildLane(runner.LeaseID(r.LeaseID)), func(ctx context.Context) {
+		if d.closing.Load() {
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		result := d.a.Leases.ImageBuild(ctx, r)
+		if ctx.Err() != nil { // cut short: what it says is of the runner's end, not of the build
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		_ = s.Send(ctx, result)
+	}) {
+		answer(protocol.StatusFailed, failedStopping)
+	}
+}
+
 // Quiescent reports no work queued or running on a lane that changes the
 // node (changesNode): the rollover waits for it before it starts the
 // successor. Java: SystemRunnerDomain.inFlight, which counts only estates
@@ -453,7 +491,7 @@ func (d *Dispatcher) Quiescent() bool { return d.lanes.Idle(changesNode) }
 var readsOnly = map[string]bool{laneReport: true, laneUsage: true, laneHealth: true, laneWarm: true}
 
 // changesNode reports whether a lane's work changes the node, so that a
-// hand-over waits for it (Quiescent): a lease's convergence and its execs, the
+// hand-over waits for it (Quiescent): a lease's convergence, its execs and its image builds, the
 // estate's node part, the work volumes, a purge and the deletion of what it
 // moved away, an operator's docker request, the node mirror, the build plane,
 // and a sign-in. A lane key that is not named in readsOnly counts: a lane added

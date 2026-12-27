@@ -336,6 +336,12 @@ func TestADecommissioningTargetRefusesDockerAndExec(t *testing.T) {
 	d.OnFrame(ctx, protocol.Docker{RequestID: "7a2d1c9f-3b5e-4e7c-8d2f-1b2c3d4e5f60", Op: protocol.DockerListContainers}, s)
 	d.OnFrame(ctx, protocol.Exec{RequestID: "6f1c0b8e-2a4d-4d6b-9c1e-0a1b2c3d4e5f", Op: protocol.ExecStates, LeaseID: "x"}, s)
 	r1, r2 := <-s.frame, <-s.frame
+	d.OnFrame(ctx, protocol.SharedImageBuild{RequestID: "b", Op: protocol.ImageBuildBegin, LeaseID: "x", BuildID: "s"}, s)
+	d.OnFrame(ctx, protocol.SharedImageBuild{RequestID: "e", Op: protocol.ImageBuildEnd, LeaseID: "x", BuildID: "s"}, s)
+	// The end is taken: its caller asks until it is, and the builder goes with the target.
+	if b, e := (<-s.frame).(protocol.ImageBuildResult), (<-s.frame).(protocol.ImageBuildResult); b.Status != protocol.StatusRefused || e.Status != protocol.StatusOK {
+		t.Fatal(b, e)
+	}
 	if r1.(protocol.DockerResult).Status != protocol.StatusRefused || r2.(protocol.ExecResult).Status != protocol.StatusRefused {
 		t.Fatal(r1, r2)
 	}
@@ -355,7 +361,7 @@ func TestEveryDomainGoldenFrameIsDispatchedWithoutPanic(t *testing.T) {
 		d.OnFrame(ctx, f, s)
 	}
 	caps := d.Capabilities(ctx, session.HostFacts{Docker: true, Arch: "amd64", OS: "linux"})
-	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn {
+	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn || caps.SharedBuilder {
 		t.Fatalf("%+v", caps)
 	}
 }

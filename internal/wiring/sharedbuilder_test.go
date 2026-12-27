@@ -45,6 +45,9 @@ func TestTheRunnerGivesABuildTheSharedBuilder(t *testing.T) {
 	if err := l.Estate(t.Context(), protocol.Estate{Leases: []protocol.LeaseEntry{e}}); err != nil {
 		t.Fatal(err)
 	}
+	if !l.SharesBuilder() {
+		t.Fatal("the hello would not say that the runner has a shared builder")
+	}
 	r := l.Exec(t.Context(), protocol.Exec{RequestID: "q", Op: protocol.ExecStart, LeaseID: lease, ExecID: &id, Argv: []string{"true"},
 		Env: map[string]string{"QITS_IMAGE_BUILD_SHARED": "svc||Dockerfile|"}})
 	// The fake docker starts no command, but the builder is up and joined by then.

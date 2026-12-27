@@ -81,7 +81,8 @@ func ParseRecords(out string) ([]Record, error) {
 
 // Build is one image build on the shared builder.
 type Build struct {
-	// Exec is the build's lease and command id.
+	// Exec is the build's id: its lease and command, or its lease and the id
+	// its caller gave it (leases/imagebuilds.go).
 	Exec string `json:"exec"`
 	// Request is the release request's work key, Image what it built.
 	Request string    `json:"request"`
