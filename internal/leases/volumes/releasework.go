@@ -104,8 +104,8 @@ type ReleaseWork struct {
 	warned map[string]string
 	// unlisted: Purged may hold entries that left lacks. So it is at the start.
 	unlisted bool
-	// goSwept is the day SweepGo last deleted up to; SweepGo's alone.
-	goSwept string
+	// goSwept is when SweepGo last deleted; SweepGo's alone.
+	goSwept time.Time
 	// left is the listed entries that are not deleted yet; Sweep's alone.
 	left []string
 }
