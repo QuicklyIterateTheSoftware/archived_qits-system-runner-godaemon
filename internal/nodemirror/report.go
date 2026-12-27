@@ -52,6 +52,12 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 			detail += ", not in the builder's toml"
 		}
 	}
+	if failed, ok := data["failedImage"].(map[string]any); ok {
+		detail += fmt.Sprintf(", %s did not serve, %s: the image before runs until %s", failed["image"], failed["why"], failed["until"])
+	}
+	if waits, ok := data["replacement"].(map[string]any); ok {
+		detail += fmt.Sprintf(", to be replaced since %s, at %s at the latest, while %s", waits["since"], waits["until"], waits["waits"])
+	}
 	if hold, ok := data["hold"].(map[string]any); ok {
 		detail += fmt.Sprintf(", to be stopped since %s, no release step and no image build starts while %s", hold["since"], hold["waits"])
 	}
@@ -70,7 +76,10 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 // {git, artifacts}: the last probe of each part, reached, unreachable or
 // unknown (timed out). routing is mirror, githost, unreachable, unwritten, or
 // unknown (timed out) while the last git probe timed out and the file names
-// no mirror. While release steps and image builds wait for the mirror's end there is hold
+// no mirror. A mirror that is to go while something reads through it has
+// replacement {since, until, waits}: until when at the latest, and what for. An
+// image that did not serve is failedImage {image, until, why}: when it is tried again.
+// While release steps and image builds wait for the mirror's end there is hold
 // {since, waits}: since when, and what for. A reset that is asked for and not
 // done is in resetWaits, by git, artifacts and images: {generation, since, waits}.
 func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]any {
@@ -138,9 +147,16 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 		}
 		data["resetWaits"] = waits
 	}
+	if t := a.trial; !t.until.IsZero() {
+		data["failedImage"] = map[string]any{"image": t.image, "until": t.until.UTC().Format(time.RFC3339), "why": t.why}
+	}
+	if w := a.wait; !w.since.IsZero() && w.waits != "" {
+		data["replacement"] = map[string]any{"since": w.since.UTC().Format(time.RFC3339),
+			"until": w.until.UTC().Format(time.RFC3339), "waits": w.waits}
+	}
 	if a.holdingLocked() {
-		since, waits := a.hold.since, a.hold.waits
-		if !a.within(since) {
+		since, waits := a.hold.since, a.wait.waits
+		if !a.within(since, SwapMax) {
 			since, waits = a.hold.reset, a.hold.resetWaits
 		}
 		data["hold"] = map[string]any{"since": since.UTC().Format(time.RFC3339), "waits": waits}

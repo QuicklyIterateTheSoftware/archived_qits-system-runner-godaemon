@@ -155,7 +155,7 @@ steps and talks to qits-release itself.
   when the mirror is routed (qits-5510). The replacement of a mirror does not change them. After the mirror is switched on or
   off, a running container keeps the old ones until it is made again. This matters for the preparer, which runs for a long time.
 - **The work volume** in the preparer is the folder `/work/<work key>`. The step daemon refuses a step while it is missing.
-- **While the mirror is not routed**, or is about to be replaced or reset, image builds and steps wait. The step daemon reads
+- **While the mirror is not routed**, or is being replaced or about to be reset, image builds and steps wait. The step daemon reads
   that from a file (see "Replacing the node mirror").
 - **Memory:** a larger limit is set at once. Before a smaller one, the runner asks the docker engine, on its socket, how much memory
   the container uses that the kernel cannot take back (`internal/leases/shrink.go`, qits-4348). It does not enter the container:
@@ -179,10 +179,25 @@ A release step reads its git, artifacts and images through the node mirror and c
 mirror is stopped only when no release step and no image build runs on the node (qits-5199, `internal/nodemirror/hold.go`).
 This holds for a new image or configuration, and for switching the mirror off. A reset is not that patient, see the next section.
 
-- **The hold:** once the new image is on the node, no new release step starts, as its step daemon is told (see below), and no
-  new build of the shared image builder (`REFUSED`, which qits-release reads as a wait). What runs keeps the old mirror. Workspaces, agents and release
-  containers go on. The runner looks again every 15 seconds. While the mirror is gone, no new release container is made until
-  its git and artifacts are routed again (qits-5510).
+Two mirrors cannot run side by side: both write the same volumes and answer at the same addresses, which release containers
+have in their environment from their start.
+
+- **The wait:** once the new image is on the node, the runner looks every 15 seconds for a moment in which nothing runs. It
+  refuses nothing meanwhile (qits-5569): steps and image builds start and use the old mirror.
+- **The limit of the wait** is 2 hours when only the image changes (`IdleWait`), else 10 minutes (`ChangeWait`), as the old
+  mirror may have a client that is gone. Measured on 2026-12-27 over 24 hours on three nodes: the longest time without an idle moment was 41
+  minutes. A restart of the runner begins the wait anew.
+- **The hold** is for the swap alone: no release step starts, as its step daemon is told (see below), and no build of the shared
+  image builder (`REFUSED`, which qits-release reads as a wait). It begins when a look finds nothing running; a second look
+  follows, and what has started in between keeps its mirror and ends the hold. It lasts a minute at most (`SwapMax`), whatever
+  docker or the runner does. After it the steps wait until the new mirror's git and artifacts are routed, and no new
+  release container is made until then (qits-5510). The runner looks every 2 seconds for that minute. Workspaces, agents and
+  release containers go on.
+- **At the limit** nothing new starts until the next look, at least 10 seconds later (`SwapHold`). Then the mirror goes anyway, with a warning. A step that ran then and fails is
+  reported as lost by its step daemon, which reads `mirror-stopped`, and qits-release runs it again.
+- **A new image that does not serve** (`internal/nodemirror/trial.go`): one that cannot be started, or is not healthy after 40
+  seconds, goes, and the old image runs again. The new one is tried again after an hour, or at once when another image is
+  wanted. A change of more than the image has no way back, nor has a swap in whose 40 seconds the runner itself restarts.
 - **What counts as running:** read from outside with one `docker top` for each running release container, the preparer among
   them, so it is right after a restart of the runner too (`internal/leases/steps.go`). This look enters no container.
   - A step of the container's step daemon (qits-5338): a child process of `qits-release-service step-daemon`. A container whose
@@ -195,8 +210,6 @@ This holds for a new image or configuration, and for switching the mirror off. A
     not (busybox), each running release container counts.
   - The same look is taken right before the runner replaces a running release container, as after a changed mount: the old one
     runs on for its steps, 30 minutes at most (`StepWaitMax`, qits-5526, `internal/leases/stepwait.go`).
-- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway, with a warning. A step that ran then and fails is
-  reported as lost by its step daemon, which reads `mirror-stopped`, and qits-release runs it again.
 - **The steps of a step daemon** start without asking the runner. So the runner writes two files to the node's git routing
   volume, which each release container and preparer mounts read-only at `/run/qits-node-mirror` (qits-5518,
   `internal/nodemirror/tell.go`). The step daemon of qits-release-service reads them.
@@ -208,9 +221,8 @@ This holds for a new image or configuration, and for switching the mirror off. A
   - A write that fails is logged and delays the replacement by its own docker calls only, each 30 seconds at most.
   - A container that was made before the mount came runs on without it.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
-- **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
-  the runner does. A restart of the runner begins it anew.
-- **To see it:** the log says when it begins, what for, and how long it took; the `nodeMirror` health check has `hold`.
+- **To see it:** the log says when the wait begins, what for, and how long it took. The `nodeMirror` health check has
+  `replacement` (`since`, `until`, `waits`) during the wait, `hold` during a hold, and `failedImage` (`image`, `until`, `why`).
 
 ## Resetting the node mirror
 
