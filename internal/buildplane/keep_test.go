@@ -75,6 +75,30 @@ func TestTheNewestReleaseOfABaseStays(t *testing.T) {
 	}
 }
 
+// A leftover of before is the newest one here, but not the latest: a pin says so.
+func TestAPulledReleaseGoesOnceAPinNamesANewerOne(t *testing.T) {
+	records := []Record{
+		rec("base0001", "", 0),
+		rec("release1", pull(host+"qits/workspace-base:2026.1215.110230", "a"), 1, "base0001"),
+		rec("release2", pull(host+"qits/workspace:2026.1215.110230", "b"), 1),
+	}
+	for pin, want := range map[string][]string{
+		"qits/workspace-base:2026.1227.20453":  {"release2"},
+		"qits/workspace-base:2026.1214.235959": {"base0001", "release1", "release2"},
+		"other/workspace-base:2026.1227.20453": {"base0001", "release1", "release2"},
+	} {
+		if got := kept(records, []string{pin}, nil); !slices.Equal(got, want) {
+			t.Errorf("%s pinned: keeps %v, want %v", pin, got, want)
+		}
+	}
+	// an open request built on it: in use, so it stays
+	builds := CurrentBuilds([]Build{{Exec: "1", Request: "rel-1", Image: "svc", Started: t0, Ended: true, Layers: []string{"release1"}}},
+		func(string) bool { return true })
+	if got := kept(records, []string{"qits/workspace-base:2026.1227.20453"}, builds); !slices.Contains(got, "release1") || !slices.Contains(got, "base0001") {
+		t.Errorf("used by an open request: keeps %v", got)
+	}
+}
+
 func TestIntermediateLayersOfOpenRequestsAndLatestBuildsStay(t *testing.T) {
 	records := []Record{
 		rec("base0001", pull("docker.io/library/base:1", "a"), 0),

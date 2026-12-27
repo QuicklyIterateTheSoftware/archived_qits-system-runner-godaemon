@@ -14,7 +14,8 @@ import (
 // in use, plus the latest. No size and no age rule. A layer stays when
 //
 //   - a pin names the base image it was pulled for,
-//   - it is of the newest release of an image that was pulled,
+//   - it is of the newest release of an image that was pulled, and no pin
+//     names a newer one,
 //   - a build of an open release request used it,
 //   - the latest build of an image used it (or reused it: Reused), or
 //   - a build that is running now may use it;
@@ -212,7 +213,8 @@ func Keep(records []Record, pins []string, builds []Build) map[string]bool {
 }
 
 // currentBases is the pulled images that stay, as name:tag@digest: those a pin
-// names and the newest release of each. A tag that moved keeps its latest digest.
+// names, and the newest release of each unless a pin names a newer one: then it
+// is neither in use nor the latest. A tag that moved keeps its latest digest.
 func currentBases(records []Record, pins []string) map[string]bool {
 	type base struct {
 		digest string
@@ -235,11 +237,19 @@ func currentBases(records []Record, pins []string) map[string]bool {
 	out := map[string]bool{}
 	for image, b := range seen {
 		name, tag := splitTag(image)
-		if newest[name] == tag && tag != "" || slices.ContainsFunc(pins, func(pin string) bool { return sameImage(image, pin) }) {
+		if newest[name] == tag && tag != "" && !slices.ContainsFunc(pins, func(pin string) bool { return newerRelease(name, tag, pin) }) ||
+			slices.ContainsFunc(pins, func(pin string) bool { return sameImage(image, pin) }) {
 			out[image+"@"+b.digest] = true
 		}
 	}
 	return out
+}
+
+// newerRelease says whether pin names a newer release of the image name than tag.
+func newerRelease(name, tag, pin string) bool {
+	pin, _, _ = strings.Cut(strings.TrimSpace(pin), "@")
+	pinned, release := splitTag(pin)
+	return calver(release) != nil && slices.Compare(calver(release), calver(tag)) > 0 && sameImage(name, pinned)
 }
 
 const pulledFrom = "pulled from "
