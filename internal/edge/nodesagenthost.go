@@ -32,7 +32,8 @@ const (
 //
 //   - read: "absent", "stopped", or "<sha256> <build>" of the installed program ("-" when it names no build);
 //     "half" when an update was cut off in the middle: the next step is mend;
-//   - look: "absent", "stopped", "half", or "<sha256> <main PID> <NRestarts, - when systemd has none> <boot id>";
+//   - look: "absent", "stopped", "half", or "<sha256> <main PID> <NRestarts, - when systemd has none> <boot id>",
+//     or exit 13 when systemd does not say;
 //   - install <sha256 of the staged one> <sha256 of the installed one>: swaps the program and its systemd unit, which
 //     the new program prints, and puts both back when the new one does not stay up. The old ones stay as .old. It says
 //     "started <main PID> <NRestarts> <boot id>" of right after the restart, for whoever compares it with a later look;
@@ -83,14 +84,15 @@ running "$U" || no stopped "$1"
 # half: the last update was cut off. A mark that names another program is of one that a person has replaced since.
 half() { [ -f "$W" ] && grep -qF "$(sum "$B")" "$W"; }
 case "$1" in read|look|install) if half; then no half "$1"; fi ;; esac
-# state is the main PID of $U, how often systemd restarted it since the last start by hand, and the boot.
+# state is the main PID of $U, how often systemd restarted it since the last start by hand, and the boot. It
+# fails when systemd does not say the PID: only a 0 of its own means that there is no process.
 state() {
-  p=$(host systemctl show -p MainPID --value "$U" 2>/dev/null)
-  n=$(host systemctl show -p NRestarts --value "$U" 2>/dev/null)
+  p=$(host systemctl show -p MainPID --value "$U") && n=$(host systemctl show -p NRestarts --value "$U") || p=
+  case "$p" in ''|*[!0-9]*) echo "systemd does not say how $U runs" >&2; return 1 ;; esac
   i=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-  echo "${p:-0} ${n:--} ${i:--}"
+  echo "$p ${n:--} ${i:--}"
 }
-if [ "$1" = look ]; then echo "$(sum "$B") $(state)"; exit 0; fi
+if [ "$1" = look ]; then r=$(state) || exit 13; echo "$(sum "$B") $r"; exit 0; fi
 if [ "$1" = read ]; then
   b=$(tr -cs 'a-z0-9:-' '\n' < "$B" | grep -Eo 'nodes-agent-build:[0-9a-f]{64}' | head -n 1 | cut -d: -f2)
   echo "$(sum "$B") ${b:--}"; exit 0

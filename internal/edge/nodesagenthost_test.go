@@ -30,10 +30,14 @@ case "$1" in
     grep -q crash "$c" && { echo activating; exit 3; }
     echo active ;;
   show)
+    [ -f "$H/show-fails" ] && { cat "$H/show-fails"; [ ! -s "$H/show-fails" ]; exit; }
+    case "$*" in
+      *NRestarts*) [ ! -f "$H/count-fails" ] || exit 1 ;;
+    esac
     case "$*" in
       *NRestarts*) [ -f "$H/old-systemd" ] || cat "$H/restarts" 2>/dev/null || echo 0; exit 0 ;;
     esac
-    if grep -q crash "$c"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else echo 42; fi ;;
+    if grep -q crash "$c"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else cat "$H/pid" 2>/dev/null || echo 42; fi ;;
   *) echo "$*" >> "$H/systemctl.log" ;;
 esac
 `
@@ -455,6 +459,20 @@ func TestTheAgentScriptLooks(t *testing.T) {
 	eq(t, 3, look().Run.Restarts)
 	write(t, filepath.Join(m.dir, "host/old-systemd"), "")
 	eq(t, -1, look().Run.Restarts, "a systemd without the counter")
+	write(t, filepath.Join(m.dir, "host/pid"), "0\n")
+	eq(t, 0, look().Run.PID, "a real 0")
+
+	// systemd that does not answer is no agent without a process.
+	for _, c := range [][2]string{{"show-fails", ""}, {"show-fails", "Failed to connect to bus"}, {"count-fails", ""}} {
+		file := filepath.Join(m.dir, "host", c[0])
+		write(t, file, c[1])
+		r := m.run(t, "look")
+		eq(t, 13, r.exit, c)
+		check(t, strings.Contains(r.out, "systemd does not say how nodes-agent runs"), r.out)
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
 	write(t, filepath.Join(m.dir, "host/stopped"), "")
 	eq(t, agentLook{Why: "stopped"}, look())
 	eq(t, "", m.log(t), "a look changes nothing")
