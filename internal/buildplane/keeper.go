@@ -334,7 +334,7 @@ func (k *Keeper) note(records []Record, i int) {
 	b.Layers = UsedSince(records, b.Started)
 	before := -1
 	for j, o := range k.state.Builds {
-		if j != i && o.Image == b.Image && o.Layers != nil && o.Started.Before(b.Started) &&
+		if j != i && o.step() == b.step() && o.Layers != nil && o.Started.Before(b.Started) &&
 			(before < 0 || o.Started.After(k.state.Builds[before].Started)) {
 			before = j
 		}
@@ -467,7 +467,7 @@ func (k *Keeper) keep(records []Record) (map[string]bool, string) {
 	for i, b := range k.state.Builds {
 		builds[i] = b.Build
 	}
-	current := CurrentBuilds(builds, func(request string) bool {
+	current := CurrentBuilds(builds, k.state.Pins, func(request string) bool {
 		open, known := k.open(request)
 		unknown = unknown || !known
 		return open
