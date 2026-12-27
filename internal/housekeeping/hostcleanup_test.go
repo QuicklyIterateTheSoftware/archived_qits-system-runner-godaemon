@@ -356,8 +356,76 @@ func TestAnImageAContainerRunsOnIsKeptInUseByItsIdEvenAfterItsTagHasMoved(t *tes
 	body := f.cleanup.Images(ctx, false, 2*time.Hour, nil, nil).Images
 	equalMaps(t, map[string]string{idMoved: "IN_USE", idSmall: "IN_USE", idBig: "IN_USE"}, imageReasons(body.Kept))
 	equal(t, 0, len(f.fake.starting("docker image rm")))
-	equalSlices(t, []string{"docker inspect --type container --format {{.Image}} " + cRunning + " " + cStopped},
+	equalSlices(t, []string{"docker inspect --type container --format {{.Image}} {{.Config.Image}} " + cRunning + " " + cStopped},
 		f.fake.starting("docker inspect"))
+}
+
+// qits-5448: a dry run that asks for digests names what the registry has to keep for each image in
+// use, on both of docker's image stores.
+func TestADryRunNamesTheRegistryDigestsOfTheImagesInUseWhenAsked(t *testing.T) {
+	const app, tools = "registry.qits.example/qits/app", "registry.qits.example:5000/qits/build-images/release-tools"
+	index, manifest, other := "@sha256:"+strings.Repeat("a", 64), "@sha256:"+strings.Repeat("b", 64), "@sha256:"+strings.Repeat("c", 64)
+	f := newCleanupFixture()
+	f.fake.answer("docker ps -a -q --no-trunc", strings.Join([]string{hex64(1), hex64(2), hex64(3), hex64(4), hex64(5)}, "\n"))
+	f.fake.answer("docker inspect --type container", strings.Join([]string{
+		idSmall + " " + tools + index, // a release lease, started by digest
+		idBig + " " + app + ":7",      // by a tag the image still has
+		idMoved + " " + app + ":latest",
+		idYoung + " built-here",
+		idUnpinned + " " + strings.Repeat("7", 12), // by its id
+	}, "\n"))
+	f.fake.answer("docker image ls --all --no-trunc", strings.Join([]string{
+		idSmall + "|<none>|<none>|" + hcOld + "|5MB",
+		idBig + "|" + app + "|7|" + hcOld + "|5MB",
+		idMoved + "|<none>|<none>|" + hcOld + "|5MB",
+		idYoung + "|<none>|<none>|" + hcOld + "|5MB",
+		idUnpinned + "|<none>|<none>|" + hcOld + "|5MB",
+		idDangling + "|<none>|<none>|" + hcOld + "|5MB",
+	}, "\n"))
+	f.fake.answer("docker image inspect", `[
+	 {"Id":"`+idSmall+`","RepoDigests":["`+tools+index+`"]},
+	 {"Id":"`+idBig+`","RepoDigests":["`+app+manifest+`","`+app+index+`","other.example/app`+other+`"]},
+	 {"Id":"`+idMoved+`","RepoDigests":[],"Descriptor":{"digest":"`+idMoved+`"}},
+	 {"Id":"`+idYoung+`","RepoDigests":null},
+	 {"Id":"`+idUnpinned+`","RepoDigests":[],"Descriptor":{"digest":"`+idUnpinned+`"}}]`)
+
+	got := map[string][]string{}
+	for _, image := range f.cleanup.ImagesRequest(context.Background(), ptr(`{"dryRun":true,"digests":true}`)).Images.Kept {
+		got[image.ID] = image.Digests
+	}
+	for id, want := range map[string][]string{
+		idSmall:    {tools + index},
+		idBig:      {"other.example/app" + other, app + index, app + manifest},
+		idMoved:    {app + "@" + idMoved}, // the containerd store, where the id is the manifest
+		idYoung:    nil,
+		idUnpinned: nil,
+	} {
+		equalSlices(t, want, got[id])
+	}
+
+	// Without the question nothing is inspected and the report is the one of before.
+	f.fake.clear()
+	f.node()
+	report := f.cleanup.ImagesRequest(context.Background(), ptr(`{"dryRun":true}`))
+	equal(t, 0, len(f.fake.starting("docker image inspect")))
+	equal(t, false, strings.Contains(report.Encode(), "digests"))
+}
+
+func TestTheDigestsOfAnImageThatWentAreLeftOutAndAnUnreadableOneFailsTheDryRun(t *testing.T) {
+	f := newCleanupFixture()
+	f.fake.answer("docker ps -a -q --no-trunc", cRunning)
+	f.fake.answer("docker inspect --type container", idSmall+" registry.qits.example/app:1")
+	f.fake.answer("docker image ls --all --no-trunc", idSmall+"|<none>|<none>|"+hcOld+"|5MB")
+	ask := func() Report {
+		return f.cleanup.ImagesRequest(context.Background(), ptr(`{"dryRun":true,"digests":true}`))
+	}
+
+	f.fake.answerWith("docker image inspect", 1, "[]\n", "Error response from daemon: No such image: "+idSmall)
+	equal(t, true, ask().OK())
+	f.fake.answerWith("docker image inspect", 1, "", "Cannot connect")
+	equal(t, false, ask().OK())
+	f.fake.answer("docker image inspect", "oops")
+	equal(t, false, ask().OK())
 }
 
 func TestTheContainersAreInspectedInBatches(t *testing.T) {
@@ -371,8 +439,8 @@ func TestTheContainersAreInspectedInBatches(t *testing.T) {
 	f.cleanup.Images(ctx, true, 0, nil, nil)
 	inspects := f.fake.starting("docker inspect")
 	equal(t, 2, len(inspects))
-	equal(t, InspectBatch+6, len(strings.Split(inspects[0], " ")))
-	equal(t, 1+6, len(strings.Split(inspects[1], " ")))
+	equal(t, InspectBatch+7, len(strings.Split(inspects[0], " ")))
+	equal(t, 1+7, len(strings.Split(inspects[1], " ")))
 }
 
 func hex64(i int) string {
