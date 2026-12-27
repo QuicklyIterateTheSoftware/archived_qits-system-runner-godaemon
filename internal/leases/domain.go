@@ -25,6 +25,9 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
+// ShrinkRetryEvery is how often every held shrink is tried again, the Java look's tick.
+const ShrinkRetryEvery = 15 * time.Second
+
 // Domain is the leases area: the lease-related half of the Java
 // SystemRunnerDomain over LeaseLauncher, ImagePulls, PullRoom,
 // LeaseImagesPass, ReleaseWork, TargetVolumes and LeaseContainers.
@@ -74,6 +77,7 @@ type Domain struct {
 	staleWarned  map[string]bool
 	offWarned    map[string]bool
 	ciCachesGone bool
+	quick        map[string]bool
 
 	stepLook time.Duration
 }
@@ -90,6 +94,8 @@ type Seams struct {
 	UserNamespaces *slots.UserNamespaceProfile
 	// StepLook is how long docker may take over one look at what runs in a container (steps.go); 0 is stepLook.
 	StepLook time.Duration
+	// NoTicker leaves the shrink retry ticker off.
+	NoTicker bool
 }
 
 // New is the leases area over env, with the other areas' ports in deps.
@@ -105,7 +111,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	}
 	d := &Domain{env: env, log: log, targetID: targetID, names: names.New(targetID), deps: deps, network: network,
 		unnameable: map[string]bool{}, digests: map[string]*string{}, undigested: map[string]time.Time{},
-		staleWarned: map[string]bool{}, offWarned: map[string]bool{}}
+		staleWarned: map[string]bool{}, offWarned: map[string]bool{}, quick: map[string]bool{}}
 	if d.stepLook = seams.StepLook; d.stepLook == 0 {
 		d.stepLook = stepLook
 	}
@@ -138,9 +144,10 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		containers: d.containers, pulls: d.pulls, network: network, releaseWork: d.releaseWork, userns: userns,
 		sessions: newProjectSessions(env.Docker, d.names, d.volumes, volumes.NewHelpers(targetID, env.Docker, log),
 			d.containers.Deadline),
-		deps: deps, probeImage: d.probeImage, now: env.Clock, log: log,
-		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{},
-		silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
+		deps: deps, shrink: newShrinks(env.Docker, env.Clock, log, d.stepLook), probeImage: d.probeImage,
+		now: env.Clock, log: log, quick: d.quickRetry,
+		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
+		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
 		found: map[string]foundContainer{}, replacing: map[string]string{}, kept: map[string]bool{},
 		waitsSince: map[string]time.Time{}}
 	d.launcher.heldKey = d.holdsWorkKey
@@ -156,6 +163,10 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	if env.Settings.StateDir != "" {
 		d.launcher.marks = statefile.In(env.Settings.StateDir, ReplacingFile)
 		d.launcher.loadReplacing()
+	}
+	if !seams.NoTicker {
+		d.wg.Add(1)
+		go d.tick()
 	}
 	return d, nil
 }
@@ -409,9 +420,14 @@ func (d *Domain) Estate(_ context.Context, e protocol.Estate) error {
 	}
 	d.mu.Unlock()
 	d.releaseWork.SetActive(preparer)
+	d.launcher.shrink.Retain(running)
 	d.launcher.Retain(running)
 	// tried again from the server's estate after its pause, never from a re-convergence
 	d.pulls.RetryReported()
+	// a held shrink is tried again by its lease's convergence, which this estate brings
+	for _, id := range d.launcher.HeldShrinks() {
+		d.launcher.RetryShrink(id)
+	}
 	return nil
 }
 
@@ -568,6 +584,53 @@ func (d *Domain) typeOf(seen containers.Seen) protocol.SlotType {
 		return entry.SlotType
 	}
 	return protocol.SlotType(seen.SlotType)
+}
+
+// quickRetry tries a shrink that was just held again within seconds (qits-4348).
+func (d *Domain) quickRetry(leaseID string) {
+	d.mu.Lock()
+	if d.quick[leaseID] || d.closed.Load() {
+		d.mu.Unlock()
+		return
+	}
+	d.quick[leaseID] = true
+	d.mu.Unlock()
+	time.AfterFunc(ShrinkRetryQuick, func() {
+		d.mu.Lock()
+		delete(d.quick, leaseID)
+		d.mu.Unlock()
+		if !d.closed.Load() && d.launcher.RetryShrink(leaseID) && d.env.Kick != nil {
+			d.env.Kick(runner.LeaseID(leaseID))
+		}
+	})
+}
+
+// tick tries every held shrink again every ShrinkRetryEvery, as the Java look does.
+func (d *Domain) tick() {
+	defer d.wg.Done()
+	t := time.NewTicker(ShrinkRetryEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+			d.RetryShrinks()
+		}
+	}
+}
+
+// RetryShrinks asks every lease whose smaller memory waits to try it again.
+func (d *Domain) RetryShrinks() {
+	var ids []runner.LeaseID
+	for _, id := range d.launcher.HeldShrinks() {
+		if d.launcher.RetryShrink(id) {
+			ids = append(ids, runner.LeaseID(id))
+		}
+	}
+	if len(ids) > 0 && d.env.Kick != nil {
+		d.env.Kick(ids...)
+	}
 }
 
 // StopAll stops every running lease container (decommission). Java: stopOwnWork.

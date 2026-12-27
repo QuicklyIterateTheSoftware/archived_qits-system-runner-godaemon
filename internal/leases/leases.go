@@ -1,7 +1,7 @@
 // Package leases converges the leases qits-system places on the target: their
 // containers, networks, volumes and images. Release steps run in the step
 // daemon of each release container, which talks to qits-release itself
-// (qits-5338): nothing here runs a command in a lease.
+// (qits-5338): nothing here runs a step in a lease.
 //
 // Java classes this area ports (system-runner/src/main/java/.../systemrunner):
 // SlotPolicy, LeaseLauncher, LeaseContainers, LeaseNetwork,

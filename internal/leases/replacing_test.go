@@ -18,7 +18,7 @@ func (fx *fixture) successor() *Domain {
 	fx.t.Helper()
 	next, err := NewWith(runner.Env{Settings: fx.d.env.Settings, Docker: fx.d.env.Docker, Log: fx.d.env.Log, Now: fx.clock.Now,
 		Kick: func(...runner.LeaseID) {}}, Deps{OwnImage: fx.d.deps.OwnImage},
-		Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil)})
+		Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), NoTicker: true})
 	if err != nil {
 		fx.t.Fatal(err)
 	}

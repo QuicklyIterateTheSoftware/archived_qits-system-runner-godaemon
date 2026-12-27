@@ -9,11 +9,12 @@
 > **The release exec manager is gone (qits-5338).** Release steps run in the
 > step daemon of each release container, which talks to qits-release itself.
 > The runner no longer answers `exec` frames (the dispatcher drops them,
-> unanswered), runs no command in a lease and pushes no `exec-exited`;
+> unanswered), runs no release step in a lease and pushes no `exec-exited`;
 > `internal/leases/execs`, `Leases.Exec`, the `exec/<id>` lane and
 > `wiring.ExecWatchers` are deleted. What leaned on the execs changed with it:
-> a smaller memory limit is applied as asked (qits-release orders resize
-> against steps), a preparer of a changed spec is replaced once its new image
+> the look before a smaller memory limit (`internal/leases/shrink.go`) no longer
+> knows a command's cancel, start limit or end and asks `docker top` whether a
+> step runs instead, a preparer of a changed spec is replaced once its new image
 > is here (qits-release drains it first), and the node mirror's hold marks
 > nothing at its limit. What runs in a release container is told by `docker top`
 > (`internal/leases/steps.go`). Where this record names those parts it
@@ -108,7 +109,8 @@ Added since the first brief (source-compatible; qits-4383/4386/4390):
 
 `Env.Kick(ids...)` asks the dispatcher to converge those leases again from the
 newest estate (all when none), each on its own lane; call it when something a
-lease waited for is done (a pull finished). Java: `reconvergeSoon`. `Env.Report(force)` asks for an
+lease waited for is done (a pull finished, a shrink may go on). Java:
+`reconvergeSoon`, `retryShrinksSoon`. `Env.Report(force)` asks for an
 inventory. Neither blocks.
 
 Names (container, helper, state volume, node objects `qits-system-runner-<purpose>-<id8>`,
@@ -227,7 +229,7 @@ constructor to replace is in `internal/wiring/wiring.go`.
 | Java | Go file |
 |---|---|
 | SlotPolicy (+SlotPolicyGoldenTest) | slotpolicy.go |
-| LeaseLauncher (converge, memory changes) | launcher.go |
+| LeaseLauncher (converge, memory changes, shrinks) | launcher.go, shrink.go |
 | LeaseContainers (Seen listing) | containers.go |
 | LeaseExecs | — (removed, qits-5338) |
 | LeaseNetwork | network.go |
@@ -264,8 +266,8 @@ Constructor: `newLeases(env, edge.Edge, facts.Facts)` (resolvers from edge,
 cgroup memory from facts).
 
 Checklist: [ ] SlotPolicy plan from the Ack, golden test ported
-[ ] create/start/recreate on specHash; memory change by memoryGeneration,
-a smaller one applied as asked (qits-5338) [ ] spec, adopt and imageBuild arrive as decoded
+[ ] create/start/recreate on specHash; memory change by memoryGeneration;
+shrink held while the memory in use does not fit [ ] spec, adopt and imageBuild arrive as decoded
 protocol values: never log spec env [ ] node volumes (owned + nodeGit) on Ack
 [ ] work volume per lease, idempotent [ ] pulls bounded by PullRoom, STARTING
 with detail, Kick when done, retryReported per server estate

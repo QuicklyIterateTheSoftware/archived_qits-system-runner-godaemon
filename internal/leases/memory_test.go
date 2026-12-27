@@ -3,17 +3,25 @@ package leases
 import (
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 )
 
 // EstateReconcileTest's memory cases: a running lease's memory changed in
-// place (qits-3601) and the generation the limit is (qits-3983). A smaller
-// limit is no longer held back while processes live (qits-4348): qits-release
-// shrinks a lease only once its step's exit is in (qits-5338).
+// place (qits-3601), the generation the limit is (qits-3983), and the
+// smaller limit held back while the memory in use does not fit (qits-4348). The
+// look itself is tested in shrink_test.go.
 
 const oneG, twoG = int64(1 << 30), int64(2 << 30)
+
+// inUse is a look that finds bytes in use which the kernel cannot reclaim.
+func inUse(bytes int64) string { return "need " + itoa(bytes) + "\ndone\n" }
+
+// topStep is docker top of a release container whose step daemon runs a step.
+const topStep = topIdle + "5030                5021                Ss                  /usr/bin/bash -c ./mvnw verify\n"
 
 func granted(id, memory string, generation int64) protocol.LeaseEntry {
 	e := pipeline(id, h1, memory)
@@ -127,28 +135,226 @@ func TestTheInventoryReportsTheMemoryGenerationOnlyOfTheLimitTheRunnerApplied(t 
 	}
 }
 
-// qits-5338: qits-release orders a lease's memory against its steps, so a
-// smaller limit is applied as asked, at once, and nothing is looked into first.
-func TestASmallerMemoryIsAppliedAsAsked(t *testing.T) {
+func TestASmallerMemoryWaitsForWhatCannotBeReclaimedAndIsTriedAgainWithoutAnEstate(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
 	fx.converge(granted(l1, "2g", 5))
 	if generation(fx.look()[l1]) != 5 {
 		t.Fatal(fx.look())
 	}
+	fx.node.shrinkLook(inUse(oneG + 1))
+	fx.converge(granted(l1, "1g", 6))
+	if len(fx.updates()) != 0 {
+		t.Fatal("the limit stays")
+	}
+	r := fx.look()[l1]
+	if *r.MemoryLimitBytes != twoG || generation(r) != 6 {
+		t.Fatalf("reported at the size it has, as the answer to the current entry: %+v", r)
+	}
+	// tried again: each retry the dispatcher's kick brings
+	for i := 0; i < ShrinkWarnAttempt; i++ {
+		fx.d.RetryShrinks()
+		fx.converge(granted(l1, "1g", 6))
+	}
+	kept := strings.Count(fx.logs.String(), itoa(oneG+1)+" bytes in use cannot be reclaimed")
+	if kept != 2 || !strings.Contains(fx.logs.String(), "level=WARN msg=\"system-runner keeps lease") {
+		t.Fatalf("one INFO, one WARN: %s", fx.logs)
+	}
+	// too little left free below the limit holds it as well
+	fx.node.shrinkLook(inUse(oneG - ShrinkMargin + 1))
+	fx.d.RetryShrinks()
+	fx.converge(granted(l1, "1g", 6))
+	if len(fx.updates()) != 0 {
+		t.Fatal(fx.updates())
+	}
+	// 32 MiB of headroom left: applied at the next retry, with no estate sent
+	fx.node.shrinkLook(inUse(oneG - ShrinkMargin))
+	fx.d.RetryShrinks()
 	fx.converge(granted(l1, "1g", 6))
 	eq(t, []string{updateTo(oneG)}, fx.updates())
 	if r := fx.look()[l1]; *r.MemoryLimitBytes != oneG || generation(r) != 6 {
 		t.Fatalf("%+v", r)
 	}
-	eq(t, 0, len(fx.fake.CallsOf("exec")))
 }
 
-// A restarted runner applies a smaller limit at once too: it noted none.
-func TestTheFirstShrinkARestartedRunnerSeesIsAppliedAtOnce(t *testing.T) {
+func TestAConvergenceOfAHeldShrinkWithoutARetryOnlyNotesTheEntry(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
+	fx.node.shrinkLook(inUse(twoG))
+	fx.converge(granted(l1, "1g", 6))
+	looks := len(fx.fake.CallsOf("exec"))
+	fx.converge(granted(l1, "1g", 7))
+	if len(fx.fake.CallsOf("exec")) != looks {
+		t.Fatal("a convergence of a lease whose shrink waits just notes the entry")
+	}
+	if generation(fx.look()[l1]) != 7 {
+		t.Fatal(fx.look())
+	}
+}
+
+func TestAHeldShrinkWaitsForTheStepThatRunsAndIsThenApplied(t *testing.T) {
+	fx := newFixture(t)
+	c := fx.runningRelease(l1, twoG)
+	fx.converge(granted(l1, "2g", 5))
+	fx.node.shrinkLook(inUse(twoG))
+	fx.converge(granted(l1, "128m", 6))
+	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 6 {
+		t.Fatalf("%+v", r)
+	}
+	before := strings.Count(fx.logs.String(), "level=WARN")
+	fx.node.shrinkLook("")
+	fx.node.top(c, topStep)
+	fx.d.RetryShrinks()
+	fx.converge(granted(l1, "1g", 7))
+	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 7 {
+		t.Fatalf("%+v", r)
+	}
+	for i := 0; i < ShrinkWarnAttempt+1; i++ {
+		fx.d.RetryShrinks()
+		fx.converge(granted(l1, "1g", 7))
+	}
+	if len(fx.updates()) != 0 || strings.Count(fx.logs.String(), "level=WARN") != before {
+		t.Fatalf("the limit stays while a step runs, unwarned: %v %s", fx.updates(), fx.logs)
+	}
+	fx.node.top(c, topIdle)
+	fx.d.RetryShrinks()
+	fx.converge(granted(l1, "1g", 7))
+	eq(t, []string{updateTo(oneG)}, fx.updates())
+	if r := fx.look()[l1]; generation(r) != 7 || *r.MemoryLimitBytes != oneG {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAShrinkHeldForAMomentIsTriedAgainWithinSeconds(t *testing.T) {
+	fx := newFixture(t)
+	fx.runningRelease(l1, twoG)
+	fx.converge(granted(l1, "2g", 5))
+	fx.node.shrinkLook(inUse(twoG))
+	fx.converge(granted(l1, "1g", 6))
+	fx.node.shrinkLook("done\n")
+	select {
+	case ids := <-fx.kicks:
+		eq(t, []string{l1}, ids)
+	case <-time.After(ShrinkRetryQuick + 5*time.Second):
+		t.Fatal("no quick retry")
+	}
 	fx.converge(granted(l1, "1g", 6))
 	eq(t, []string{updateTo(oneG)}, fx.updates())
-	eq(t, int64(6), generation(fx.look()[l1]))
+}
+
+func TestAShrinkThatRunningWorkHoldsForTenMinutesIsWarnedOfOnce(t *testing.T) {
+	fx := newFixture(t)
+	c := fx.runningRelease(l1, twoG)
+	fx.node.top(c, topStep)
+	fx.converge(granted(l1, "1g", 6))
+	for i := 0; i < ShrinkWarnAttempt+1; i++ {
+		fx.d.RetryShrinks()
+		fx.converge(granted(l1, "1g", 6))
+	}
+	if strings.Contains(fx.logs.String(), "level=WARN") {
+		t.Fatal(fx.logs)
+	}
+	fx.clock.add(ShrinkWarnAfter)
+	for i := 0; i < 3; i++ {
+		fx.d.RetryShrinks()
+		fx.converge(granted(l1, "1g", 6))
+	}
+	if n := strings.Count(fx.logs.String(), "level=WARN"); n != 1 || !strings.Contains(fx.logs.String(), "a step runs in it and may have started under a larger limit") {
+		t.Fatalf("%d %s", n, fx.logs)
+	}
+}
+
+func TestALookThatHangsHoldsNoOtherLeaseUp(t *testing.T) {
+	fx := newFixture(t)
+	fx.runningRelease(l1, twoG)
+	fx.node.image(wsImage)
+	fx.fake.Hang("exec", 3*time.Second)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); fx.converge(granted(l1, "1g", 6)) }()
+	await(t, "the look began", func() bool { return len(fx.fake.CallsOf("exec")) > 0 })
+	began := time.Now()
+	if o := fx.converge(workspace(l2, h2)); !o.Running {
+		t.Fatalf("%+v %s", o, detail(o))
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Fatalf("the other lease took %s", took)
+	}
+	wg.Wait()
+}
+
+func TestAnOrdinaryShrinkIsAppliedWhileAStepRuns(t *testing.T) {
+	fx := newFixture(t)
+	c := fx.runningRelease(l1, twoG)
+	fx.converge(granted(l1, "2g", 5))
+	fx.node.top(c, topStep)
+	fx.converge(granted(l1, "1g", 6))
+	eq(t, []string{updateTo(oneG)}, fx.updates())
+}
+
+func TestTheFirstShrinkARestartedRunnerSeesWaitsForTheStepThatRuns(t *testing.T) {
+	fx := newFixture(t)
+	c := fx.runningRelease(l1, twoG)
+	fx.node.top(c, topStep)
+	fx.converge(granted(l1, "1g", 6))
+	if len(fx.updates()) != 0 || generation(fx.look()[l1]) != 6 {
+		t.Fatal(fx.updates())
+	}
+	fx.node.top(c, topIdle)
+	fx.d.RetryShrinks()
+	fx.converge(granted(l1, "1g", 6))
+	eq(t, []string{updateTo(oneG)}, fx.updates())
+}
+
+func TestANewStepsLargerMemoryIsSetWhileAShrinkWaited(t *testing.T) {
+	fx := newFixture(t)
+	fx.runningRelease(l1, twoG)
+	fx.node.shrinkLook(inUse(twoG))
+	fx.converge(granted(l1, "1g", 6))
+	fx.converge(granted(l1, "3g", 7))
+	eq(t, []string{updateTo(3 << 30)}, fx.updates())
+	if generation(fx.look()[l1]) != 7 || len(fx.d.launcher.HeldShrinks()) != 0 {
+		t.Fatal(fx.look())
+	}
+}
+
+// A daemon's step that needs more than it declared, or what one left behind, is the
+// container's memory like any other: the limit stays although no step is waited for.
+func TestASmallerMemoryDoesNotKillAStepThatUsesMoreThanItDeclared(t *testing.T) {
+	fx := newFixture(t)
+	c := fx.runningRelease(l1, twoG)
+	fx.converge(granted(l1, "2g", 5))
+	fx.node.top(c, topStep)
+	fx.node.shrinkLook(inUse(oneG + oneG/2))
+	fx.converge(granted(l1, "1g", 6))
+	if len(fx.updates()) != 0 {
+		t.Fatalf("the limit went below the memory in use: %v", fx.updates())
+	}
+	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 6 {
+		t.Fatalf("qits-system is told the size it keeps: %+v", r)
+	}
+}
+
+// A workspace's processes are no steps: none keeps the first smaller limit after a restart.
+func TestOnlyAReleaseContainerIsAskedForSteps(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.image(wsImage)
+	e := workspace(l2, h2)
+	fx.converge(e)
+	eq(t, 0, len(fx.fake.CallsOf("top")))
+	if w := fx.d.launcher.shrink.Look(t.Context(), e, lease(l2), oneG, true, true).waits; w != nil {
+		t.Fatal(w)
+	}
+	eq(t, 0, len(fx.fake.CallsOf("top")))
+}
+
+func TestAnEstateTriesAHeldShrinkAgain(t *testing.T) {
+	fx := newFixture(t)
+	fx.runningRelease(l1, twoG)
+	fx.node.shrinkLook(inUse(twoG))
+	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{granted(l1, "1g", 6)}})
+	eq(t, 0, len(fx.updates()))
+	fx.node.shrinkLook("")
+	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{granted(l1, "1g", 6)}})
+	eq(t, []string{updateTo(oneG)}, fx.updates())
 }

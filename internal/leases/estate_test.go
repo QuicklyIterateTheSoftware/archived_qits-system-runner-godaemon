@@ -456,3 +456,21 @@ func TestASlowVolumeCreateOfOneLeaseDelaysNoOtherLease(t *testing.T) {
 func volumesShape(p *slots.Policy) volumes.Shape {
 	return volumes.Shape{Type: p.Type, Preparer: p.Preparer(), AgentVolumes: p.AgentVolumes(), WorkVolume: p.WorkVolume}
 }
+
+// qits-4809: the stand-in of a lease whose entry cannot be read keeps its work volume from a purge
+// (housekeeping asks WorkVolumeOf), and its container is looked at like any other.
+func TestTheStandInOfAnUnreadableLeaseKeepsItsVolumeAndItsContainer(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.seen(l1, "running", 0, "RELEASE", h1, "old-mounts")
+	e := release(l1, h2)
+	e.Spec = nil
+	if err := fx.d.Estate(context.Background(), protocol.Estate{Leases: []protocol.LeaseEntry{e}}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := fx.d.WorkVolumeOf(e); !ok || v != work(deref(e.WorkVolume)) {
+		t.Fatal(v, ok)
+	}
+	if r := fx.look()[l1]; r.State != protocol.LeaseRunning || deref(r.SpecHash) != h1 {
+		t.Fatalf("%+v", r)
+	}
+}

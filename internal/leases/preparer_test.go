@@ -85,7 +85,6 @@ func TestAnOldPreparerRunsUntilTheNewImageIsHere(t *testing.T) {
 	if fx.pullsOf(toolsNext) != 1 || fx.d.launcher.Kept(l1) {
 		t.Fatal(fx.fake.Joined())
 	}
-	eq(t, 0, len(fx.fake.CallsOf("exec")))
 	if strings.Contains(fx.logs.String(), "could not converge lease "+l1) {
 		t.Fatal(fx.logs)
 	}

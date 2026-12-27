@@ -148,7 +148,7 @@ image is unpacked once for the node (qits-5447).
 
 ## Release steps
 
-The runner makes the release containers, but starts no command in them (qits-5338). The step daemon in the container runs the
+The runner makes the release containers, but starts no step in them (qits-5338). The step daemon in the container runs the
 steps and talks to qits-release itself.
 
 - **The mirror's addresses** are in the environment of the container from the moment it is made. So the container is made only
@@ -156,7 +156,12 @@ steps and talks to qits-release itself.
   off, a running container keeps the old ones until it is made again. This matters for the preparer, which runs for a long time.
 - **The work volume** in the preparer is the folder `/work/<work key>`. The step daemon refuses a step while it is missing.
 - **While the mirror is not routed** or is about to be replaced, only image builds wait. Other steps start.
-- **Memory:** a new limit is set at once, also a smaller one. qits-release must ask only for what the steps that still run need.
+- **Memory:** a larger limit is set at once. Before a smaller one, the runner looks how much memory the container uses that the
+  kernel cannot take back (`internal/leases/shrink.go`, qits-4348). The limit goes down only when 32 MiB stay free above that.
+  Otherwise the container keeps its larger limit, and the inventory reports that size to qits-system. The runner tries again
+  three times within seconds, then every 15 seconds, and warns once when it goes on.
+  A limit that was kept, and the first smaller one after a start of the runner, also wait until no step runs: a step may have
+  started under the larger limit.
 - **A new spec:** the runner replaces the old container as soon as the new image is on the node, also under a step.
   qits-release waits for the preparer's steps before it changes the spec.
 - **After an update** from a runner that ran commands: a command that still runs goes on to its end, but nobody reads its

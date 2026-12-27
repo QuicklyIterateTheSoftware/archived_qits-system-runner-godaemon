@@ -71,6 +71,8 @@ type node struct {
 	answers    map[string]fakedocker.Answer
 	seq        int
 	format     string
+	// shrink is what the look before a smaller memory limit answers (memoryScript).
+	shrink string
 	// tops is what docker top says of a container, by id; topIdle without one.
 	tops map[string]string
 }
@@ -87,6 +89,12 @@ const topIdle = topHead +
 func (n *node) top(c *ctr, out string) {
 	n.mu.Lock()
 	n.tops[c.id] = out
+	n.mu.Unlock()
+}
+
+func (n *node) shrinkLook(out string) {
+	n.mu.Lock()
+	n.shrink = out
 	n.mu.Unlock()
 }
 
@@ -266,10 +274,18 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		}
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
 	case "top":
-		if out, ok := n.tops[ref]; ok {
-			return fakedocker.Answer{Out: out}, true
+		if c := n.find(ref); c != nil {
+			if out, ok := n.tops[c.id]; ok {
+				return fakedocker.Answer{Out: out}, true
+			}
 		}
 		return fakedocker.Answer{Out: topIdle}, true
+	case "exec":
+		// the look into a container before a smaller limit: nothing holds the memory
+		if n.shrink == "" {
+			return fakedocker.Answer{Out: "need 1048576\ndone\n"}, true
+		}
+		return fakedocker.Answer{Out: n.shrink}, true
 	case "volume-inspect":
 		vols := n.fake.Volumes()
 		if _, ok := vols[last]; !ok {
@@ -522,7 +538,7 @@ func newFixture(t *testing.T, opts ...option) *fixture {
 	}
 	env.Docker.PullDeadline = 20 * time.Second
 	deps := Deps{OwnImage: func(context.Context) string { return "registry.example/qits-system-runner:1" }}
-	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true}}
+	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true}, NoTicker: true}
 	for _, o := range opts {
 		o(&env, &deps, &seams)
 	}

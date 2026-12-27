@@ -23,13 +23,31 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
-// SilentMax is how long docker may leave a lease without a container unmade,
-// or its container unstarted, while it answers that this is so (qits-4383).
-const SilentMax = 30 * time.Minute
+const (
+	// ShrinkQuickTries is how many tries of a held shrink follow each other
+	// within seconds; later ones come at the look's 15 s (qits-4348).
+	ShrinkQuickTries = 3
+	// ShrinkWarnAttempt is the attempt at a held shrink that is warned of.
+	ShrinkWarnAttempt = ShrinkQuickTries + 4
+	// ShrinkWarnAfter is how long a shrink may wait for running commands alone before that is warned of too.
+	ShrinkWarnAfter = 10 * time.Minute
+	// ShrinkRetryQuick is the pause before a quick try of a held shrink.
+	ShrinkRetryQuick = 2500 * time.Millisecond
+	// SilentMax is how long docker may leave a lease without a container
+	// unmade, or its container unstarted, while it answers that this is so (qits-4383).
+	SilentMax = 30 * time.Minute
+)
 
 type appliedMemory struct {
 	generation int64
 	bytes      int64
+}
+
+type heldShrink struct {
+	since  time.Time
+	tries  int
+	faults int
+	warned bool
 }
 
 type foundContainer struct {
@@ -55,13 +73,18 @@ type Launcher struct {
 	sessions    *projectSessions
 	userns      *slots.UserNamespaceProfile
 	deps        Deps
+	shrink      *shrinks
 	probeImage  func() string
 	now         func() time.Time
 	log         *slog.Logger
+	// quick is told a lease whose shrink was just held and is to be tried again within seconds.
+	quick func(leaseID string)
 
 	mu             sync.Mutex
 	awaitingMirror map[string]bool
 	applied        map[string]appliedMemory
+	held           map[string]heldShrink
+	retry          map[string]bool
 	silentSince    map[string]time.Time
 	unstarted      map[string][]string
 	found          map[string]foundContainer
@@ -251,9 +274,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 			l.saveReplacing()
 		}
 	}()
-	for id := range l.awaitingMirror {
-		if !running[id] {
-			delete(l.awaitingMirror, id)
+	for _, m := range []map[string]bool{l.awaitingMirror, l.retry} {
+		for id := range m {
+			if !running[id] {
+				delete(m, id)
+			}
 		}
 	}
 	for id := range l.replacing {
@@ -264,6 +289,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 	for id := range l.applied {
 		if !running[id] {
 			delete(l.applied, id)
+		}
+	}
+	for id := range l.held {
+		if !running[id] {
+			delete(l.held, id)
 		}
 	}
 	for id := range l.silentSince {
@@ -378,10 +408,55 @@ func (l *Launcher) honoursMark(leaseID string, seen containers.Seen, there bool)
 	return false
 }
 
+// HeldShrinks is the leases whose smaller memory limit waits (qits-4348).
+func (l *Launcher) HeldShrinks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.held))
+	for id := range l.held {
+		out = append(out, id)
+	}
+	return out
+}
+
+// QuickShrinks is those of HeldShrinks still tried within seconds.
+func (l *Launcher) QuickShrinks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for id, h := range l.held {
+		if h.tries <= ShrinkQuickTries {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// RetryShrink asks the lease's next convergence to try its held shrink again
+// (Java: retryShrinks' lookAgain and settle, which here run on the lease's own
+// lane, so nothing changes its container from outside it). False when no
+// shrink of it waits.
+func (l *Launcher) RetryShrink(leaseID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.held[leaseID]; !ok {
+		return false
+	}
+	l.retry[leaseID] = true
+	return true
+}
+
 func (l *Launcher) setApplied(entry protocol.LeaseEntry, bytes int64) {
 	l.mu.Lock()
 	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: bytes}
+	held, wasHeld := l.held[entry.LeaseID]
+	delete(l.held, entry.LeaseID)
+	delete(l.retry, entry.LeaseID)
 	l.mu.Unlock()
+	if wasHeld {
+		l.log.Info(fmt.Sprintf("system-runner's lease %s has its memory of %s after %d s of waiting",
+			entry.LeaseID, deref(entry.Memory), int64(l.now().Sub(held.since)/time.Second)))
+	}
 }
 
 // removed forgets what was kept of a lease's container that is gone.
@@ -395,6 +470,8 @@ func (l *Launcher) removed(leaseID string) {
 		}
 	}()
 	delete(l.applied, leaseID)
+	delete(l.held, leaseID)
+	delete(l.retry, leaseID)
 	delete(l.unstarted, leaseID)
 	delete(l.found, leaseID)
 	delete(l.replacing, leaseID)
@@ -702,10 +779,9 @@ func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy
 
 // resize applies the entry's memory to its running container with docker
 // update when docker reports another limit (qits-3601), swap at twice the
-// memory. A smaller limit is applied as asked, as a larger one is: qits-release
-// orders a lease's memory against its steps (qits-5338), growing it before it
-// offers a step that needs more and shrinking it only once that step's exit is
-// in. An update docker refuses is tried again at the next convergence.
+// memory. A smaller limit waits while a look (shrink.go) names a reason
+// (qits-4348); a held one is tried again only when RetryShrink asked for it,
+// with the look that clears the way, and otherwise only noted. A larger limit never waits.
 func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen containers.Seen, name string) {
 	wanted, ok := Bytes(deref(entry.Memory))
 	if !ok {
@@ -715,6 +791,32 @@ func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen c
 		l.setApplied(entry, wanted)
 		return
 	}
+	if seen.MemoryBytes == nil || wanted < *seen.MemoryBytes {
+		l.mu.Lock()
+		_, held := l.held[entry.LeaseID]
+		retry := l.retry[entry.LeaseID]
+		delete(l.retry, entry.LeaseID)
+		_, applied := l.applied[entry.LeaseID]
+		l.mu.Unlock()
+		var look shrinkLook
+		switch {
+		case held && !retry:
+			l.keeps(entry, seen)
+			return
+		case held:
+			look = l.shrink.Look(ctx, entry, name, wanted, true, true)
+		default:
+			look = l.shrink.Look(ctx, entry, name, wanted, !applied, false)
+		}
+		if waits := l.shrink.Set(look, func() { l.update(ctx, entry, seen, name, wanted) }); waits != nil {
+			l.holdShrink(entry, seen, *waits)
+		}
+		return
+	}
+	l.mu.Lock()
+	delete(l.held, entry.LeaseID)
+	delete(l.retry, entry.LeaseID)
+	l.mu.Unlock()
 	l.update(ctx, entry, seen, name, wanted)
 }
 
@@ -737,6 +839,56 @@ func (l *Launcher) update(ctx context.Context, entry protocol.LeaseEntry, seen c
 	}
 	l.log.Warn(fmt.Sprintf("system-runner could not set lease %s's memory to %s: %s", entry.LeaseID, deref(entry.Memory),
 		names.Brief(updated.Detail())))
+}
+
+// keeps records the larger limit a held shrink keeps as the entry's generation.
+func (l *Launcher) keeps(entry protocol.LeaseEntry, seen containers.Seen) {
+	if seen.MemoryBytes == nil {
+		return
+	}
+	l.mu.Lock()
+	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: *seen.MemoryBytes}
+	l.mu.Unlock()
+}
+
+// holdShrink keeps a shrink that waits, logged at its first attempt and once
+// as a warning when it goes on: at ShrinkWarnAttempt, not counting an attempt
+// that waits only for a running step, or after ShrinkWarnAfter.
+func (l *Launcher) holdShrink(entry protocol.LeaseEntry, seen containers.Seen, wait ShrinkWait) {
+	l.keeps(entry, seen)
+	now := l.now()
+	l.mu.Lock()
+	before, had := l.held[entry.LeaseID]
+	since := now
+	if had {
+		since = before.since
+	}
+	faults := before.faults
+	if !wait.ByWork {
+		faults++
+	}
+	held := now.Sub(since)
+	warn := !before.warned && ((!wait.ByWork && faults >= ShrinkWarnAttempt) || held >= ShrinkWarnAfter)
+	tries := before.tries + 1
+	l.held[entry.LeaseID] = heldShrink{since: since, tries: tries, faults: faults, warned: before.warned || warn}
+	l.mu.Unlock()
+	if tries <= ShrinkQuickTries && l.quick != nil {
+		l.quick(entry.LeaseID)
+	}
+	if had && !warn {
+		return
+	}
+	has := "null"
+	if seen.MemoryBytes != nil {
+		has = strconv.FormatInt(*seen.MemoryBytes, 10)
+	}
+	msg := fmt.Sprintf("system-runner keeps lease %s's memory at %s bytes and does not set %s yet, for %d s now: %s",
+		entry.LeaseID, has, deref(entry.Memory), int64(held/time.Second), wait.Why)
+	if warn {
+		l.log.Warn(msg)
+	} else {
+		l.log.Info(msg)
+	}
 }
 
 // Bytes is docker's size format in bytes: a whole number with an optional b,

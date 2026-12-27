@@ -3,6 +3,7 @@ package leases
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strconv"
@@ -47,6 +48,9 @@ type process struct {
 // or its ps, not saying.
 func runsIn(ctx context.Context, d *runner.Docker, container string, deadline time.Duration) (string, error) {
 	ran := d.RunWithin(ctx, []string{d.Binary, "top", container, "-eo", topColumns}, deadline)
+	if ran.TimedOut {
+		return "", fmt.Errorf("docker did not say: %s (%w)", ran.Detail(), context.DeadlineExceeded)
+	}
 	if !ran.OK() {
 		return "", errors.New("docker did not say: " + ran.Detail())
 	}

@@ -78,7 +78,7 @@ func (b *buildFixture) restart() {
 		b.t.Fatal(err)
 	}
 	b.deps.BuildPlane = area
-	if b.d, err = NewWith(b.env, b.deps, Seams{}); err != nil {
+	if b.d, err = NewWith(b.env, b.deps, Seams{NoTicker: true}); err != nil {
 		b.t.Fatal(err)
 	}
 	b.t.Cleanup(b.d.Close)

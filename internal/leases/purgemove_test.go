@@ -302,7 +302,7 @@ func TestAMovedDirectoryIsKeptWhileDockerListsItsVolume(t *testing.T) {
 	eq(t, 0, fx.count(volumes.Remove))
 	fx.node.unscript("volume-inspect+" + work(rr))
 
-	next, err := NewWith(fx.d.env, fx.d.deps, Seams{})
+	next, err := NewWith(fx.d.env, fx.d.deps, Seams{NoTicker: true})
 	if err != nil {
 		t.Fatal(err)
 	}

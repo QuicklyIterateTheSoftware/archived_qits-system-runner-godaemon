@@ -803,7 +803,7 @@ func (d *Dispatcher) kickOne(id runner.LeaseID) bool {
 // convergeLease runs on lease/<id>: the newest entry, or the removal when the
 // newest estate no longer lists it. Nothing at all before an estate came on
 // this connection (qits-4383): a new process lists no lease yet, so a kick
-// then (a pull that settled) would remove a running one; and
+// then (a held shrink's retry, a pull that settled) would remove a running one; and
 // a lost connection's estate may hand out leases the server gave away.
 func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
 	d.mu.Lock()
