@@ -369,6 +369,19 @@ func TestTheProtectedImagesAreTheEstatesTheProbesTheMirrorsAndTheRunnersOwn(t *t
 	eq(t, true, known)
 }
 
+// qits-5569: while a new mirror image is on trial no container runs the one before.
+func TestTheImageTheMirrorMayGoBackToIsProtected(t *testing.T) {
+	before := registry + "node-mirror:2026.1201.1"
+	fx := newFixture(t, withMirror(&mirror{before: before}))
+	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages})
+	if err := fx.d.Estate(t.Context(), protocol.Estate{Leases: []protocol.LeaseEntry{workspace(l1, h1)}}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := fx.d.ProtectedImages()
+	eq(t, []string{"registry.example/qits-system-runner:1", before, wsImage}, got)
+	eq(t, true, fx.d.imageScope().Keep[before])
+}
+
 // The Ack's background work is single-flight: while one runs, only the newest
 // of the ones submitted meanwhile waits, and no more than one runs at a time.
 func TestTheAcksBackgroundWorkIsCoalesced(t *testing.T) {

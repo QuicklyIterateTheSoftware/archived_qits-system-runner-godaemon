@@ -632,6 +632,8 @@ func TestAReleaseLeaseThatWaitsForTheArtifactsDoesNotWaitForAHold(t *testing.T) 
 	next.Image = p(newImg)
 	f.probe.answer(readyArtifacts, answered503)
 	f.on(next)
+	f.goOn(nodemirror.IdleWait)
+	f.on(next) // the limit
 	release, build := addressWaiters()[:1], addressWaiters()[1:]
 	f.waitsAre(noArtifacts, release)
 	f.waitsAre(nodemirror.HoldWaits, build)

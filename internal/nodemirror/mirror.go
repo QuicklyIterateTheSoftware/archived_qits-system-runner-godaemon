@@ -51,6 +51,7 @@ import (
 //     (qits-5049): it is pulled beside the passes, which go on looking at and
 //     routing the old mirror, and one that cannot be had leaves it as it is.
 //   - A healthy mirror is stopped once no release step and no image build runs (qits-5199, hold.go).
+//   - A new image that does not serve goes, and the one before comes back (qits-5569, trial.go).
 //
 // Converge runs on the node/mirror lane and on the area's own look ticker,
 // one at a time (its own lock, which no lease lane takes). What leases read
@@ -293,6 +294,9 @@ type Area struct {
 	asked   map[string]*asking
 	readers Readers
 	hold    hold
+	wait    wait
+	trial   trial
+	made    time.Time // when the mirror was last started
 	// resetWaits is each reset that is asked for and not done, by option.
 	resetWaits map[string]resetWait
 
@@ -469,11 +473,11 @@ func (a *Area) Converge(ctx context.Context, ack protocol.Ack) {
 }
 
 func (a *Area) look() {
-	t := time.NewTicker(a.lookEvery)
-	defer t.Stop()
 	for {
+		t := time.NewTimer(a.untilLook())
 		select {
 		case <-a.stop:
+			t.Stop()
 			return
 		case <-t.C:
 		}
@@ -828,14 +832,14 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.refused = nil
 	}
 	seen := a.Mirror(ctx)
-	if seen.Presence == buildplane.Unknown && a.holding() {
-		a.hold.asked = true // docker did not answer: nothing is known to have changed
+	if seen.Presence == buildplane.Unknown {
+		a.unanswered()
 	}
 	if !cfg.Any() || why != "" {
 		a.settle()
 		a.setBuilt(nil)
 		if seen.Presence == buildplane.Present {
-			if a.mayStop(ctx, seen) != "" {
+			if a.mayStop(ctx, seen, ChangeWait) != "" {
 				return
 			}
 			a.log.Info(fmt.Sprintf("system-runner removes its node mirror %s: the option is off", a.container))
@@ -869,8 +873,10 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			return
 		}
 	}
+	cfg = a.imageToRun(cfg)
 	built := a.Desired(cfg, gateway, buildGateway)
 	a.setBuilt(&built)
+	before := "" // the image that a new one is tried in the place of
 	switch seen.Presence {
 	case buildplane.Unknown:
 		a.log.Warn(fmt.Sprintf("system-runner could not inspect its node mirror %s: %s", a.container, seen.Detail))
@@ -885,7 +891,15 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	case buildplane.Present:
 		a.foreignWarned = false
 		if built.Stamp == seen.Stamp {
-			a.settle()
+			failed := a.tried(seen)
+			if failed == "" {
+				a.settle()
+			} else if a.replacementHere(ctx, a.back(cfg)) { // else it stays, and may serve yet
+				if a.end(ctx, seen) { // nobody was sent to it
+					a.fallBack(ctx, cfg, gateway, buildGateway, failed)
+				}
+				return
+			}
 			if cfg.Git && !up(seen) {
 				a.prepareDirectory(ctx) // docker starts no container whose directory is gone
 			}
@@ -900,7 +914,16 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			a.startStopped(ctx, seen)
 			return
 		}
-		if a.mayStop(ctx, seen) != "" {
+		var known bool
+		if before, known = a.imageBefore(ctx, cfg, seen, gateway, buildGateway); !known {
+			a.unanswered() // neither its patience nor its way back is known: the next look has both
+			return
+		}
+		patience := ChangeWait
+		if before != "" {
+			patience = IdleWait
+		}
+		if a.mayStop(ctx, seen, patience) != "" {
 			return
 		}
 		a.log.Info(fmt.Sprintf("system-runner replaces its node mirror: stamp %s, configured %s", seen.Stamp, built.Stamp))
@@ -916,7 +939,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.foreignWarned = false
 		a.settle()
 	}
-	a.create(ctx, cfg, built)
+	a.tryOut(ctx, cfg, built, before, gateway, buildGateway)
 }
 
 func up(seen Seen) bool { return seen.Status == "running" || seen.Status == "restarting" }
@@ -1132,40 +1155,42 @@ func (a *Area) Stamp(spec docker.ContainerSpec, env []KV, cfg protocol.NodeMirro
 	return sha(m.String())[:16]
 }
 
-func (a *Area) create(ctx context.Context, cfg protocol.NodeMirror, built Desired) {
+// create makes and starts the mirror: "" when it did, else why not, which it has logged.
+func (a *Area) create(ctx context.Context, cfg protocol.NodeMirror, built Desired) string {
 	if cfg.Git && (!a.prepareDirectory(ctx) || !a.createVolume(ctx, a.stateVolume, "state")) {
-		return
+		return "its directory or its volume could not be made"
 	}
 	if cfg.Artifacts && !a.createVolume(ctx, a.artifactsVolume, "artifacts") {
-		return
+		return "its volume could not be made"
 	}
 	if cfg.Images && !a.createVolume(ctx, a.imagesVolume, "images") {
-		return
+		return "its volume could not be made"
 	}
 	if notHere := a.ensureImage(ctx, str(cfg.Image)); notHere != "" {
 		a.log.Warn(fmt.Sprintf("system-runner could not pull its node mirror's image %s: %s", str(cfg.Image), names.Brief(notHere)))
-		return
+		return "its image could not be pulled"
 	}
 	argv, err := a.docker.Argv.Create(a.docker.Namespace, a.container, built.Spec,
 		map[string]string{StampLabel(): built.Stamp}, docker.ExplicitLifetime(), docker.CreateOptions{})
 	if err != nil {
 		a.log.Warn("system-runner runs no node mirror: " + err.Error())
-		return
+		return "it could not be created"
 	}
 	// never logged: the argv carries the client secret
 	created := a.docker.Run(ctx, argv)
 	if !created.OK() {
 		a.log.Warn("system-runner could not create its node mirror: " + names.Brief(redact(created.Detail(), cfg)))
 		a.discard(ctx)
-		return
+		return "it could not be created"
 	}
 	argv, err = a.docker.Argv.StartByReference(a.container)
 	if started := a.run(ctx, argv, err); !started.OK() {
 		a.log.Warn("system-runner could not start its node mirror: " + started.Detail())
 		a.discard(ctx)
-		return
+		return "it could not be started"
 	}
 	a.mu.Lock()
+	a.made = a.env.Clock()
 	a.stateOpen = false // a new container may have filled a new state volume with the image's 0750 root
 	a.mu.Unlock()
 	a.log.Info(fmt.Sprintf("system-runner runs its node mirror %s on the host network at %s:%d, %s's gateway",
@@ -1174,6 +1199,7 @@ func (a *Area) create(ctx context.Context, cfg protocol.NodeMirror, built Desire
 		a.log.Info(fmt.Sprintf("system-runner's node mirror caches images for the builder at %s:%d, %s's gateway",
 			built.BuildGateway, ImagesPort, a.imagesNetwork))
 	}
+	return ""
 }
 
 func redact(text string, cfg protocol.NodeMirror) string {
@@ -1231,7 +1257,7 @@ func (a *Area) remove(ctx context.Context) bool {
 		a.log.Warn("system-runner could not remove its node mirror: " + gone.Detail())
 		return false
 	}
-	a.hold.asked = false
+	a.hold.asked, a.wait.asked = false, false
 	return true
 }
 

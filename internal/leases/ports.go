@@ -78,6 +78,8 @@ type Mirror interface {
 	GitObjects(policy *slots.Policy, entry protocol.LeaseEntry) (env map[string]string, views []docker.VolumeView)
 	// ReleaseWaits is why a release lease's image build waits for the mirror now (qits-3986); "" when it need not.
 	ReleaseWaits() string
+	// ImageBefore is the image the mirror may go back to while a new one is on trial (qits-5569); "" for none.
+	ImageBefore() string
 }
 
 // FirstRun writes claude's first-run keys on the credential volume before an

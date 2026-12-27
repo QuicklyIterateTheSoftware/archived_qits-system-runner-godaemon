@@ -705,7 +705,7 @@ func (d *Domain) imageScope() pulls.Scope {
 	return pulls.ScopeOf(current, prefixes, d.platformImages())
 }
 
-// platformImages is the node mirror's image of the Ack and the runner's own.
+// platformImages is the node mirror's image of the Ack, the one it may go back to and the runner's own.
 func (d *Domain) platformImages() []string {
 	d.mu.Lock()
 	mirror := d.ack.NodeMirror
@@ -713,6 +713,11 @@ func (d *Domain) platformImages() []string {
 	var platform []string
 	if mirror != nil && mirror.Image != nil {
 		platform = append(platform, *mirror.Image)
+	}
+	if d.deps.Mirror != nil {
+		if before := d.deps.Mirror.ImageBefore(); before != "" {
+			platform = append(platform, before)
+		}
 	}
 	if own := d.knownOwnImage(); own != "" {
 		platform = append(platform, own)
