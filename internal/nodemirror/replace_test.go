@@ -184,8 +184,8 @@ func TestAPullThatFailsKeepsTheOldMirrorSaysSoOncePerCauseAndIsTriedAtEveryLook(
 		f.ended(i)
 		f.untouched(n)
 	}
-	eq(t, 1, f.logged("pulls its node mirror's image "+newImg+"; the old mirror stays"), f.logs.all())
-	eq(t, 1, f.logged("could not pull its node mirror's image "+newImg+", so the old mirror stays"), f.logs.all())
+	eq(t, 1, f.logged("pulls its node mirror's image "+newImg+"; the mirror that runs stays"), f.logs.all())
+	eq(t, 1, f.logged("could not pull its node mirror's image "+newImg+", so the mirror that runs stays"), f.logs.all())
 
 	// another cause is said, once, whatever port the runner's side had
 	for i, port := range []string{"51234", "51299", "51300"} {

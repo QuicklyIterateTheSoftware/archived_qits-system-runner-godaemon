@@ -23,6 +23,7 @@ type mirror struct {
 	mu     sync.Mutex
 	waits  string
 	values map[string]string
+	before string
 }
 
 func (m *mirror) Artifacts(kind names.NodeArtifacts) map[string]string {
@@ -42,6 +43,7 @@ func (m *mirror) GitObjects(*slots.Policy, protocol.LeaseEntry) (map[string]stri
 	return nil, nil
 }
 func (m *mirror) ReleaseWaits() string { return "" }
+func (m *mirror) ImageBefore() string  { return m.before }
 
 func (m *mirror) route(values map[string]string) {
 	m.mu.Lock()

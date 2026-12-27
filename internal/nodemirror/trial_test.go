@@ -7,6 +7,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 )
 
@@ -52,7 +53,7 @@ func TestAMirrorThatDoesNotBecomeHealthyIsTakenBack(t *testing.T) {
 	f.serves(n, on())
 	m := bumped()
 	r := f.check(&m)
-	truth(t, strings.Contains(r.Detail, newImg+" did not serve, it was starting after 40s: the image before runs until"), r.Detail)
+	truth(t, strings.Contains(r.Detail, newImg+" did not serve, it was starting after 1m30s: the image before runs until"), r.Detail)
 
 	// nothing more is done for an hour, then it is tried again
 	f.fake.Reset()
@@ -98,6 +99,66 @@ func TestTheWayBackIsTheImageThatServed(t *testing.T) {
 	f.goOn(nodemirror.TrialMax)
 	f.on(third)
 	f.serves(n, on())
+}
+
+func TestAnImageTakenBackDuringItsTrialLeavesTheOldOneItsOwnTime(t *testing.T) {
+	f, n := idle(t)
+	n.sick[newImg] = true
+	f.on(bumped())
+	n.sick[mirrorImg] = true // it takes a moment to be healthy
+	f.goOn(nodemirror.TrialMax - 10*time.Second)
+	f.on(on())
+	eq(t, f.stamp(on(), gateway), n.runs())
+	f.fake.Reset()
+	f.goOn(20 * time.Second)
+
+	f.on(on())
+
+	eq(t, f.stamp(on(), gateway), n.runs())
+	eq(t, 0, len(f.fake.CallsOf("rm"))+len(f.fake.CallsOf("create")), f.fake.Calls())
+}
+
+func TestAnImageThatFailedStaysWhileTheOneBeforeCannotBeHad(t *testing.T) {
+	f, n := idle(t)
+	n.sick[newImg] = true
+	f.on(bumped())
+	delete(n.images, mirrorImg)
+	n.refuse("manifest unknown")
+	f.fake.Reset()
+	for i := range 40 {
+		f.goOn(15 * time.Second)
+		f.on(bumped())
+		if i >= 6 {
+			f.a.PullEnded()
+		}
+	}
+	eq(t, f.stamp(bumped(), gateway), n.runs())
+	eq(t, 0, len(f.fake.CallsOf("rm"))+len(f.fake.CallsOf("create")), f.fake.Calls())
+
+	n.refuse("")
+	f.on(bumped()) // pulls it again
+	f.a.PullEnded()
+	f.on(bumped())
+	f.serves(n, on())
+}
+
+func TestTheImageBeforeIsNamedAsLongAsItMayComeBack(t *testing.T) {
+	f, n := idle(t)
+	eq(t, "", f.a.ImageBefore())
+	n.sick[newImg] = true
+	during := ""
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		if fakedocker.Key(args) == "create" {
+			during = f.a.ImageBefore()
+		}
+		return fakedocker.Answer{}, false
+	})
+	f.on(bumped())
+	eq(t, mirrorImg, during, "from before its container's successor is made")
+	eq(t, mirrorImg, f.a.ImageBefore())
+	delete(n.sick, newImg)
+	f.on(bumped())
+	eq(t, "", f.a.ImageBefore())
 }
 
 func TestAMirrorThatServedIsNotTakenBackLater(t *testing.T) {
@@ -154,9 +215,9 @@ func TestTheLooksAreCloseTogetherUntilTheNewMirrorIsRouted(t *testing.T) {
 	f.probe.answer(ready, refused)
 	f.on(bumped())
 	eq(t, nodemirror.SwapLook, f.a.UntilLook(nodemirror.LookEvery))
-	f.goOn(nodemirror.SwapMax)
+	f.goOn(nodemirror.TrialMax)
 	eq(t, nodemirror.LookEvery, f.a.UntilLook(nodemirror.LookEvery), "not for good")
-	f.goOn(-nodemirror.SwapMax)
+	f.goOn(-nodemirror.TrialMax)
 	f.probe.answer(ready, nodemirror.ProbeAnswer{OK: true})
 	f.on(bumped())
 	eq(t, nodemirror.LookEvery, f.a.UntilLook(nodemirror.LookEvery))

@@ -14,7 +14,9 @@ import (
 // that may read through it, nor under an image build (qits-5199). The wait is
 // for a moment in which none runs, and refuses nothing (qits-5569): one long
 // build would else keep every other release off the node. The hold is for the
-// seconds of the swap: no step and no image build starts.
+// seconds of the swap: no step and no image build starts. A node that has no
+// such moment within the wait is drained: the hold is on until what runs has
+// ended, for HoldMax at most. That holds releases up, but cuts no step off.
 // The steps are the step daemons', not the runner's (qits-5338): their daemon
 // reads the hold, and the time of the mirror's stop, from the files of tell.go
 // (qits-5518). It starts none meanwhile, and one that ran at the stop and
@@ -37,14 +39,12 @@ const (
 	// ChangeWait is the same for any other change, and for off: the old mirror may have a client or an
 	// address that is no longer good.
 	ChangeWait = 10 * time.Minute
-	// SwapHold is how long, at the end of such a wait, nothing new starts before the mirror goes although
-	// something runs: until the next look.
-	SwapHold = 10 * time.Second
-	// SwapMax is how long the hold of a replacement lasts at most, by the clock.
+	// SwapMax is how long the hold of a swap in an idle moment lasts at most, by the clock.
 	SwapMax = time.Minute
-	// HoldMax is how long a reset has nothing new start before it interrupts what runs.
+	// HoldMax is how long nothing new starts at most before the mirror goes although something runs: at the
+	// end of such a wait, and before a reset interrupts it.
 	HoldMax = 10 * time.Minute
-	// HoldGrace is how much longer than HoldMax new image builds wait at most:
+	// HoldGrace is how much longer than HoldMax new steps and image builds wait at most:
 	// time for the pass that then stops the mirror.
 	HoldGrace = time.Minute
 	// HoldWaits is why an image build waits during a hold, and a release step,
@@ -76,16 +76,18 @@ type Readers interface {
 	Spare()
 }
 
-// wait is a replacement's wait for a moment in which nothing runs; asked is a pass's own, the rest is under Area.mu.
+// wait is a replacement's wait for a moment in which nothing runs; until is when the node is drained instead.
+// asked is a pass's own, the rest is under Area.mu.
 type wait struct {
 	since, until time.Time
 	waits        string
 	asked        bool
 }
 
-// hold is the hold's state; since, reset and resetWaits are under Area.mu, the rest is a pass's own.
+// hold is the hold's state; since, most, reset and resetWaits are under Area.mu, the rest is a pass's own.
 type hold struct {
 	since time.Time
+	most  time.Duration // SwapMax, or HoldMax and HoldGrace for a drain
 	// reset is when a reset's own hold began: no release container is made
 	// either. resetWaits is what it waits for, resetAsked that this pass needs it.
 	reset      time.Time
@@ -108,7 +110,8 @@ func (a *Area) UseReaders(r Readers) {
 //
 // Until then a node that is busy is only looked at. The hold begins when nothing
 // runs, or at the limit, and it is looked again after that: what starts between
-// a look and the stop would lose its mirror.
+// a look and the stop would lose its mirror. At the limit it stays on until
+// nothing runs, for HoldMax at most.
 func (a *Area) mayStop(ctx context.Context, seen Seen, patience time.Duration) string {
 	a.mu.Lock()
 	readers := a.readers
@@ -129,15 +132,19 @@ func (a *Area) mayStop(ctx context.Context, seen Seen, patience time.Duration) s
 	if !limit && !held {
 		if waits := a.busy(ctx, readers); waits != "" {
 			if first {
-				a.log.Info(fmt.Sprintf("system-runner's node mirror is to be replaced once nothing reads through it, at %s at the latest; steps and image builds go on meanwhile, now %s",
+				a.log.Info(fmt.Sprintf("system-runner's node mirror is to be replaced once nothing reads through it; steps and image builds go on meanwhile, until %s, now %s",
 					since.Add(patience).UTC().Format(time.RFC3339), waits))
 			}
 			return "it waits, as " + waits
 		}
 	}
 	a.mu.Lock()
-	if a.hold.since.IsZero() {
-		a.hold.since = a.env.Clock()
+	begins := a.hold.since.IsZero() || limit && a.hold.most == SwapMax
+	if begins {
+		a.hold.since, a.hold.most = a.env.Clock(), SwapMax
+		if limit {
+			a.hold.most = HoldMax + HoldGrace
+		}
 	}
 	began := a.hold.since
 	a.mu.Unlock()
@@ -146,26 +153,36 @@ func (a *Area) mayStop(ctx context.Context, seen Seen, patience time.Duration) s
 	waits := a.busy(ctx, readers)
 	now = a.env.Clock()
 	waited := now.Sub(since).Round(time.Second)
+	drained := limit && (waits == "" || now.Sub(began) >= HoldMax)
+	if drained {
+		a.mu.Lock()
+		a.wait.since = time.Time{} // a stop that fails has the whole wait again, instead of a hold at every look
+		a.mu.Unlock()
+	}
 	switch {
-	case waits == "" && (limit || a.holding()):
+	case waits == "" && (drained || a.holding()):
 		if !first {
 			a.log.Info(fmt.Sprintf("system-runner stops its node mirror after %s: no release step and no image build runs any more", waited))
 		}
 		return ""
 	case waits == "":
 		return "docker took too long to say that nothing runs" // the hold is over by the clock: a step may have started
-	case limit && now.Sub(began) >= SwapHold:
+	case drained:
 		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: what reads through it now may fail",
 			waited, waits))
-		a.mu.Lock()
-		a.wait.since = time.Time{} // a stop that fails has the whole wait again, instead of a hold at every look
-		a.mu.Unlock()
 		return ""
 	case limit:
-		a.hold.asked = true // what is short ends before the next look
+		a.hold.asked = true
+		if begins {
+			a.log.Info(fmt.Sprintf("system-runner's node mirror found no idle moment within %s; no release step and no image build starts for %s at most, while %s",
+				waited, minutes(HoldMax), waits))
+		}
 	}
 	return "it waits, as " + waits
 }
+
+// unanswered has a pass that docker did not answer change nothing: a wait goes on, and a hold for its time.
+func (a *Area) unanswered() { a.hold.asked, a.wait.asked = a.holding(), true }
 
 // busy is what runs, "" for nothing, and keeps it for the check.
 func (a *Area) busy(ctx context.Context, readers Readers) string {
@@ -432,7 +449,7 @@ func minutes(d time.Duration) string { return fmt.Sprintf("%d min", int(d/time.M
 // holdingLocked is whether release steps and image builds wait for the hold now. By
 // the clock too, so that a pass that hangs or fails cannot leave it on.
 func (a *Area) holdingLocked() bool {
-	return a.within(a.hold.since, SwapMax) || a.resettingLocked()
+	return a.within(a.hold.since, a.hold.most) || a.resettingLocked()
 }
 
 // resettingLocked is whether a reset's hold is on.

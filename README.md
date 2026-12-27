@@ -183,21 +183,27 @@ Two mirrors cannot run side by side: both write the same volumes and answer at t
 have in their environment from their start.
 
 - **The wait:** once the new image is on the node, the runner looks every 15 seconds for a moment in which nothing runs. It
-  refuses nothing meanwhile (qits-5569): steps and image builds start and use the old mirror.
+  refuses nothing meanwhile (qits-5569): steps and image builds start and use the old mirror. The exception is a part
+  that is newly switched on, as the artifacts: no step and no image build starts until the mirror serves it, so also not
+  during the wait.
+- **Not seen by the wait:** workspaces and agents that read through the mirror. A download of theirs that runs at the swap fails.
 - **The limit of the wait** is 2 hours when only the image changes (`IdleWait`), else 10 minutes (`ChangeWait`), as the old
   mirror may have a client that is gone. Measured on 2026-12-27 over 24 hours on three nodes: the longest time without an idle moment was 41
-  minutes. A restart of the runner begins the wait anew.
+  minutes. A restart of the runner begins the wait anew. A docker that does not answer changes nothing: the next look goes on.
 - **The hold** is for the swap alone: no release step starts, as its step daemon is told (see below), and no build of the shared
   image builder (`REFUSED`, which qits-release reads as a wait). It begins when a look finds nothing running; a second look
-  follows, and what has started in between keeps its mirror and ends the hold. It lasts a minute at most (`SwapMax`), whatever
+  follows, and what has started in between keeps its mirror and ends the hold. This hold lasts a minute at most (`SwapMax`), whatever
   docker or the runner does. After it the steps wait until the new mirror's git and artifacts are routed, and no new
-  release container is made until then (qits-5510). The runner looks every 2 seconds for that minute. Workspaces, agents and
+  release container is made until then (qits-5510). The runner looks every 2 seconds for 90 seconds from the new mirror's start. Workspaces, agents and
   release containers go on.
-- **At the limit** nothing new starts until the next look, at least 10 seconds later (`SwapHold`). Then the mirror goes anyway, with a warning. A step that ran then and fails is
-  reported as lost by its step daemon, which reads `mirror-stopped`, and qits-release runs it again.
-- **A new image that does not serve** (`internal/nodemirror/trial.go`): one that cannot be started, or is not healthy after 40
-  seconds, goes, and the old image runs again. The new one is tried again after an hour, or at once when another image is
-  wanted. A change of more than the image has no way back, nor has a swap in whose 40 seconds the runner itself restarts.
+- **At the limit the node is drained:** nothing new starts until what runs has ended, 10 minutes at most (`HoldMax`), and
+  the mirror goes at the first look that finds nothing. So a node on which short steps follow each other loses none of them.
+  What still runs after the 10 minutes loses the mirror, with a warning. A step that fails by that is reported as lost by its
+  step daemon, which reads `mirror-stopped`, and qits-release runs it again.
+- **A new image that does not serve** (`internal/nodemirror/trial.go`): one that cannot be started, or is not healthy after 90
+  seconds (`TrialMax`), goes, and the old image runs again. The image cleanups keep the old image meanwhile. If it is not on
+  the node all the same, the new one stays until the old one is pulled. The new one is tried again after an hour, or at once when another image is
+  wanted. A change of more than the image has no way back, nor has a swap in whose 90 seconds the runner itself restarts.
 - **What counts as running:** read from outside with one `docker top` for each running release container, the preparer among
   them, so it is right after a restart of the runner too (`internal/leases/steps.go`). This look enters no container.
   - A step of the container's step daemon (qits-5338): a child process of `qits-release-service step-daemon`. A container whose
@@ -222,7 +228,7 @@ have in their environment from their start.
   - A container that was made before the mount came runs on without it.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
 - **To see it:** the log says when the wait begins, what for, and how long it took. The `nodeMirror` health check has
-  `replacement` (`since`, `until`, `waits`) during the wait, `hold` during a hold, and `failedImage` (`image`, `until`, `why`).
+  `replacement` (`since`, `until`, `waits`) during the wait, where `until` is its limit, `hold` during a hold, and `failedImage` (`image`, `until`, `why`).
 
 ## Resetting the node mirror
 

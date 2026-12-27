@@ -121,7 +121,7 @@ func TestALongStepKeepsItsMirrorAndHoldsNothingUp(t *testing.T) {
 		f.goOn(15 * time.Second)
 	}
 	eq(t, 0, len(f.waitsTold()), "no step was told to wait")
-	eq(t, 1, f.logged("steps and image builds go on meanwhile, now "+stepRuns), f.logs.all())
+	eq(t, 1, f.logged("steps and image builds go on meanwhile, until 2026-12-24T20:00:00Z, now "+stepRuns), f.logs.all())
 
 	c.set("")
 	f.on(bumped())
@@ -182,7 +182,7 @@ func TestAtTheLimitTheMirrorIsReplacedAlthoughAStepRuns(t *testing.T) {
 	f.goOn(time.Second)
 	f.on(bumped())
 	f.holds(n)
-	f.goOn(nodemirror.SwapHold)
+	f.goOn(nodemirror.HoldMax)
 
 	f.on(bumped())
 
@@ -191,7 +191,133 @@ func TestAtTheLimitTheMirrorIsReplacedAlthoughAStepRuns(t *testing.T) {
 	calls := f.fake.Calls()
 	stop := indexOf(calls, is("stop", "-t", "10", mirrorName))
 	truth(t, indexOf(calls, emptied) < stop, "unrouted, then stopped", calls)
-	eq(t, 1, f.logged("stops its node mirror after 2h0m10s although "+stepRuns), f.logs.all())
+	eq(t, 1, f.logged("stops its node mirror after 2h10m0s although "+stepRuns), f.logs.all())
+}
+
+// A node without an idle moment is drained: what runs ends first, for ten minutes at most.
+func TestAtTheLimitTheMirrorGoesOnceWhatRunsHasEnded(t *testing.T) {
+	f, n, c := busy(t)
+	f.atTheLimit()
+	for range 39 { // to 15 s before the end
+		f.goOn(15 * time.Second)
+		f.on(bumped())
+		f.holds(n)
+	}
+	eq(t, 1, f.logged("no release step and no image build starts for 10 min at most, while "+stepRuns), f.logs.all())
+	c.set("")
+
+	f.on(bumped())
+
+	eq(t, f.stamp(bumped(), gateway), n.runs())
+	eq(t, "", f.a.ReleaseWaits())
+	eq(t, 0, f.logged("may fail"), f.logs.all())
+}
+
+// A step of a minute is followed by the next one unless steps are held.
+func TestOffOnANodeOfShortStepsCutsNone(t *testing.T) {
+	f, n, c := busy(t)
+	ends := time.Minute
+	for at := time.Duration(0); n.runs() != ""; at += 15 * time.Second {
+		truth(t, at <= nodemirror.ChangeWait+2*time.Minute, "it goes in the end", f.logs.all())
+		if at >= ends {
+			if f.a.ReleaseWaits() == "" {
+				ends = at + time.Minute
+			} else {
+				c.set("")
+			}
+		}
+		f.on(off())
+		f.goOn(15 * time.Second)
+	}
+	eq(t, 0, f.logged("may fail"), f.logs.all())
+	eq(t, "", f.a.ReleaseWaits())
+}
+
+// silentAbout has docker not say which image the mirror runs, while on.
+func (f *fixture) silentAbout(on *bool) {
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		return fakedocker.Answer{Code: 1, Err: "timeout"}, *on && fakedocker.Key(args) == "inspect" && contains(args, "{{.Config.Image}}")
+	})
+}
+
+func TestADockerThatDoesNotSayTheImageShortensNoWait(t *testing.T) {
+	f, n, c := busy(t)
+	silent := false
+	f.silentAbout(&silent)
+	f.on(bumped())
+	f.goOn(20 * time.Minute)
+	f.on(bumped())
+	silent = true
+	for range 60 { // longer than the wait and the hold of any other change
+		f.on(bumped())
+		f.untouched(n)
+		f.goOn(15 * time.Second)
+	}
+	silent = false
+	f.on(bumped())
+	f.untouched(n)
+	eq(t, 1, f.logged("steps and image builds go on meanwhile"), "one wait", f.logs.all())
+
+	// and the way back is known
+	c.set("")
+	n.sick[newImg] = true
+	silent = true
+	f.on(bumped())
+	f.untouched(n)
+	silent = false
+	f.on(bumped())
+	eq(t, f.stamp(bumped(), gateway), n.runs())
+	f.goOn(nodemirror.TrialMax)
+	f.on(bumped())
+	f.serves(n, on())
+}
+
+func TestADockerThatDoesNotSayTheImageKeepsTheHold(t *testing.T) {
+	f, n, _ := busy(t)
+	silent := false
+	f.silentAbout(&silent)
+	f.atTheLimit()
+	silent = true
+	f.goOn(nodemirror.HoldMax)
+	f.on(bumped())
+	f.holds(n)
+	f.goOn(nodemirror.HoldGrace)
+	f.on(bumped())
+	f.goesOn(n)
+}
+
+// Run with -race.
+func TestTheCheckAndTheLeasesReadBesideThePasses(t *testing.T) {
+	f, _, c := busy(t)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		m := bumped()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				f.a.Check(context.Background(), &m)
+				f.a.GitWaits(nil, protocol.LeaseEntry{})
+				f.a.ReleaseWaits()
+			}
+		}
+	}()
+	for i := range 60 {
+		c.set(stepRuns)
+		if i%5 != 4 {
+			c.set("")
+		}
+		m := bumped()
+		if i%10 >= 5 {
+			m = on()
+		}
+		f.on(m)
+		f.goOn(15 * time.Second)
+	}
+	close(stop)
+	<-done
 }
 
 // The old mirror's client may be gone.
@@ -206,7 +332,7 @@ func TestAChangeOfMoreThanTheImageWaitsForTenMinutes(t *testing.T) {
 	f.goOn(time.Second)
 	f.on(rotated)
 	f.holds(n)
-	f.goOn(nodemirror.SwapHold)
+	f.goOn(nodemirror.HoldMax)
 	f.on(rotated)
 	eq(t, f.stamp(rotated, gateway), n.runs())
 }
@@ -276,7 +402,7 @@ func TestARestartedRunnerWaitsAnewAndEndsAHoldThatWasOn(t *testing.T) {
 
 	f.on(bumped())
 	f.goesOn(n)
-	eq(t, []string{heldUntil2001, ""}, f.waitsTold())
+	eq(t, []string{heldUntil2011, ""}, f.waitsTold())
 
 	c.set("")
 	f.on(bumped())
@@ -335,10 +461,10 @@ func TestADockerThatIsSilentKeepsTheHoldForItsTimeOnly(t *testing.T) {
 		}
 		return fakedocker.Answer{}, false
 	})
-	f.goOn(nodemirror.SwapMax / 2)
+	f.goOn((nodemirror.HoldMax + nodemirror.HoldGrace) / 2)
 	f.on(bumped())
 	eq(t, nodemirror.HoldWaits, f.a.ReleaseWaits())
-	f.goOn(nodemirror.SwapMax / 2)
+	f.goOn((nodemirror.HoldMax + nodemirror.HoldGrace) / 2)
 	eq(t, "", f.a.ReleaseWaits(), "over by the clock, before any pass")
 	f.on(bumped())
 	eq(t, "", f.a.ReleaseWaits())
@@ -392,7 +518,7 @@ func TestAMirrorWhoseRoutingCannotBeWithdrawnStaysAndHoldsNothing(t *testing.T) 
 		eq(t, "", f.a.ReleaseWaits(), "steps and image builds go on")
 	}
 	f.atTheLimit()
-	f.goOn(nodemirror.SwapHold)
+	f.goOn(nodemirror.HoldMax)
 	f.on(bumped())
 	stays()
 	f.goOn(15 * time.Second)
@@ -426,7 +552,7 @@ func TestOffAtTheLimitGoesOn(t *testing.T) {
 	f.on(off())
 	eq(t, f.stamp(on(), gateway), n.runs())
 	eq(t, nodemirror.HoldWaits, f.a.ReleaseWaits())
-	f.goOn(nodemirror.SwapHold)
+	f.goOn(nodemirror.HoldMax)
 	f.on(off())
 	eq(t, "", n.runs())
 	eq(t, "", f.a.ReleaseWaits())
@@ -455,7 +581,7 @@ func TestTheCheckSaysWhatTheMirrorsEndWaitsFor(t *testing.T) {
 	f.on(m)
 	r := f.check(&m)
 	truth(t, r.OK)
-	truth(t, strings.Contains(r.Detail, "to be replaced since 2026-12-24T18:00:00Z, at 2026-12-24T20:00:00Z at the latest, while "+stepRuns), r.Detail)
+	truth(t, strings.Contains(r.Detail, "to be replaced since 2026-12-24T18:00:00Z in an idle moment, steps go on until 2026-12-24T20:00:00Z, now "+stepRuns), r.Detail)
 	eq(t, any(map[string]any{"since": "2026-12-24T18:00:00Z", "until": "2026-12-24T20:00:00Z", "waits": stepRuns}), r.Data["replacement"])
 	eq(t, nil, r.Data["hold"])
 

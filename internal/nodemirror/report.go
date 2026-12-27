@@ -56,7 +56,7 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 		detail += fmt.Sprintf(", %s did not serve, %s: the image before runs until %s", failed["image"], failed["why"], failed["until"])
 	}
 	if waits, ok := data["replacement"].(map[string]any); ok {
-		detail += fmt.Sprintf(", to be replaced since %s, at %s at the latest, while %s", waits["since"], waits["until"], waits["waits"])
+		detail += fmt.Sprintf(", to be replaced since %s in an idle moment, steps go on until %s, now %s", waits["since"], waits["until"], waits["waits"])
 	}
 	if hold, ok := data["hold"].(map[string]any); ok {
 		detail += fmt.Sprintf(", to be stopped since %s, no release step and no image build starts while %s", hold["since"], hold["waits"])
@@ -77,7 +77,7 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 // unknown (timed out). routing is mirror, githost, unreachable, unwritten, or
 // unknown (timed out) while the last git probe timed out and the file names
 // no mirror. A mirror that is to go while something reads through it has
-// replacement {since, until, waits}: until when at the latest, and what for. An
+// replacement {since, until, waits}: until when it holds nothing up, and what for. An
 // image that did not serve is failedImage {image, until, why}: when it is tried again.
 // While release steps and image builds wait for the mirror's end there is hold
 // {since, waits}: since when, and what for. A reset that is asked for and not
@@ -150,13 +150,13 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	if t := a.trial; !t.until.IsZero() {
 		data["failedImage"] = map[string]any{"image": t.image, "until": t.until.UTC().Format(time.RFC3339), "why": t.why}
 	}
-	if w := a.wait; !w.since.IsZero() && w.waits != "" {
+	if w := &a.wait; !w.since.IsZero() && w.waits != "" {
 		data["replacement"] = map[string]any{"since": w.since.UTC().Format(time.RFC3339),
 			"until": w.until.UTC().Format(time.RFC3339), "waits": w.waits}
 	}
 	if a.holdingLocked() {
 		since, waits := a.hold.since, a.wait.waits
-		if !a.within(since, SwapMax) {
+		if !a.within(since, a.hold.most) {
 			since, waits = a.hold.reset, a.hold.resetWaits
 		}
 		data["hold"] = map[string]any{"since": since.UTC().Format(time.RFC3339), "waits": waits}
@@ -214,7 +214,7 @@ func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) boo
 	}
 	said := map[string]bool{}
 	if last == nil {
-		a.log.Info(fmt.Sprintf("system-runner pulls its node mirror's image %s; the old mirror stays until it is here", image))
+		a.log.Info(fmt.Sprintf("system-runner pulls its node mirror's image %s; the mirror that runs stays until it is here", image))
 	} else {
 		select {
 		case <-last.done:
@@ -229,7 +229,7 @@ func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) boo
 		why = names.Brief(redact(why, cfg))
 		if cause := clientPort.ReplaceAllString(why, "->"); !said[cause] {
 			said[cause] = true
-			a.log.Warn(fmt.Sprintf("system-runner could not pull its node mirror's image %s, so the old mirror stays"+
+			a.log.Warn(fmt.Sprintf("system-runner could not pull its node mirror's image %s, so the mirror that runs stays"+
 				" and it tries again at every look: %s", image, why))
 		}
 	}

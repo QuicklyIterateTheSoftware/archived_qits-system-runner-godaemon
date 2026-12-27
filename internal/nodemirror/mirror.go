@@ -833,7 +833,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	}
 	seen := a.Mirror(ctx)
 	if seen.Presence == buildplane.Unknown {
-		a.hold.asked, a.wait.asked = a.holding(), true // docker did not answer: nothing is known to have changed
+		a.unanswered()
 	}
 	if !cfg.Any() || why != "" {
 		a.settle()
@@ -891,10 +891,12 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	case buildplane.Present:
 		a.foreignWarned = false
 		if built.Stamp == seen.Stamp {
-			a.settle()
-			if why := a.tried(seen); why != "" { // nobody was sent to it
-				if a.end(ctx, seen) {
-					a.fallBack(ctx, cfg, gateway, buildGateway, why)
+			failed := a.tried(seen)
+			if failed == "" {
+				a.settle()
+			} else if a.replacementHere(ctx, a.back(cfg)) { // else it stays, and may serve yet
+				if a.end(ctx, seen) { // nobody was sent to it
+					a.fallBack(ctx, cfg, gateway, buildGateway, failed)
 				}
 				return
 			}
@@ -912,8 +914,13 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			a.startStopped(ctx, seen)
 			return
 		}
+		var known bool
+		if before, known = a.imageBefore(ctx, cfg, seen, gateway, buildGateway); !known {
+			a.unanswered() // neither its patience nor its way back is known: the next look has both
+			return
+		}
 		patience := ChangeWait
-		if before = a.imageBefore(ctx, cfg, seen, gateway, buildGateway); before != "" {
+		if before != "" {
 			patience = IdleWait
 		}
 		if a.mayStop(ctx, seen, patience) != "" {

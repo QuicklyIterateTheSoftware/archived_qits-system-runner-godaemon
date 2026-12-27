@@ -64,7 +64,7 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 	for _, h := range []struct {
 		since time.Time
 		most  time.Duration
-	}{{a.hold.since, SwapMax}, {a.hold.reset, HoldMax + HoldGrace}} { // a reset has its own hold (qits-5511)
+	}{{a.hold.since, a.hold.most}, {a.hold.reset, HoldMax + HoldGrace}} { // a reset has its own hold (qits-5511)
 		if !a.within(h.since, h.most) {
 			continue
 		}

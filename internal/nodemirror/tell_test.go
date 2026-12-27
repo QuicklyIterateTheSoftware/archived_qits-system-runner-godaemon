@@ -12,11 +12,11 @@ import (
 // qits-5518: the step daemons read from the routing volume when a step waits for the mirror.
 
 const (
-	// busy()'s clock begins at 18:00. A reset's hold is 11 minutes, a replacement's is one (qits-5569).
+	// busy()'s clock begins at 18:00. The hold of a reset and that at a limit are 11 minutes, a swap's is one (qits-5569).
 	heldUntil1811 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:11:00Z"}`
 	heldUntil1801 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:01:00Z"}`
 	swapUntil1805 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:05:00Z"}`
-	heldUntil2001 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:01:00Z"}`
+	heldUntil2011 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:11:00Z"}`
 	notServed     = `{"reason":"the node mirror does not serve its git yet; a release step or an image build reads through it only, so it waits","until":"`
 )
 
@@ -144,13 +144,13 @@ func TestAtTheLimitTheStepsAreToldToWaitForTheNewMirrorToo(t *testing.T) {
 	f, _, _ := busy(t)
 	f.tick = 0 // it reads exact times
 	f.atTheLimit()
-	f.goOn(nodemirror.SwapHold)
+	f.goOn(nodemirror.HoldMax)
 
 	f.on(bumped())
 
-	longer := `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:05:10Z"}`
-	eq(t, []string{heldUntil2001, longer, ""}, f.waitsTold())
-	eq(t, []string{"2026-12-24T20:00:10Z"}, f.stopsTold())
+	longer := `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:15:00Z"}`
+	eq(t, []string{heldUntil2011, longer, ""}, f.waitsTold())
+	eq(t, []string{"2026-12-24T20:10:00Z"}, f.stopsTold())
 	calls := f.since(0)
 	wait, stopTold, stop := indexOf(calls, tells(longer)), indexOf(calls, tellsStop), indexOf(calls, stops)
 	truth(t, 0 <= wait && wait < stopTold && stopTold < stop, wait, stopTold, stop)
