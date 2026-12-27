@@ -173,8 +173,9 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
   start (`NRestarts`; by its process ID where systemd does not count). The runner looks every 10 seconds, and puts the old
   program and unit back together otherwise. It tells the control service of the new build only after that, so the next node
   waits. This needs no network. A good update takes about 100 seconds.
-  - The 90 seconds begin anew when a person restarts the agent, after a boot, and when more than 70 seconds lie between two
-    looks, as when a laptop slept. The next runner goes on with a proof that this one began.
+  - The 90 seconds begin anew when a person restarts the agent, after a boot, and when 70 seconds or more lie between two
+    looks, as when a laptop slept or the runner was replaced. The next runner goes on with a proof that this one began. A
+    restart in such a gap does not count; an agent with a fault is restarted again.
   - Changes of qits-node-tunnel wait meanwhile; no other work of the runner does.
 - **Cut off in the middle:** a crash of the runner does not end the helper. When the helper itself is ended, `nodes-agent.swap`
   beside the program tells the next round, which puts the old pair back and tries again. Until then the new program may be

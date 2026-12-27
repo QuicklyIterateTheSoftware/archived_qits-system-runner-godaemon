@@ -74,6 +74,8 @@ type agentOffer struct {
 	Tries        int       `json:"tries"`
 	// Run is the new agent's run that a look is compared with; nil when not known.
 	Run *agentRun `json:"run,omitempty"`
+	// LookedAt is when Run was seen last: also the next round and the next runner tell by it that the machine slept.
+	LookedAt time.Time `json:"lookedAt,omitzero"`
 	// Proven is set once systemd has left it alone for AgentProof.
 	Proven bool `json:"proven,omitempty"`
 	// Back is why the old one is to be put back, from before that begins.
@@ -260,6 +262,7 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 	}
 	defer func() { _ = os.Remove(staged) }()
 	a.log.Info(fmt.Sprintf("system-runner updates nodes-agent from %s to %s (%s)", briefDigest(a.installed.Build), briefDigest(offer.Build), offer.Version))
+	offer.LookedAt = a.now()
 	result := a.host.InstallAgent(context.WithoutCancel(ctx), offer.SHA256, a.installed.SHA256)
 	a.readAt = time.Time{}
 	switch {
@@ -321,8 +324,8 @@ func (a *NodesAgent) settle(ctx context.Context, offer agentOffer, stayed time.D
 // prove reports whether systemd has left the new agent alone for AgentProof, and puts the old one back when it has not. Else
 // it is not known yet, and the next round goes on. It needs nothing but this machine.
 //
-// The time begins anew when a person restarts the agent, after a boot, and after a gap in which the machine slept: what
-// systemd did about a watchdog then says nothing about the agent, and a bad one shows again.
+// The time begins anew when a person restarts the agent, after a boot, and after agentGap without a look, in which the machine
+// may have slept: what systemd did about a watchdog then says nothing about the agent, and a bad one shows again.
 func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.Duration) bool {
 	began := a.now()
 	last, down := began, 0
@@ -338,8 +341,9 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 				return false
 			}
 			// The clock of the wall too: the other one may stand still while a machine sleeps.
-			gap := max(now.Sub(last), now.Round(0).Sub(last.Round(0)))
-			last = now
+			gap := max(now.Sub(offer.LookedAt), now.Round(0).Sub(offer.LookedAt.Round(0)))
+			since := now.Sub(last)
+			last, offer.LookedAt = now, now
 			run := look.Run
 			if run.PID == 0 {
 				down++
@@ -360,13 +364,13 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 			case run.PID == 0: // between two runs: the next look tells
 			case offer.Run == nil || run.PID != offer.Run.PID || run.Boot != offer.Run.Boot:
 				offer.Run, stayed = &run, 0
-				a.save(agentState{Installing: offer})
 			default:
 				offer.Run = &run
-				if stayed += min(gap, 2*AgentLookEvery); stayed >= AgentProof {
+				if stayed += min(since, 2*AgentLookEvery); stayed >= AgentProof {
 					return true
 				}
 			}
+			a.save(agentState{Installing: offer})
 		}
 		if a.pause(ctx, min(AgentLookEvery, max(AgentProof-stayed, time.Second))) != nil {
 			return false

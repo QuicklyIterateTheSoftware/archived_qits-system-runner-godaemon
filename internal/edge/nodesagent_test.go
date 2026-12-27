@@ -653,6 +653,17 @@ func TestWhatIsNoFaultOfTheNewAgent(t *testing.T) {
 	n.round()
 	eq(t, []string{"install", "restore"}, n.did)
 
+	// The machine sleeps between two rounds of one runner.
+	n = newAgentNode(t)
+	n.look = func(n *agentNode) bool { return n.looked < 3 }
+	n.round()
+	n.at = n.at.Add(8 * time.Hour)
+	n.restarts()
+	n.look = nil
+	n.round()
+	eq(t, []string{"install"}, n.did)
+	eq(t, agentState{}, n.agent.load())
+
 	// Looks without an answer prove nothing.
 	n = newAgentNode(t)
 	n.look = func(*agentNode) bool { return false }
@@ -674,7 +685,27 @@ func TestTheNextRunnerGoesOnWithTheProof(t *testing.T) {
 		return n
 	}
 	n := stop(t)
-	n.restarts() // while no runner looked
+	n.at = n.at.Add(30*time.Second - AgentEvery) // the next runner is there soon
+	n.restarts()
+	n.round()
+	eq(t, []string{"install", "restore"}, n.did)
+	eq(t, 0, n.askedNew())
+
+	// Nobody looked for long, and the machine may have slept: one restart in that time says nothing, one more does.
+	n = stop(t)
+	n.restarts()
+	n.round()
+	eq(t, []string{"install"}, n.did)
+	eq(t, agentState{}, n.agent.load())
+	n = stop(t)
+	n.restarts()
+	from := n.looked
+	n.look = func(n *agentNode) bool {
+		if n.looked == from+4 {
+			n.restarts()
+		}
+		return true
+	}
 	n.round()
 	eq(t, []string{"install", "restore"}, n.did)
 	eq(t, 0, n.askedNew())
