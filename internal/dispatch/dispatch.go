@@ -686,6 +686,7 @@ func (d *Dispatcher) purge(ctx context.Context) {
 	// Also without a purge: an earlier runner may have left a moved directory.
 	// On a lane of its own, so a slow deletion holds back no other purge (qits-5456).
 	d.lanes.Coalesce(laneSweep, "sweep", func(ctx context.Context) {
+		defer d.a.Leases.SweepGoCache(ctx)
 		defer d.a.Leases.SweepPurged(ctx) // whatever becomes of the look; it deletes what the look moved
 		d.a.Leases.LookForLeftovers(ctx, d.leftoversEstate)
 	})

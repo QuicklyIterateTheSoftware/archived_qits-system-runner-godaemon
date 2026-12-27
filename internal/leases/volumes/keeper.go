@@ -60,6 +60,7 @@ func (w *ReleaseWork) KeeperSpec(image string) docker.HostRunSpec {
 		Network("none").
 		Restart("unless-stopped").
 		Volume(w.Volume()+":"+Root).
+		Volume(w.volumes.GoCache()+":"+GoRoot).
 		Entrypoint("/bin/sh").Args("-c", Keep).Build()
 }
 
@@ -158,6 +159,10 @@ func (w *ReleaseWork) replaceKeeper(ctx context.Context, seen keeperSeen, deadli
 }
 
 func (w *ReleaseWork) startKeeper(ctx context.Context, image string, deadline time.Duration) string {
+	// made here, labelled, so the -v never makes it unlabelled
+	if made := w.volumes.EnsureNode(ctx, w.docker.Driver, w.volumes.GoCache(), deadline); !made.OK {
+		return "docker could not create the volume " + w.volumes.GoCache() + ": " + names.Brief(made.Detail)
+	}
 	argv, err := w.docker.Argv.HostRun(w.KeeperSpec(image))
 	if err != nil {
 		return err.Error()

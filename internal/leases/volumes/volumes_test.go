@@ -316,7 +316,9 @@ func TestARequestVolumeIsBoundToItsDirectoryMadeInTheKeeperFirst(t *testing.T) {
 	eq(t, map[string]string{"qits.system.runner": target}, fx.f.Volumes()[rootVol])
 	eq(t, [][]string{{"run", "-d", "--name", keeper, "--label", "qits.system.runner=r1",
 		"--label", "qits.system.runner.keeper=release-work", "--network", "none", "--restart", "unless-stopped",
-		"-v", rootVol + ":/work", "--entrypoint", "/bin/sh", selfImage, "-c", Keep}}, fx.runs())
+		"-v", rootVol + ":/work", "-v", "qits-system-runner-go-r1:/go-cache",
+		"--entrypoint", "/bin/sh", selfImage, "-c", Keep}}, fx.runs())
+	eq(t, map[string]string{"qits.system.runner": target}, fx.f.Volumes()["qits-system-runner-go-r1"])
 	eq(t, [][]string{inKeeper(Mkdir, key)}, fx.execs())
 	var create []string
 	for _, c := range fx.f.CallsOf("volume") {

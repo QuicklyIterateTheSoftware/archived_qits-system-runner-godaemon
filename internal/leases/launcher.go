@@ -1290,7 +1290,7 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	delete(l.awaitingMirror, leaseID)
 	l.mu.Unlock()
 	m := slots.Mounts{WorkVolume: workVolume, Credential: l.volumes.Credential(), M2: l.volumes.M2(),
-		PNPM: l.volumes.Pnpm(), NodeGit: l.volumes.NodeGit()}
+		PNPM: l.volumes.Pnpm(), NodeGit: l.volumes.NodeGit(), GoCache: l.volumes.GoCache()}
 	if (policy.Step || policy.Type == protocol.SlotImageBuild) && !policy.Preparer() {
 		m = m.WithWorkKey(deref(entry.WorkVolume))
 	}
@@ -1378,7 +1378,7 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if why := l.network.Ensure(ctx); why != "" {
 		return l.unable(leaseID, names.Brief(why), true)
 	}
-	// A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
+	// A RELEASE lease (qits-3372) mounts its work volume and the node's Go cache (qits-5474).
 	var nodeVolumes []string
 	if policy.AgentVolumes() {
 		nodeVolumes = append(nodeVolumes, l.volumes.Owned()...)
@@ -1386,6 +1386,9 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if policy.NodeGit {
 		// qits-3003: made here too, labelled, so the -v never makes it unlabelled
 		nodeVolumes = append(nodeVolumes, l.volumes.NodeGit())
+	}
+	if policy.Type == protocol.SlotRelease {
+		nodeVolumes = append(nodeVolumes, l.volumes.GoCache())
 	}
 	for _, node := range nodeVolumes {
 		if made := l.volumes.EnsureNode(ctx, driver, node, deadline); !made.OK {

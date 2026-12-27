@@ -56,6 +56,11 @@ func (d *Domain) SweepPurged(ctx context.Context) {
 	d.releaseWork.Sweep(ctx, d.env.Docker.Deadline)
 }
 
+// SweepGoCache deletes the node's Go caches of past days (qits-5474).
+func (d *Domain) SweepGoCache(ctx context.Context) {
+	d.releaseWork.SweepGo(ctx, d.env.Docker.Deadline)
+}
+
 // ReleaseWorkKept is said when docker refused to remove a request's volume.
 func (d *Domain) ReleaseWorkKept(workKey string) {
 	if strings.HasPrefix(workKey, protocol.ReleaseWorkKeyPrefix) {

@@ -49,6 +49,9 @@ func (s *Stub) HoldWorkVolumes(_ context.Context, e protocol.Estate) error {
 
 func (s *Stub) SweepPurged(context.Context) {}
 
+// SweepGoCache does nothing.
+func (s *Stub) SweepGoCache(context.Context) {}
+
 func (s *Stub) LookForLeftovers(context.Context, func() (protocol.Estate, bool)) {}
 
 func (s *Stub) Converge(_ context.Context, entry protocol.LeaseEntry, _ protocol.SlotImages) Outcome {

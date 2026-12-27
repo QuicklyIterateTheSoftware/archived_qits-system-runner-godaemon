@@ -68,6 +68,9 @@ type Leases interface {
 	// purges on a lane of its own, since a deletion may be slow; it asks docker
 	// nothing when none is left. Never fails; a failure is the area's log line.
 	SweepPurged(ctx context.Context)
+	// SweepGoCache deletes the node's Go caches of past days (qits-5474). On
+	// SweepPurged's lane: both work in the keeper.
+	SweepGoCache(ctx context.Context)
 	// LookForLeftovers removes the request volumes and release work directories
 	// that no estate names (qits-5464, leftovers.go). Called before SweepPurged,
 	// on its lane; most calls return at once, as a look is due every half hour.
