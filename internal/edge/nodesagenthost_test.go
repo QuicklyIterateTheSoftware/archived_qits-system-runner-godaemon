@@ -257,6 +257,13 @@ func TestTheAgentsHelper(t *testing.T) {
 	fake.prefix("docker run", ok("no such thing"))
 	_, okay = h.ReadAgent(bg)
 	eq(t, false, okay)
+	fake.prefix("docker run", ok(sha+" 7 1 b1"))
+	look, err := h.LookAgent(bg)
+	check(t, err == nil)
+	eq(t, agentLook{SHA256: sha, Run: agentRun{PID: 7, Restarts: 1, Boot: "b1"}}, look)
+	fake.prefix("docker run", failed(13, "systemd does not say how nodes-agent runs"))
+	_, err = h.LookAgent(bg)
+	check(t, err != nil && err.Error() == "exit 13, systemd does not say how nodes-agent runs", err)
 	h.image = func(context.Context) string { return "" }
 	check(t, !h.InstallAgent(bg, sha, sha).OK())
 }

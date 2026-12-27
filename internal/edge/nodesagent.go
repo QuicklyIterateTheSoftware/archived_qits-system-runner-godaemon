@@ -105,6 +105,7 @@ type NodesAgent struct {
 	installed InstalledAgent
 	readAt    time.Time
 	said      string
+	blind     bool // the last look did not work
 }
 
 // NewNodesAgent follows the agent of the target on this node.
@@ -330,12 +331,16 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 	began := a.now()
 	last, down := began, 0
 	for a.now().Sub(began) < AgentWatch {
-		look, ok := a.host.LookAgent(ctx)
+		look, err := a.host.LookAgent(ctx)
 		now := a.now()
 		if ctx.Err() != nil {
 			return false
 		}
-		if ok {
+		if err != nil && !a.blind { // once, and not by its text: docker's names a container
+			a.log.Warn("system-runner could not look at nodes-agent " + offer.Version + ", whose update waits for that: " + clip(err.Error()))
+		}
+		a.blind = err != nil
+		if err == nil {
 			if look.Why != "" || look.SHA256 != offer.SHA256 {
 				a.readAt = time.Time{} // a person has stopped or replaced it
 				return false
@@ -375,6 +380,9 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 		if a.pause(ctx, min(AgentLookEvery, max(AgentProof-stayed, time.Second))) != nil {
 			return false
 		}
+	}
+	if a.blind {
+		return false // said already
 	}
 	a.say(slog.LevelWarn, "system-runner cannot tell yet whether nodes-agent "+offer.Version+" stays up; it goes on with it in the next round")
 	return false

@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -258,8 +259,8 @@ type AgentHost interface {
 	ReadAgent(ctx context.Context) (agent InstalledAgent, ok bool)
 	// InstallAgent installs the staged program sha256 in the place of the installed one: the helper's result.
 	InstallAgent(ctx context.Context, sha256, installed string) runner.DockerResult
-	// LookAgent is how the installed agent runs; ok is false when the host cannot be read.
-	LookAgent(ctx context.Context) (look agentLook, ok bool)
+	// LookAgent is how the installed agent runs; the error says why that is not known.
+	LookAgent(ctx context.Context) (agentLook, error)
 	// MendAgent ends an update that was cut off, with the old agent: the helper's result.
 	MendAgent(ctx context.Context) runner.DockerResult
 	// RestoreAgent puts the kept program back in the place of the installed one: the helper's result.
@@ -317,14 +318,12 @@ func (h *dockerAgentHost) MendAgent(ctx context.Context) runner.DockerResult {
 	return h.help(ctx, "mend")
 }
 
-func (h *dockerAgentHost) LookAgent(ctx context.Context) (agentLook, bool) {
+func (h *dockerAgentHost) LookAgent(ctx context.Context) (agentLook, error) {
 	read := h.help(ctx, "look")
-	look, err := parseLook(read.Stdout)
-	if !read.OK() || err != nil {
-		h.log.Debug("system-runner could not look at the node's nodes-agent: " + read.Detail())
-		return agentLook{}, false
+	if !read.OK() {
+		return agentLook{}, fmt.Errorf("exit %d, %s", read.ExitCode, read.Detail())
 	}
-	return look, true
+	return parseLook(read.Stdout)
 }
 
 func parseLook(out string) (agentLook, error) {

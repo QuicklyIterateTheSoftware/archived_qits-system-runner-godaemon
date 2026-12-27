@@ -43,16 +43,16 @@ type agentNode struct {
 	mended runner.DockerResult
 }
 
-func (n *agentNode) LookAgent(context.Context) (agentLook, bool) {
+func (n *agentNode) LookAgent(context.Context) (agentLook, error) {
 	n.looked++
 	n.at = n.at.Add(time.Second)
 	if n.look != nil && !n.look(n) {
-		return agentLook{}, false
+		return agentLook{}, fmt.Errorf("exit 125, container %d is no container", n.looked)
 	}
 	if n.on.Why != "" {
-		return agentLook{Why: n.on.Why}, true
+		return agentLook{Why: n.on.Why}, nil
 	}
-	return agentLook{SHA256: n.on.SHA256, Run: n.run}, true
+	return agentLook{SHA256: n.on.SHA256, Run: n.run}, nil
 }
 func (n *agentNode) MendAgent(context.Context) runner.DockerResult {
 	n.did = append(n.did, "mend")
@@ -671,6 +671,13 @@ func TestWhatIsNoFaultOfTheNewAgent(t *testing.T) {
 	n.round()
 	eq(t, []string{"install"}, n.did)
 	eq(t, 0, n.askedNew())
+	const warning = "could not look at nodes-agent 2, whose update waits for that: exit 125, container "
+	eq(t, 1, strings.Count(n.log.String(), warning), "once, not at every look")
+	check(t, strings.Contains(n.log.String(), "level=WARN msg=\"system-runner "+warning+"1 is no container"), n.log.String())
+	eq(t, 1, strings.Count(n.log.String(), "level=WARN"), n.log.String())
+	n.look = func(n *agentNode) bool { n.look = func(*agentNode) bool { return false }; return true }
+	n.round()
+	eq(t, 2, strings.Count(n.log.String(), warning), "again after one that worked")
 }
 
 func TestTheNextRunnerGoesOnWithTheProof(t *testing.T) {
