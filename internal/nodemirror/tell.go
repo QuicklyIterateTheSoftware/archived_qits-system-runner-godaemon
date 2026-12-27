@@ -44,10 +44,10 @@ var (
 
 // told is what this process last wrote to ReleaseWaitsFile; a pass's own.
 type told struct {
-	// known: the last write worked, so the file says reason and until, written at at.
-	known     bool
-	reason    string
-	at, until time.Time
+	// known: the last write worked, so the file says reason and until.
+	known  bool
+	reason string
+	until  time.Time
 	// said is the causes warned of, by file, since its last write that worked.
 	said map[string]map[string]bool
 }
@@ -61,12 +61,15 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, since := range []time.Time{a.hold.since, a.hold.reset} { // a reset has its own hold (qits-5511)
-		if !a.within(since) {
+	for _, h := range []struct {
+		since time.Time
+		most  time.Duration
+	}{{a.hold.since, a.hold.most}, {a.hold.reset, HoldMax + HoldGrace}} { // a reset has its own hold (qits-5511)
+		if !a.within(h.since, h.most) {
 			continue
 		}
 		reason = HoldWaits
-		if end := since.Add(HoldMax + HoldGrace); end.After(until) {
+		if end := h.since.Add(h.most); end.After(until) {
 			until = end
 		}
 	}
@@ -74,8 +77,8 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 }
 
 // tellWaits brings ReleaseWaitsFile to what holds now: written when the reason
-// changed, or when less than half of its time is left and there is more to
-// give. The end of a pass also writes over what a helper that timed out may write late.
+// changed, or when the file has less than half of the time there is to give:
+// so also right before the stop, as the swap may take longer than its hold. The end of a pass also writes over what a helper that timed out may write late.
 func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	now := a.env.Clock()
 	reason, until := a.releaseWaitsUntil(now)
@@ -83,7 +86,7 @@ func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	again := passEnds && a.writeAgain[ReleaseWaitsFile] > 0
 	a.mu.Unlock()
 	t := &a.told
-	fresh := reason == "" || !until.After(t.until) || t.until.Sub(now) >= t.until.Sub(t.at)/2
+	fresh := reason == "" || t.until.Sub(now) >= until.Sub(now)/2
 	if t.known && t.reason == reason && fresh && !again {
 		return
 	}
@@ -99,7 +102,7 @@ func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	if !t.known {
 		return
 	}
-	t.reason, t.at, t.until = reason, now, until
+	t.reason, t.until = reason, until
 	if again {
 		a.mu.Lock()
 		if a.writeAgain[ReleaseWaitsFile]--; a.writeAgain[ReleaseWaitsFile] <= 0 {

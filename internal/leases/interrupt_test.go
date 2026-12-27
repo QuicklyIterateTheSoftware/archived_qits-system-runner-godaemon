@@ -21,6 +21,7 @@ type resetting struct{ waits string }
 
 func (m *resetting) Artifacts(names.NodeArtifacts) map[string]string { return nil }
 func (m *resetting) ReleaseWaits() string                            { return "" }
+func (m *resetting) ImageBefore() string                             { return "" }
 func (m *resetting) GitWaits(*slots.Policy, protocol.LeaseEntry) string {
 	return m.waits
 }

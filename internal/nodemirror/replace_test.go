@@ -24,6 +24,9 @@ type node struct {
 	refusal string // why a pull fails; "" lets it work
 	stamp   string // the running mirror's; "" is none
 	status  string
+	image   string          // the mirror's
+	sick    map[string]bool // images whose mirror runs and is never healthy
+	broken  map[string]bool // images whose container cannot be started
 }
 
 func (n *node) answer(args []string) (fakedocker.Answer, bool) {
@@ -41,16 +44,27 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		n.images[last] = true
 	case key == "inspect" && last == mirrorName && n.stamp == "":
 		return fakedocker.Answer{Code: 1, Err: "Error: No such object: " + mirrorName}, true
+	case key == "inspect" && last == mirrorName && contains(args, "{{.Config.Image}}"):
+		return fakedocker.Answer{Out: n.image + "\n"}, true
 	case key == "inspect" && last == mirrorName:
-		return fakedocker.Answer{Out: n.stamp + "|" + n.status + "|healthy\n"}, true
+		health := "healthy"
+		if n.sick[n.image] {
+			health = "starting"
+		}
+		return fakedocker.Answer{Out: n.stamp + "|" + n.status + "|" + health + "\n"}, true
 	case key == "rm" && last == mirrorName:
 		n.stamp = ""
+	case key == "start" && last == mirrorName && n.broken[n.image]:
+		return fakedocker.Answer{Code: 1, Err: "exec format error"}, true
 	case key == "start" && last == mirrorName:
 		n.status = "running"
 	case key == "create":
 		for _, a := range args {
 			if s, ok := strings.CutPrefix(a, "qits.system.runner.mirror="); ok {
 				n.stamp, n.status = s, "created"
+			}
+			if n.images[a] {
+				n.image = a
 			}
 		}
 	}
@@ -81,7 +95,8 @@ func running(t *testing.T) (*fixture, *node) {
 	f := newFixture(t)
 	f.dockerPulls = true
 	f.a = f.area()
-	n := &node{images: map[string]bool{mirrorImg: true}, status: "running", refusal: "manifest unknown"}
+	n := &node{images: map[string]bool{mirrorImg: true}, status: "running", image: mirrorImg,
+		sick: map[string]bool{}, broken: map[string]bool{}, refusal: "manifest unknown"}
 	n.stamp = f.stamp(on(), gateway)
 	f.fake.Func(n.answer)
 	f.on(on())
@@ -169,8 +184,8 @@ func TestAPullThatFailsKeepsTheOldMirrorSaysSoOncePerCauseAndIsTriedAtEveryLook(
 		f.ended(i)
 		f.untouched(n)
 	}
-	eq(t, 1, f.logged("pulls its node mirror's image "+newImg+"; the old mirror stays"), f.logs.all())
-	eq(t, 1, f.logged("could not pull its node mirror's image "+newImg+", so the old mirror stays"), f.logs.all())
+	eq(t, 1, f.logged("pulls its node mirror's image "+newImg+"; the mirror that runs stays"), f.logs.all())
+	eq(t, 1, f.logged("could not pull its node mirror's image "+newImg+", so the mirror that runs stays"), f.logs.all())
 
 	// another cause is said, once, whatever port the runner's side had
 	for i, port := range []string{"51234", "51299", "51300"} {

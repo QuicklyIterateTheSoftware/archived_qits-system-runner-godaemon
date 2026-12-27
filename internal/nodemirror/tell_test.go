@@ -1,6 +1,7 @@
 package nodemirror_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -11,8 +12,11 @@ import (
 // qits-5518: the step daemons read from the routing volume when a step waits for the mirror.
 
 const (
-	// busy()'s clock begins at 18:00.
+	// busy()'s clock begins at 18:00. The hold of a reset and that at a limit are 11 minutes, a swap's is one (qits-5569).
 	heldUntil1811 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:11:00Z"}`
+	heldUntil1801 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:01:00Z"}`
+	swapUntil1805 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:05:00Z"}`
+	heldUntil2011 = `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:11:00Z"}`
 	notServed     = `{"reason":"the node mirror does not serve its git yet; a release step or an image build reads through it only, so it waits","until":"`
 )
 
@@ -45,7 +49,9 @@ var stops = is("stop", "-t", "10", mirrorName)
 // toldOfTheHoldAlone is one hold told and taken back, and no other helper run.
 func (f *fixture) toldOfTheHoldAlone() {
 	f.t.Helper()
-	eq(f.t, []string{heldUntil1811, ""}, f.waitsTold())
+	told := f.waitsTold()
+	eq(f.t, 2, len(told), told)
+	truth(f.t, strings.Contains(told[0], nodemirror.HoldWaits) && told[1] == "", told)
 	eq(f.t, 2, len(f.fake.CallsOf("run")), f.fake.Calls())
 }
 
@@ -68,12 +74,13 @@ func (f *fixture) breaks(on *bool) {
 
 func TestTheStepsAreToldToWaitBeforeItIsLookedWhatRuns(t *testing.T) {
 	f, _, c := busy(t)
+	c.set("")
 	var told []string
 	c.looks(func() { told = f.waitsTold() })
 
 	f.on(bumped())
 
-	eq(t, []string{heldUntil1811}, told)
+	eq(t, []string{heldUntil1801}, told)
 	write := f.runsWith(nodemirror.ReleaseWaitsArg0)[0]
 	truth(t, contains(write, nodeGitVol+":/node-git"), write)
 	truth(t, contains(write, nodemirror.WriteScript(nodemirror.ReleaseWaitsEnv, "release-waits")), "whole, then renamed", write)
@@ -87,11 +94,11 @@ func TestAnIdleNodesStepsAreToldBeforeTheMirrorIsStoppedAndAreFreeOnceTheNewOneI
 	f.on(bumped())
 
 	calls := f.since(0)
-	wait, stopTold, stop := indexOf(calls, tells(heldUntil1811)), indexOf(calls, tellsStop), indexOf(calls, stops)
+	wait, stopTold, stop := indexOf(calls, tells(swapUntil1805)), indexOf(calls, tellsStop), indexOf(calls, stops)
 	routed := indexOf(calls, func(c []string) bool { return contains(c, nodemirror.ContentEnv+"="+routing) })
 	free := indexOf(calls, tells(""))
 	truth(t, 0 <= wait && wait < stopTold && stopTold < stop && stop < routed && routed < free, wait, stopTold, stop, routed, free)
-	eq(t, []string{heldUntil1811, ""}, f.waitsTold())
+	eq(t, []string{heldUntil1801, swapUntil1805, ""}, f.waitsTold())
 	eq(t, []string{"2026-12-24T18:00:00Z"}, f.stopsTold())
 }
 
@@ -102,7 +109,7 @@ func TestTheStepsWaitUntilTheNewMirrorIsRoutedAndALongWaitIsToldAnew(t *testing.
 	f.probe.answer(ready, refused)
 
 	f.on(bumped())
-	want := []string{heldUntil1811, notServed + `2026-12-24T18:05:00Z"}`}
+	want := []string{heldUntil1801, swapUntil1805, notServed + `2026-12-24T18:05:00Z"}`}
 	eq(t, want, f.waitsTold())
 
 	f.goOn(150 * time.Second)
@@ -119,18 +126,6 @@ func TestTheStepsWaitUntilTheNewMirrorIsRoutedAndALongWaitIsToldAnew(t *testing.
 	eq(t, "", f.a.ReleaseWaits())
 }
 
-func TestAHoldIsToldOnceAsItsEndDoesNotMove(t *testing.T) {
-	f, n, _ := busy(t)
-	for range 39 { // 9 min 45 s
-		f.on(bumped())
-		f.holds(n)
-		f.goOn(15 * time.Second)
-	}
-	eq(t, []string{heldUntil1811}, f.waitsTold())
-	eq(t, 1, len(f.fake.CallsOf("run")), f.fake.Calls())
-	eq(t, 0, len(f.stopsTold()), "nothing was stopped")
-}
-
 func TestAPassWithNothingToTellStartsNoHelperAndTheFirstOneClearsWhatADeadRunnerLeft(t *testing.T) {
 	f, n := running(t)
 	f.on(on())
@@ -144,18 +139,18 @@ func TestAPassWithNothingToTellStartsNoHelperAndTheFirstOneClearsWhatADeadRunner
 	f.untouched(n)
 }
 
-// The hold has a minute left then, and the new mirror may take longer.
+// The hold has less than a minute left then, and the new mirror may take longer.
 func TestAtTheLimitTheStepsAreToldToWaitForTheNewMirrorToo(t *testing.T) {
 	f, _, _ := busy(t)
 	f.tick = 0 // it reads exact times
-	f.on(bumped())
+	f.atTheLimit()
 	f.goOn(nodemirror.HoldMax)
 
 	f.on(bumped())
 
-	longer := `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T18:15:00Z"}`
-	eq(t, []string{heldUntil1811, longer, ""}, f.waitsTold())
-	eq(t, []string{"2026-12-24T18:10:00Z"}, f.stopsTold())
+	longer := `{"reason":"` + nodemirror.HoldWaits + `","until":"2026-12-24T20:15:00Z"}`
+	eq(t, []string{heldUntil2011, longer, ""}, f.waitsTold())
+	eq(t, []string{"2026-12-24T20:10:00Z"}, f.stopsTold())
 	calls := f.since(0)
 	wait, stopTold, stop := indexOf(calls, tells(longer)), indexOf(calls, tellsStop), indexOf(calls, stops)
 	truth(t, 0 <= wait && wait < stopTold && stopTold < stop, wait, stopTold, stop)
@@ -182,13 +177,17 @@ func TestAResetAndOffTellTheStepsBeforeTheStopToo(t *testing.T) {
 		"reset": func(f *fixture) { cfg := on(); f.converge(&cfg, resets(1, 0, 0)) },
 		"off":   func(f *fixture) { f.on(off()) },
 	} {
+		held := heldUntil1811
+		if what == "off" {
+			held = heldUntil1801
+		}
 		f, _, c := busy(t)
 		c.set("")
 		pass(f)
 		calls := f.since(0)
-		wait, stopTold, stop := indexOf(calls, tells(heldUntil1811)), indexOf(calls, tellsStop), indexOf(calls, stops)
+		wait, stopTold, stop := indexOf(calls, tells(held)), indexOf(calls, tellsStop), indexOf(calls, stops)
 		truth(t, 0 <= wait && wait < stopTold && stopTold < stop, what, wait, stopTold, stop)
-		eq(t, []string{heldUntil1811, ""}, f.waitsTold(), what)
+		eq(t, []string{held, ""}, f.waitsTold(), what)
 	}
 }
 
@@ -206,10 +205,10 @@ func TestAWriteToTheStepsThatFailsDelaysNothingAndIsWarnedOfOnce(t *testing.T) {
 	f, n, c := busy(t)
 	broken := true
 	f.breaks(&broken)
+	f.atTheLimit()
 	for range 3 {
 		f.on(bumped())
 		f.holds(n)
-		f.goOn(15 * time.Second)
 	}
 	c.set("")
 
