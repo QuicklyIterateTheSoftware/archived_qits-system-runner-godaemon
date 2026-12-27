@@ -232,6 +232,10 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 		list.MatchString(cmdline("/bin/sh", "-c", Keep)) || list.MatchString(cmdline("/bin/sh", "-c", Remove, "sh", k)) {
 		t.Fatal(KillPattern(List))
 	}
+	if folders := regexp.MustCompile(KillPattern(Folders)); !folders.MatchString(cmdline("/bin/sh", "-c", Folders, "sh")) ||
+		folders.MatchString(cmdline("/bin/sh", "-c", Keep)) || folders.MatchString(cmdline("/bin/sh", "-c", Move, "sh", key, k)) {
+		t.Fatal(KillPattern(Folders))
+	}
 	k = key // the mkdir's
 	git := regexp.MustCompile(KillPattern(Mkdir, k, "git"))
 	if !git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k, "git")) || git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k)) {
@@ -263,6 +267,9 @@ func TestAPurgeIsReadOffTheKeepersProcesses(t *testing.T) {
 		"rm -rf -- /work/.purged/rel-h-rr-8.0a1b2c":                  "rel-h-rr-8.0a1b2c",
 		"/bin/sh -c " + q(Mkdir) + " sh rel-i-rr-9 git":              "",
 		"/bin/sh -c " + q(List) + " sh":                              "",
+		"/bin/sh -c " + q(Folders) + " sh":                           "",
+		"/bin/sh -c " + Folders + " sh":                              "",
+		"stat -c %Y rel-j-rr-1":                                      "",
 		// a runner from before qits-5456, in place
 		`/bin/sh -c rm -rf -- "/work/$1"? sh rel-a-rr-1`: "rel-a-rr-1",
 		`/bin/sh -c rm -rf -- "/work/$1"  sh rel-e-rr-5`: "rel-e-rr-5",

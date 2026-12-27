@@ -57,6 +57,9 @@ type Session interface {
 	Held() []LeaseID
 	// Quarantined reports a Quarantined frame not yet lifted by Reinstated.
 	Quarantined() bool
+	// Draining reports a runner on its way out: a rollover is under way, or it
+	// was retired, deleted or its credentials were revoked (qits-5464).
+	Draining() bool
 	// Connected reports a live socket whose Ack was handled.
 	Connected() bool
 	// Bearer is a valid client-credentials access token for calls to the

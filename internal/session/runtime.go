@@ -662,6 +662,10 @@ func (r *Runtime) Held() []runner.LeaseID {
 
 func (r *Runtime) Quarantined() bool { return r.quarantined.Load() }
 
+func (r *Runtime) Draining() bool {
+	return r.ledger.Draining() || r.leaving.Load() || r.ending.Load()
+}
+
 func (r *Runtime) Connected() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()

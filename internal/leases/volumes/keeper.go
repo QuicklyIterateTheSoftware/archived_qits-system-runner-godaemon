@@ -206,7 +206,8 @@ func (w *ReleaseWork) inKeeper(ctx context.Context, image, script string, deadli
 // KillPattern is pkill -f's pattern for one exec of script with args: its
 // shell, `... sh <args>`, and for Remove and Move the rm or mv it runs or has
 // become. The keeper runs nothing else with those args at once: a key's work is
-// serialised by its lock, and an entry of Purged is deleted by Sweep alone.
+// serialised by its lock, and an entry of Purged is deleted by Sweep alone. The
+// two without args, List and Folders, run on one lane (node/purged).
 func KillPattern(script string, args ...string) string {
 	p := regexp.QuoteMeta(strings.Join(append([]string{" sh"}, args...), " ")) + "[[:space:]]*$"
 	switch {

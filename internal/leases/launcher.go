@@ -1361,7 +1361,11 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			}
 		}
 	case policy.WorkVolume && entry.Adopt == nil:
-		if work := l.volumes.EnsureWork(ctx, driver, deref(entry.WorkVolume), deadline); !work.OK {
+		ensure := l.volumes.EnsureWork
+		if strings.HasPrefix(deref(entry.WorkVolume), protocol.ReleaseWorkKeyPrefix) {
+			ensure = l.releaseWork.EnsurePlain
+		}
+		if work := ensure(ctx, driver, deref(entry.WorkVolume), deadline); !work.OK {
 			return l.unable(leaseID, "docker could not create the volume "+workVolume+": "+names.Brief(work.Detail), true)
 		}
 	}

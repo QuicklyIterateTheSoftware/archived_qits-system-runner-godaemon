@@ -121,7 +121,7 @@ has work.
 | `node/converge`     | `Leases.OnAck(ack)` per Ack; per estate: `Leases.Estate(e)`, `Housekeeping.Reconcile(listed)`, `Housekeeping.HostCleanup(e.HostCleanup)`, then it feeds the lanes below |
 | `node/work-volumes` | `Leases.HoldWorkVolumes(e)`, coalesced                                           |
 | `node/purge`        | `Housekeeping.Purge(e)`, once every `lease/<id>` of that estate (and work-volumes) has drained, and only if that estate is still the newest |
-| `node/purged`       | `Leases.SweepPurged()` after each estate's `node/purge` job, also without a purge, coalesced (qits-5456) |
+| `node/purged`       | `Leases.LookForLeftovers(newest)`, then `Leases.SweepPurged()`, also when the look failed; after each estate's `node/purge` job, also without a purge, coalesced (qits-5456, qits-5464) |
 | `node/warm`         | `Leases.Warm(e.WarmImages)`, coalesced                                           |
 | `node/mirror`       | `NodeMirror.Converge(ack)`, coalesced                                            |
 | `node/buildplane`   | `BuildPlane.OnAck(ack)`, coalesced                                               |
@@ -274,7 +274,7 @@ TargetVolumes, UserNamespaceProfile, LegacyAdoption, EstateReconcile tests.
 | DockerOperations | docker.go |
 | RunnerImagesPass, DanglingImagesPass | passes.go |
 | OwnResources | own.go |
-| estate purges (SystemRunnerDomain.purge) | purge.go |
+| estate purges (SystemRunnerDomain.purge) | purge.go (what no estate names: `leases/leftovers.go`, qits-5464) |
 
     type Housekeeping interface {
         Start(ctx); Stop()
@@ -592,6 +592,49 @@ The sweep holds no key's lock, and an entry is not a key to `PurgeKey`, so
 `Ensure` never waits for a deletion. `.purged` is no work key, and belongs to
 root with mode 0755. Tests: `leases/purgemove_test.go`, `volumes/purged_test.go`
 (the scripts in a real shell), `dispatch/purge_test.go`.
+
+**The look for leftovers** (qits-5464, Go only; `leases/leftovers.go`,
+`volumes/leftovers.go`). A purge removes only what an estate names. qits-system
+deletes a purged row as soon as one inventory lacks the volume, so a volume that
+docker was still making then is named by no estate ever after; nor is a
+directory whose purge failed half way before qits-5456. The runner looks for
+them itself, on the lane `node/purged` before the sweep: at the first estate
+after its start that allows it, then every 30 minutes (`LeftoversEvery`).
+
+- *The estate must allow it* (`Dispatcher.leftoversEstate`, asked again right
+  before each removal, never a snapshot): it came on the live connection, the
+  codec refused no lease of it, and the runner is not decommissioned, closing or
+  on its way out (`Session.Draining`). The Ack's slots do not count: a target for
+  release leases alone has 0 for good. It must hold a work volume: qits-system sends an empty
+  list also when it could not read them. One that holds none makes the looks
+  begin anew (`Leases.ForgetLeftovers`, called for every such estate).
+- *What a leftover is*: a volume with the owner label; a directory `/work/rel-*`
+  whose work volume docker says does not exist; a git volume with the owner label
+  whose work volume does not exist. Its key is a request's (`names.IsRequestKey`),
+  and the estate does not hold it, purge its volumes or have a lease with it,
+  whatever the lease's desired state. It is at least 24 hours old (`LeftoverAge`):
+  docker's `CreatedAt`, or the directory's modification time (the keeper script
+  `Folders`). An age that is not known, or lies in the future, keeps it.
+- *All questions come first.* If docker or the keeper leaves one open, the look
+  removes nothing, says so once per cause, and keeps the names it knew. A node
+  without the release work volume gets neither that nor a keeper for a look.
+- *Found twice*: the first look logs each name at INFO, with its age and from
+  when it may be removed. A look at least 30 minutes later removes it, when every
+  look since found it and its key was not held in between, and logs it again just
+  before. The names are in memory only; a restart begins anew.
+- *How it goes* (`ReleaseWork.RemoveLeftover`): a leftover has no row, so
+  qits-system does not refuse a hold of it as it does during a purge. Therefore
+  the questions to the estate and to docker, the move, `docker volume rm` and the
+  git volume's removal are all behind one holding of the key's lock. An `Ensure`
+  that comes meanwhile waits, and then makes everything anew; one that came
+  before the move wins. A volume goes as in a purge (the shared part is
+  `ReleaseWork.begin`), a directory by the move alone, a git volume alone by
+  `docker volume rm`, never forced. A container, also a stopped one, that mounts
+  the volume or the git volume keeps all of it. A failure is a WARN, once per
+  cause, and is tried again at the next look.
+
+Tests: `leases/leftovers_test.go` (both reproductions), `volumes/leftovers_test.go`
+(the script in a real shell), `dispatch/leftovers_test.go`.
 
 **TargetVolumes** (`cb3d718`, `e449e42`): `exists(name, deadline)`;
 `ensureWork`/`ensureNode` wrapped with `Worded(..., "volume create", ...)`.

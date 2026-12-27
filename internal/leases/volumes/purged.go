@@ -76,17 +76,45 @@ func (w *ReleaseWork) Purging(ctx context.Context, workKey string, still func() 
 		w.log.Info("system-runner keeps " + volume + ": it was held again while its purge began")
 		return false
 	}
-	why := w.mounted(ctx, volume, deadline)
-	there := false // the release work volume; without it there is no directory to move
-	if why == "" {
-		if there, err = Exists(ctx, w.docker, w.Volume(), deadline); err != nil {
-			why = err.Error()
-		}
-	}
-	if why != "" {
+	if why := w.begin(ctx, workKey, volume, nil, deadline); why != "" {
 		w.warnOnce(workKey, "system-runner did not purge "+volume+": "+why)
 		return false
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.warned, workKey)
+	w.purgeAt[workKey] = w.holds[workKey]
+	return true
+}
+
+// begin is what a purge and the removal of a leftover volume (leftovers.go)
+// share, under the key's lock: no container mounts volume, and the directory of
+// workKey is moved away. last, when given, is asked after docker's answers,
+// directly before anything is changed. "" when docker may be asked to remove
+// the volume, else why it stays.
+func (w *ReleaseWork) begin(ctx context.Context, workKey, volume string, last func() string, deadline time.Duration) string {
+	if why := w.mounted(ctx, volume, deadline); why != "" {
+		return why
+	}
+	there, err := Exists(ctx, w.docker, w.Volume(), deadline) // without it there is no directory to move
+	if err != nil {
+		return err.Error()
+	}
+	if last != nil {
+		if why := last(); why != "" {
+			return why
+		}
+	}
+	if why := w.takeAway(ctx, workKey, there, deadline); why != "" {
+		return why
+	}
+	w.set(w.removing, workKey, true)
+	return ""
+}
+
+// takeAway forgets that workKey is made and, when the release work volume is
+// there, moves its directory away. "" or why not.
+func (w *ReleaseWork) takeAway(ctx context.Context, workKey string, there bool, deadline time.Duration) string {
 	w.mu.Lock()
 	delete(w.madeKeys, workKey)
 	delete(w.plain, workKey)
@@ -94,17 +122,10 @@ func (w *ReleaseWork) Purging(ctx context.Context, workKey string, still func() 
 	w.mu.Unlock()
 	if there {
 		if why := w.moveAway(ctx, workKey, deadline); why != "" {
-			w.warnOnce(workKey, "system-runner did not purge "+volume+
-				": could not move the release work directory "+workKey+" away: "+why)
-			return false
+			return "could not move the release work directory " + workKey + " away: " + why
 		}
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	delete(w.warned, workKey)
-	w.removing[workKey] = true
-	w.purgeAt[workKey] = w.holds[workKey]
-	return true
+	return ""
 }
 
 // mounted is why volume may not be removed: the containers that mount it, or

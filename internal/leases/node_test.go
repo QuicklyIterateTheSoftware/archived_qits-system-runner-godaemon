@@ -258,6 +258,9 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		if _, ok := vols[last]; !ok {
 			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}, true
 		}
+		if at := n.fake.VolumeCreated(last); at != "" && slices.Contains(plain, "{{.CreatedAt}}") {
+			return fakedocker.Answer{Out: at + "\n"}, true
+		}
 		if slices.Contains(plain, "{{.CreatedAt}}") {
 			return fakedocker.Answer{Out: "made-" + strconv.Itoa(n.fake.VolumeMade(last)) + "\n"}, true
 		}
@@ -432,6 +435,7 @@ func (s *session) Held() []runner.LeaseID {
 	return slices.Clone(s.held)
 }
 func (s *session) Quarantined() bool                      { return false }
+func (s *session) Draining() bool                         { return false }
 func (s *session) Connected() bool                        { return true }
 func (s *session) Bearer(context.Context) (string, error) { return "", nil }
 

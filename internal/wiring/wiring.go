@@ -171,6 +171,7 @@ func (s *sessionRef) Held() []runner.LeaseID {
 	return s.rt.Held()
 }
 func (s *sessionRef) Quarantined() bool { return s.rt != nil && s.rt.Quarantined() }
+func (s *sessionRef) Draining() bool    { return s.rt != nil && s.rt.Draining() }
 func (s *sessionRef) Connected() bool   { return s.rt != nil && s.rt.Connected() }
 func (s *sessionRef) Bearer(ctx context.Context) (string, error) {
 	if s.rt == nil {

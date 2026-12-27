@@ -10,7 +10,8 @@
 //	node/converge     Ack handling and each estate's node-level part, in order
 //	node/work-volumes Leases.HoldWorkVolumes, coalesced
 //	node/purge        Housekeeping.Purge, after the estate's leases converged
-//	node/purged       Leases.SweepPurged, after each estate's purges, coalesced
+//	node/purged       Leases.LookForLeftovers, then Leases.SweepPurged, after
+//	                  each estate's purges, coalesced
 //	node/warm         Leases.Warm
 //	node/mirror       NodeMirror.Converge, coalesced
 //	node/buildplane   BuildPlane.OnAck, coalesced
@@ -92,11 +93,12 @@ const (
 
 // finishes reports whether a lane's running job is let finish when the
 // process ends (qits-4383): a lease's convergence, a work volume's making, a
-// purge and the deletion of what it moved away. Cut between a container's stop
-// and its removal, a lease would read as exited to the next runner; between
-// create and start, it waits a docker deadline; in a purge, a volume is left
-// without its directory; in a deletion, the rm runs on in the release work
-// keeper, which the next runner does not replace before it ended.
+// purge, the removal of a leftover and the deletion of what they moved away.
+// Cut between a container's stop and its removal, a lease would read as exited
+// to the next runner; between create and start, it waits a docker deadline; in
+// a purge, a volume is left without its directory; in a deletion, the rm runs
+// on in the release work keeper, which the next runner does not replace before
+// it ended.
 func finishes(key string) bool {
 	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge || key == laneSweep
 }
@@ -128,7 +130,9 @@ type Dispatcher struct {
 	entries           map[runner.LeaseID]protocol.LeaseEntry
 	// unread is why the newest estate's leases that the codec refuses are
 	// unreadable (qits-4809): each has a stand-in in entries and is not converged.
-	unread   map[runner.LeaseID]string
+	unread map[runner.LeaseID]string
+	// partial: the codec refused a lease of the newest estate, also one that is to end.
+	partial  bool
 	outcomes map[runner.LeaseID]leases.Outcome
 	known    map[runner.LeaseID]bool
 	// settled is, per lease, the value of convergences when its last
@@ -360,7 +364,11 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 	case protocol.Estate:
 		d.onEstate(m, nil)
 	case runner.PartialEstate:
-		d.onEstate(m.Estate, m.Unread)
+		unread := m.Unread
+		if unread == nil {
+			unread = map[runner.LeaseID]string{}
+		}
+		d.onEstate(m.Estate, unread)
 	case protocol.ProbeLogin:
 		d.a.SignIns.ScheduleProbe(0)
 	case protocol.HealthCheck:
@@ -546,6 +554,7 @@ func (d *Dispatcher) onEstate(e protocol.Estate, unread map[runner.LeaseID]strin
 		}
 	}
 	d.unread = unread
+	d.partial = unread != nil
 	d.estateSeq++
 	seq := d.estateSeq
 	d.estate = &e
@@ -569,6 +578,9 @@ func (d *Dispatcher) onEstate(e protocol.Estate, unread map[runner.LeaseID]strin
 		}
 	}
 	d.mu.Unlock()
+	if len(e.WorkVolumes) == 0 { // here, as a newer estate may overtake this one's jobs
+		d.a.Leases.ForgetLeftovers()
+	}
 	if d.decommissioning.Load() {
 		return
 	}
@@ -673,7 +685,33 @@ func (d *Dispatcher) purge(ctx context.Context) {
 	d.Report(true)
 	// Also without a purge: an earlier runner may have left a moved directory.
 	// On a lane of its own, so a slow deletion holds back no other purge (qits-5456).
-	d.lanes.Coalesce(laneSweep, "sweep", d.a.Leases.SweepPurged)
+	d.lanes.Coalesce(laneSweep, "sweep", func(ctx context.Context) {
+		defer d.a.Leases.SweepPurged(ctx) // whatever becomes of the look; it deletes what the look moved
+		d.a.Leases.LookForLeftovers(ctx, d.leftoversEstate)
+	})
+}
+
+// leftoversEstate is the newest estate, and whether what it does not name may
+// be removed from the node now (qits-5464). False when none came on this
+// connection, a lease of it could not be read, or the runner is on its way
+// out: the session knows of a rollover, a retirement and revoked credentials.
+// The Ack's slots say nothing here: a target for release leases alone has 0 for
+// good, and it is where requests leave most.
+func (d *Dispatcher) leftoversEstate() (protocol.Estate, bool) {
+	if d.decommissioning.Load() || d.closing.Load() {
+		return protocol.Estate{}, false
+	}
+	d.mu.Lock()
+	if d.estate == nil || !d.live || !d.estateThisSession || d.partial || d.sess == nil {
+		d.mu.Unlock()
+		return protocol.Estate{}, false
+	}
+	e, s := *d.estate, d.sess
+	d.mu.Unlock()
+	if !s.Connected() || s.Draining() {
+		return protocol.Estate{}, false
+	}
+	return e, true
 }
 
 // purgesDue is the purges to make, as estates for Housekeeping.Purge, from the

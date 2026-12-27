@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ type fakeSession struct {
 	sent  []protocol.Frame
 	held  []runner.LeaseID
 	frame chan protocol.Frame
+
+	draining, lost atomic.Bool
 }
 
 func newFakeSession() *fakeSession { return &fakeSession{frame: make(chan protocol.Frame, 256)} }
@@ -59,7 +62,8 @@ func (s *fakeSession) Held() []runner.LeaseID {
 	return slices.Clone(s.held)
 }
 func (s *fakeSession) Quarantined() bool                      { return false }
-func (s *fakeSession) Connected() bool                        { return true }
+func (s *fakeSession) Draining() bool                         { return s.draining.Load() }
+func (s *fakeSession) Connected() bool                        { return !s.lost.Load() }
 func (s *fakeSession) Bearer(context.Context) (string, error) { return "b", nil }
 
 // event is one call the fake leases area saw, with its time.

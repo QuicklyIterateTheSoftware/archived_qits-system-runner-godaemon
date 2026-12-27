@@ -68,6 +68,15 @@ type Leases interface {
 	// purges on a lane of its own, since a deletion may be slow; it asks docker
 	// nothing when none is left. Never fails; a failure is the area's log line.
 	SweepPurged(ctx context.Context)
+	// LookForLeftovers removes the request volumes and release work directories
+	// that no estate names (qits-5464, leftovers.go). Called before SweepPurged,
+	// on its lane; most calls return at once, as a look is due every half hour.
+	// newest is the newest estate, and whether it may be used for this now; it
+	// is asked again right before each removal. Never fails.
+	LookForLeftovers(ctx context.Context, newest func() (protocol.Estate, bool))
+	// ForgetLeftovers is said of every estate that holds no work volume: what
+	// the looks found before is found anew. Returns at once.
+	ForgetLeftovers()
 	// Converge brings one lease to its entry: create, start, recreate on a new
 	// specHash, apply a memory change (memoryGeneration), stop when ENDED.
 	// images is the Ack's slot-image prefixes (blank already read as nil).

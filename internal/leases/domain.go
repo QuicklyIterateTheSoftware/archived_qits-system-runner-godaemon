@@ -53,6 +53,7 @@ type Domain struct {
 	launcher    *Launcher
 	deps        Deps
 	own         *ownImage
+	leftovers   leftovers
 
 	ctx    context.Context
 	cancel context.CancelFunc

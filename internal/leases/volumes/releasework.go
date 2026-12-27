@@ -371,6 +371,21 @@ func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver
 	return ""
 }
 
+// EnsurePlain is Volumes.EnsureWork for a request's volume that is not bound
+// (Binds), behind the key's lock and counted as a hold, so that the removal of
+// a leftover (leftovers.go) never runs beside it (qits-5464).
+func (w *ReleaseWork) EnsurePlain(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) docker.OpResult {
+	unlock := w.lock(workKey)
+	defer unlock()
+	made := w.volumes.EnsureWork(ctx, driver, workKey, deadline)
+	if made.OK {
+		w.mu.Lock()
+		w.holds[workKey]++
+		w.mu.Unlock()
+	}
+	return made
+}
+
 // makeDirectory makes the directory of workKey in the keeper. "" or why not.
 func (w *ReleaseWork) makeDirectory(ctx context.Context, image, workKey string, deadline time.Duration) string {
 	if r := w.inKeeper(ctx, image, Mkdir, deadline, workKey); !r.OK() {
@@ -568,7 +583,15 @@ func (w *ReleaseWork) Remove(ctx context.Context, driver docker.ContainersDriver
 	}
 	delete(w.purgeAt, workKey)
 	w.mu.Unlock()
-	w.removeGit(ctx, driver, workKey, deadline, at)
+	if why := w.removeGit(ctx, driver, workKey, deadline, at); why != "" {
+		w.log.Warn("system-runner " + why)
+	}
+	w.forgetPurged(workKey, at)
+}
+
+// forgetPurged ends what is remembered of workKey once its volume is gone,
+// unless it was held since its count was at.
+func (w *ReleaseWork) forgetPurged(workKey string, at uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.holds[workKey] == at { // nothing is left to ask after
@@ -589,23 +612,25 @@ func (w *ReleaseWork) overtaken(workKey string, at uint64) bool {
 	return true
 }
 
-func (w *ReleaseWork) removeGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration, at uint64) {
+// removeGit removes the git volume of workKey, never forced, unless the key was
+// held since its count was at. "" or why it could not.
+func (w *ReleaseWork) removeGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration, at uint64) string {
 	unlock := w.gitLock(workKey)
 	defer unlock()
 	if w.overtaken(workKey, at) {
-		return
+		return ""
 	}
 	name, err := w.volumes.WorkGit(workKey)
 	if err != nil {
-		w.log.Warn("system-runner could not purge the git volume of " + workKey + ": " + err.Error())
-		return
+		return "could not purge the git volume of " + workKey + ": " + err.Error()
 	}
 	gone := op(driver.RemoveVolume(ctx, name, deadline))
 	if gone.OK {
 		w.log.Info("system-runner purged " + name)
 	} else if !names.Absent(gone.Detail) {
-		w.log.Warn("system-runner could not purge " + name + ": " + gone.Detail)
+		return "could not purge " + name + ": " + gone.Detail
 	}
+	return ""
 }
 
 // argsJSON is how docker prints {{json .Args}}; tests use it.

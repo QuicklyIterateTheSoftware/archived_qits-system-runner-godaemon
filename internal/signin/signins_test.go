@@ -61,6 +61,7 @@ func (s *fakeSession) Taken(runner.LeaseID)    {}
 func (s *fakeSession) Released(runner.LeaseID) {}
 func (s *fakeSession) Held() []runner.LeaseID  { return nil }
 func (s *fakeSession) Quarantined() bool       { return false }
+func (s *fakeSession) Draining() bool          { return false }
 func (s *fakeSession) Connected() bool         { s.mu.Lock(); defer s.mu.Unlock(); return s.connected }
 func (s *fakeSession) Bearer(context.Context) (string, error) {
 	return "the-runners-own-bearer", nil

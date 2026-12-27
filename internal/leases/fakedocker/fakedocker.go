@@ -76,8 +76,12 @@ type Fake struct {
 	volumeOpts map[string]map[string]string
 	// volumeMade is, by volume, which create made it (VolumeMade).
 	volumeMade map[string]int
-	modelled   bool
-	seq        int
+	// created is, by volume, docker's CreatedAt (VolumeCreated), and now what a
+	// volume create gives it, when set (Clock).
+	created  map[string]string
+	now      func() time.Time
+	modelled bool
+	seq      int
 	// Started, when set, is called at the start of every call (after it is recorded).
 	started func(argv []string)
 }
@@ -95,6 +99,7 @@ func New() *Fake {
 		volumes:    map[string]map[string]string{},
 		volumeOpts: map[string]map[string]string{},
 		volumeMade: map[string]int{},
+		created:    map[string]string{},
 	}
 }
 
@@ -298,8 +303,32 @@ func (f *Fake) DropVolume(name string) *Fake {
 	f.mu.Lock()
 	delete(f.volumes, name)
 	delete(f.volumeOpts, name)
+	delete(f.created, name)
 	f.mu.Unlock()
 	return f
+}
+
+// Clock gives every volume created from now on now's time as its CreatedAt.
+func (f *Fake) Clock(now func() time.Time) *Fake {
+	f.mu.Lock()
+	f.now = now
+	f.mu.Unlock()
+	return f
+}
+
+// SetVolumeCreated makes at docker's CreatedAt of a volume, as docker prints it.
+func (f *Fake) SetVolumeCreated(name, at string) *Fake {
+	f.mu.Lock()
+	f.created[name] = at
+	f.mu.Unlock()
+	return f
+}
+
+// VolumeCreated is a volume's CreatedAt, "" when none was given.
+func (f *Fake) VolumeCreated(name string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.created[name]
 }
 
 // VolumeMade tells one volume from a later one of the same name, as docker's
@@ -563,6 +592,10 @@ func (f *Fake) model(args []string) Answer {
 				f.volumeOpts[last] = optionsOf(args[2:])
 				f.seq++
 				f.volumeMade[last] = f.seq
+				delete(f.created, last)
+				if f.now != nil {
+					f.created[last] = f.now().Format(time.RFC3339)
+				}
 			}
 			return Answer{Out: last + "\n"}
 		case "ls":
@@ -574,6 +607,9 @@ func (f *Fake) model(args []string) Answer {
 			if len(args) > 3 && strings.Contains(args[3], `"device"`) {
 				return Answer{Out: f.volumeOpts[last]["device"] + "\n"}
 			}
+			if len(args) > 3 && args[3] == "{{.CreatedAt}}" {
+				return Answer{Out: f.created[last] + "\n"}
+			}
 			return Answer{Out: last + "\n"}
 		case "rm":
 			code, errs := 0, ""
@@ -583,6 +619,7 @@ func (f *Fake) model(args []string) Answer {
 				}
 				if _, ok := f.volumes[a]; ok {
 					delete(f.volumes, a)
+					delete(f.created, a)
 				} else {
 					errs += "Error response from daemon: get " + a + ": no such volume\n"
 					code = 1

@@ -285,6 +285,26 @@ func (n Names) WorkKeyOf(name string) (string, bool) {
 	return key, true
 }
 
+// WorkGitKeyOf is the request's work key in the name of its git volume
+// (WorkGitVolume). A key that itself ends in GitSuffix has none here: its work
+// volume would read as the git volume of another request.
+func (n Names) WorkGitKeyOf(name string) (string, bool) {
+	key, ok := n.between(name, Work)
+	if !ok {
+		return "", false
+	}
+	if key, ok = strings.CutSuffix(key, GitSuffix); !ok || !n.IsRequestKey(key) {
+		return "", false
+	}
+	return key, true
+}
+
+// IsRequestKey reports whether key is a release request's work key whose
+// volume IsWorkVolume tells from a git volume.
+func (n Names) IsRequestKey(key string) bool {
+	return WorkKey.MatchString(key) && n.IsWorkVolume(n.named(Work, key))
+}
+
 var volumeNotFound = regexp.MustCompile(`\bvolume \S+ not found`)
 
 // Absent reports whether docker's detail says the object is not there.
