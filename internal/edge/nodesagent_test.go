@@ -82,6 +82,7 @@ func (n *agentNode) InstallAgent(_ context.Context, sha, installed string) runne
 	}
 	return n.result
 }
+func (n *agentNode) UseOff(context.Context) runner.DockerResult { panic("only an admin asks for it") }
 func (n *agentNode) RestoreAgent(context.Context, string) runner.DockerResult {
 	n.did = append(n.did, "restore")
 	if n.restored.OK() {
@@ -415,6 +416,7 @@ func TestTheTunnelAndTheAgentTakeTurns(t *testing.T) {
 	tunnel := tunnelTurn{nodeHost: &turnHost{during: func() { n.agent.RoundSafely(bg) }}, turn: n.turn, now: func() time.Time { return n.at }}
 	for name, change := range map[string]func(){
 		"Install": func() { tunnel.Install(bg, "") }, "InstallTunnel": func() { tunnel.InstallTunnel(bg, "") }, "RestoreTunnel": func() { tunnel.RestoreTunnel(bg) },
+		"PauseTunnel": func() { tunnel.PauseTunnel(bg, 1) },
 	} {
 		change()
 		n.agent.RoundSafely(bg)
@@ -460,6 +462,7 @@ func (h *turnHost) do() runner.DockerResult {
 func (h *turnHost) Install(context.Context, string) runner.DockerResult       { return h.do() }
 func (h *turnHost) InstallTunnel(context.Context, string) runner.DockerResult { return h.do() }
 func (h *turnHost) RestoreTunnel(context.Context) runner.DockerResult         { return h.do() }
+func (h *turnHost) PauseTunnel(context.Context, int) runner.DockerResult      { return h.do() }
 
 func TestTheURLOfTheControlService(t *testing.T) {
 	for in, want := range map[string]string{

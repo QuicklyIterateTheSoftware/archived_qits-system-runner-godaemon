@@ -236,8 +236,10 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 	if credential == "" {
 		credential = identity.MustNodeName(d.env.Settings.RunnerID, "dot-claude")
 	}
+	_, nodeModes := d.a.Edge.(NodeModes)
 	return protocol.Capabilities{
-		Docker: host.Docker, Arch: protocol.Ptr(host.Arch), OS: protocol.Ptr(host.OS),
+		NodeModes: nodeModes, // nodes-15
+		Docker:    host.Docker, Arch: protocol.Ptr(host.Arch), OS: protocol.Ptr(host.OS),
 		Slots: d.env.Settings.Slots, EngineID: d.engineID, Hostname: d.engineHost,
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
 		// A signIn with renew signs in although claude is logged in (qits-4997).
@@ -415,10 +417,27 @@ func (d *Dispatcher) onDocker(ctx context.Context, r protocol.Docker, s runner.S
 			answer(protocol.StatusFailed, failedStopping)
 			return
 		}
+		if r.Op.NodeMode() {
+			_ = s.Send(ctx, d.nodeMode(ctx, r))
+			return
+		}
 		_ = s.Send(ctx, d.a.Housekeeping.Docker(ctx, r))
 	}) {
 		answer(protocol.StatusFailed, failedStopping)
 	}
+}
+
+// NodeModes is what an area that answers the modes of the helper on the machine implements (nodes-15): the edge area.
+// Optional, as NetworkLeaver.
+type NodeModes interface {
+	NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerResult
+}
+
+func (d *Dispatcher) nodeMode(ctx context.Context, r protocol.Docker) protocol.DockerResult {
+	if modes, ok := d.a.Edge.(NodeModes); ok {
+		return modes.NodeMode(ctx, r)
+	}
+	return protocol.DockerResult{RequestID: r.RequestID, Status: protocol.StatusRefused, Stderr: protocol.Ptr("this runner has no helper on its machine")}
 }
 
 func (d *Dispatcher) onImageBuild(ctx context.Context, r protocol.SharedImageBuild, s runner.Session) {

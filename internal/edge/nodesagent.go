@@ -535,6 +535,8 @@ func (h *hostTurn) agentEnds() { h.mu.Unlock() }
 type nodeHost interface {
 	TunnelHost
 	FileHost
+	// PauseTunnel stops the host's unit for so many minutes: the helper's result.
+	PauseTunnel(ctx context.Context, minutes int) runner.DockerResult
 }
 
 // tunnelTurn is a host whose changes of qits-node-tunnel wait until the agent's round ends: at most twice AgentWatch and an
@@ -558,6 +560,10 @@ func (t tunnelTurn) Install(ctx context.Context, sha string) runner.DockerResult
 
 func (t tunnelTurn) InstallTunnel(ctx context.Context, sha string) runner.DockerResult {
 	return t.change(func() runner.DockerResult { return t.nodeHost.InstallTunnel(ctx, sha) })
+}
+
+func (t tunnelTurn) PauseTunnel(ctx context.Context, minutes int) runner.DockerResult {
+	return t.change(func() runner.DockerResult { return t.nodeHost.PauseTunnel(ctx, minutes) })
 }
 
 func (t tunnelTurn) RestoreTunnel(ctx context.Context) runner.DockerResult {

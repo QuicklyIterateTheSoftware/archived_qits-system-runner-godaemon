@@ -26,7 +26,7 @@ import (
 //   - BuilderResolvers, the build plane's resolvers (SteadyResolvers over
 //     NodeTunnel.resolvers, qits-2260).
 //
-// NodesAgent beside them follows nodes-agent (qits-5018).
+// NodesAgent beside them follows nodes-agent (qits-5018), and NodeMode is what an admin may ask of the machine (nodes-15).
 //
 // The update rounds, the conntrack sweep and the resolver choice run
 // on the area's own goroutines; no method that a node lane calls waits on
@@ -36,6 +36,8 @@ import (
 type Area struct {
 	env      runner.Env
 	log      *slog.Logger
+	host     nodeHost
+	agents   AgentHost
 	platform *PlatformDNS
 	tunnel   *NodeTunnel
 	steady   *SteadyResolvers
@@ -62,10 +64,7 @@ type Options struct {
 	// OwnImage is the image this runner's container runs, "" while it cannot be told.
 	OwnImage func(ctx context.Context) string
 	// TunnelHost replaces the helpers on the node (tests).
-	TunnelHost interface {
-		TunnelHost
-		FileHost
-	}
+	TunnelHost nodeHost
 	// AgentHost replaces the helpers for nodes-agent, and AgentService its control service (tests).
 	AgentHost    AgentHost
 	AgentService AgentService
@@ -111,6 +110,7 @@ func New(env runner.Env, o Options) *Area {
 	if o.AgentHost == nil {
 		o.AgentHost = &dockerAgentHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
 	}
+	a.host, a.agents = host, o.AgentHost
 	if base := NodesURL(s.URL); o.AgentService == nil && base != "" {
 		o.AgentService = NewHTTPAgentService(base, bearer)
 	}

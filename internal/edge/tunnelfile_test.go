@@ -379,6 +379,7 @@ func TestAnInvalidAnswerOrFileTouchesNothing(t *testing.T) {
 // fileSystemctl keeps the unit up unless tunnel.json says "crash".
 const fileSystemctl = "#!/bin/sh\n" +
 	"T=\"$QITS_HOST_ROOT/etc/qits/node-tunnel/tunnel.json\"\n" +
+	"[ \"$2\" != qits-node-tunnel-back.timer ] || { echo inactive; exit; }\n" + // no pause (nodes-15)
 	"echo \"$*\" >> \"$QITS_HOST_ROOT/systemctl.log\"\n" +
 	"case \"$1\" in\n" +
 	"  restart) exit 0 ;;\n" +
