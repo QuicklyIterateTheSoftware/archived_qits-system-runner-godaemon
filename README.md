@@ -176,6 +176,9 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
   - The 90 seconds begin anew when a person restarts the agent, after a boot, and when 70 seconds or more lie between two
     looks, as when a laptop slept or the runner was replaced. The next runner goes on with a proof that this one began. A
     restart in such a gap does not count; an agent with a fault is restarted again.
+  - **An agent that ends itself counts as a fault too,** as when an admin changes its memory limit within the 90 seconds. It
+    exits with 1 then, as it does for each error, so systemd's result does not tell the two apart. The old one comes back, and
+    `qits nodes update retry` tries the new one again. So change no memory limit of a node during its update.
   - Changes of qits-node-tunnel wait meanwhile; no other work of the runner does.
 - **Cut off in the middle:** a crash of the runner does not end the helper. When the helper itself is ended, `nodes-agent.swap`
   beside the program tells the next round, which puts the old pair back and tries again. Until then the new program may be
