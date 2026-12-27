@@ -41,11 +41,17 @@ func (fx *fixture) never(containers ...string) []string {
 
 func (fx *fixture) readers(containers ...string) (string, []Interruptible) {
 	fx.t.Helper()
-	first, out, err := fx.d.Readers(context.Background(), containers)
+	r := fx.reads(containers...)
+	return r.First, r.Go
+}
+
+func (fx *fixture) reads(containers ...string) Reading {
+	fx.t.Helper()
+	r, err := fx.d.Readers(context.Background(), containers, true)
 	if err != nil {
 		fx.t.Fatal(err)
 	}
-	return first, out
+	return r
 }
 
 func (fx *fixture) estateIs(entries ...protocol.LeaseEntry) {
@@ -60,6 +66,7 @@ func TestOnlyAReleaseOfTheEstateIsInterrupted(t *testing.T) {
 	fx := newFixture(t)
 	fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
 	eq(t, []string{"release lease " + l1 + " in " + lease(l1)}, fx.never(lease(l1))) // no estate yet
+	fx.node.image(releaseImage)
 	fx.estateIs(preparer(l1, h1), workspace(l2, h1))
 	fx.node.seen(l2, "running", 0, "WORKSPACE", h1, "")
 	fx.node.seen(l3, "running", 0, "RELEASE", h1, "")
@@ -81,6 +88,7 @@ func TestOnlyAReleaseOfTheEstateIsInterrupted(t *testing.T) {
 // The artifacts and image caches are mounted by nobody: who runs a command may read them.
 func TestAnIdleReleaseContainerIsInterruptedOnlyForItsMount(t *testing.T) {
 	fx := newFixture(t)
+	fx.node.image(releaseImage)
 	fx.estateIs(release(l1, h1))
 	c := fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
 	fx.node.shrinkLook("done\n")
@@ -99,11 +107,12 @@ func TestAnIdleReleaseContainerIsInterruptedOnlyForItsMount(t *testing.T) {
 
 func TestWhatPublishesAndAnImageBuildEndFirst(t *testing.T) {
 	fx := newFixture(t)
+	fx.node.image(releaseImage)
 	fx.estateIs(release(l1, h1))
 	fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
-	fx.node.shrinkLook("runs a\nends imgp-1\ndone\n")
+	fx.node.shrinkLook("runs a\nends publish-1\ndone\n")
 	first, readers := fx.readers(lease(l1))
-	eq(t, "command imgp-1 in lease "+l1+" publishes", first)
+	eq(t, "command publish-1 in lease "+l1+" publishes", first)
 	eq(t, 1, len(readers)) // and it is interrupted at the limit
 
 	fx.node.shrinkLook("runs a\n") // cut off before its end
@@ -113,8 +122,12 @@ func TestWhatPublishesAndAnImageBuildEndFirst(t *testing.T) {
 
 	fx.node.shrinkLook("done\n")
 	fx.node.seen(l2, "running", 0, "IMAGE_BUILD", h1, "")
-	first, _ = fx.readers()
-	eq(t, "image build "+l2+" runs", first)
+	eq(t, "image build "+l2+" runs", fx.reads().Person)
+	fx.node.seen(l2, "exited", 0, "IMAGE_BUILD", h1, "")
+	fx.node.shrinkLook("person imgr-1\ndone\n")
+	r := fx.reads()
+	eq(t, "command imgr-1 in lease "+l1+" builds or pushes a release image", r.Person)
+	eq(t, 1, len(r.Go))
 }
 
 // The container goes with what runs in it, and the next one waits for the mirror; the lease never ends.
@@ -157,6 +170,7 @@ func TestAnInterruptedPreparerIsMadeAnewOnceTheResetIsDone(t *testing.T) {
 
 func TestTheLookReadsTheStepDaemonsRecordsToo(t *testing.T) {
 	fx := newFixture(t)
+	fx.node.image(releaseImage)
 	fx.estateIs(release(l1, h1))
 	fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
 	fx.node.shrinkLook("done\n")
@@ -164,4 +178,70 @@ func TestTheLookReadsTheStepDaemonsRecordsToo(t *testing.T) {
 	calls := fx.fake.CallsOf("exec")
 	eq(t, true, slices.Contains(calls[len(calls)-1], execs.Steps))
 	eq(t, execs.StepsDir, calls[len(calls)-1][len(calls[len(calls)-1])-1])
+}
+
+// Also for the caches, which nobody mounts: before, a reset went on under such a command.
+func TestARunningCommandThatMustNotBeInterruptedIsWaitedFor(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
+	fx.node.shrinkLook("runs e1\ndone\n")
+	want := []string{"release lease " + l1 + ", in which a command runs or may run"}
+	eq(t, want, fx.reads().Blocked) // no estate yet
+	fx.estateIs(release(l2, h1))
+	r := fx.reads()
+	eq(t, want, r.Blocked) // and not in it
+	eq(t, 0, len(r.Go))
+	fx.node.shrinkLook("done\n")
+	eq(t, 0, len(fx.reads().Blocked))
+}
+
+func TestAPreparerIsInterruptedOnlyOnceItsNextImageIsHere(t *testing.T) {
+	fx := newFixture(t)
+	fx.oldPreparerRuns()
+	fx.node.shrinkLook("runs e1\ndone\n")
+	fx.node.script("pull", 1, "", "manifest unknown")
+	p := nextPreparer("", 0)
+	fx.estateIs(p)
+	fx.converge(p)
+	r := fx.reads(lease(l1))
+	eq(t, 0, len(r.Go))
+	if len(r.Blocked) != 1 || !strings.Contains(r.Blocked[0], "the release preparer (lease "+l1+"), as its next container's image ") {
+		t.Fatal(r.Blocked)
+	}
+	// nor when its image is another one since it was to go
+	fx.d.Interrupt([]Interruptible{{LeaseID: l1, ContainerID: "c-" + l1, What: "x"}})
+	eq(t, protocol.LeaseRunning, fx.converge(p).State)
+	eq(t, false, fx.stopped())
+
+	fx.node.image(p.Spec.Image)
+	eq(t, 1, len(fx.reads(lease(l1)).Go))
+	fx.converge(p)
+	eq(t, true, fx.stopped())
+}
+
+func TestASparedContainerStays(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.image(releaseImage)
+	fx.oldPreparerRuns()
+	p := preparer(l1, h1)
+	fx.estateIs(p)
+	_, readers := fx.readers(lease(l1))
+	fx.d.Interrupt(readers)
+	fx.d.Spare()
+	eq(t, protocol.LeaseRunning, fx.converge(p).State)
+	eq(t, false, fx.stopped())
+	eq(t, "", fx.markLines())
+}
+
+func TestWithoutAMirrorOnlyAMountCounts(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.image(releaseImage)
+	fx.estateIs(release(l1, h1), release(l2, h1))
+	fx.node.seen(l1, "running", 0, "RELEASE", h1, "")
+	fx.node.seen(l2, "running", 0, "RELEASE", h1, "")
+	fx.node.shrinkLook("runs e1\ndone\n")
+	r, err := fx.d.Readers(context.Background(), []string{lease(l2)}, false)
+	if err != nil || len(r.Go) != 1 || r.Go[0].LeaseID != l2 {
+		t.Fatal(r, err)
+	}
 }

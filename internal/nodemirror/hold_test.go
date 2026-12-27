@@ -28,9 +28,10 @@ type commands struct {
 
 	// for a reset (qits-5511)
 	never       []string
-	first       string
-	readers     []leases.Interruptible
+	reading     leases.Reading
+	asked       []bool // was a mirror said to run
 	interrupted int
+	spared      int
 	f           *fixture
 }
 
@@ -56,11 +57,14 @@ func (c *commands) Never(context.Context, []string) ([]string, error) {
 	return c.never, nil
 }
 
-func (c *commands) Readers(context.Context, []string) (string, []leases.Interruptible, error) {
+func (c *commands) Readers(_ context.Context, _ []string, mirror bool) (leases.Reading, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.first, c.readers, nil
+	c.asked = append(c.asked, mirror)
+	return c.reading, nil
 }
+
+func (c *commands) Spare() { c.mu.Lock(); c.spared++; c.mu.Unlock() }
 
 func (c *commands) Interrupt([]leases.Interruptible) { c.mu.Lock(); c.interrupted++; c.mu.Unlock() }
 

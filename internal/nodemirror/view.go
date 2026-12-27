@@ -69,7 +69,7 @@ type needs struct{ git, hold, reset bool }
 // waitsLocked is why a lease of n is not made now; "" when nothing it needs is
 // missing. GitWaits decides by it and the end of a pass wakes by it (qits-5510).
 func (a *Area) waitsLocked(n needs) string {
-	if n.reset && a.hold.reset && a.holdingLocked() {
+	if n.reset && a.resettingLocked() {
 		return ResetWaits
 	}
 	if n.hold && a.holdingLocked() {

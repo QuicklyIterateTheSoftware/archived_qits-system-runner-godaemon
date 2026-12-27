@@ -132,7 +132,9 @@ type Launcher struct {
 	// the id of the container that goes (qits-4294 second review, N1): a mark
 	// holds for that container alone, never for the one made in its place.
 	replacing map[string]string
-	kept      map[string]keptPreparer
+	// interrupted is the containers a reset of the node mirror asks to be made anew (qits-5511), as replacing.
+	interrupted map[string]string
+	kept        map[string]keptPreparer
 
 	// marks keeps replacing across a restart (qits-4383): a container this
 	// process stopped to replace it, cut off before its removal, is not its
@@ -324,6 +326,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 			delete(l.replacing, id)
 		}
 	}
+	for id := range l.interrupted {
+		if !running[id] {
+			delete(l.interrupted, id)
+		}
+	}
 	for id := range l.applied {
 		if !running[id] {
 			delete(l.applied, id)
@@ -436,20 +443,46 @@ func (l *Launcher) Replacing(leaseID, containerID string) bool {
 	return ok && sameContainer(mark, containerID)
 }
 
-// Replace marks the lease's container containerID as one to be made anew: its
-// next convergence removes it, whatever runs in it, and makes another, also
-// after a restart of the runner. False when it was marked before.
-func (l *Launcher) Replace(leaseID, containerID string) bool {
+// Interrupt asks for the lease's container containerID to be made anew: its next
+// convergence removes it, whatever runs in it, once the next one's image is
+// here. Not kept across a restart: the next runner's reset looks anew, and a
+// removal that has begun is in replacing. False when it was asked for before.
+func (l *Launcher) Interrupt(leaseID, containerID string) bool {
 	l.mu.Lock()
-	mark, marked := l.replacing[leaseID]
-	if marked && sameContainer(mark, containerID) {
-		l.mu.Unlock()
+	defer l.mu.Unlock()
+	if mark, ok := l.interrupted[leaseID]; ok && sameContainer(mark, containerID) {
 		return false
 	}
-	l.replacing[leaseID] = containerID
-	l.mu.Unlock()
-	l.saveReplacing()
+	l.interrupted[leaseID] = containerID
 	return true
+}
+
+// Interrupted reports whether that was asked for.
+func (l *Launcher) Interrupted(leaseID, containerID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mark, ok := l.interrupted[leaseID]
+	return ok && sameContainer(mark, containerID)
+}
+
+// Spare takes back every Interrupt whose container has not begun to go.
+func (l *Launcher) Spare() {
+	l.mu.Lock()
+	clear(l.interrupted)
+	l.mu.Unlock()
+}
+
+// successorWaits is why the lease's next container cannot be made yet, its
+// image not being here; "" when it can. It asks for the image.
+func (l *Launcher) successorWaits(ctx context.Context, entry protocol.LeaseEntry) string {
+	if entry.Spec == nil || l.present(ctx, entry.Spec.Image) {
+		return ""
+	}
+	why := "its next container's image " + entry.Spec.Image + " is not on the node yet"
+	if status := l.pulls.Status(entry.Spec.Image, l.registryPull(entry.Spec.Image)); status.IsFailed() {
+		why += ": could not pull it: " + names.Brief(status.Detail)
+	}
+	return why
 }
 
 // honoursMark reports whether the lease's mark is of seen, the container
@@ -543,6 +576,7 @@ func (l *Launcher) removed(leaseID string) {
 	delete(l.unstarted, leaseID)
 	delete(l.found, leaseID)
 	delete(l.replacing, leaseID)
+	delete(l.interrupted, leaseID)
 	delete(l.kept, leaseID)
 }
 
@@ -647,6 +681,9 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 	}
 	mounts := l.mountsOf(entry, policy, workVolume)
 	replacing := l.honoursMark(leaseID, seen, there)
+	if there && !replacing && l.Interrupted(leaseID, seen.ID) {
+		replacing = l.present(ctx, entry.Spec.Image) // else the lease would have no container until the pull works
+	}
 	// one that is being replaced or removed goes, even when the entry is its own again
 	if there && !replacing && !seen.Goes() && deref(entry.SpecHash) == seen.SpecHash &&
 		mounts == seen.Mounts && entry.Generation == seen.Generation {

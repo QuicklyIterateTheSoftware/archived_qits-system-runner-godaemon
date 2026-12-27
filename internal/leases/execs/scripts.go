@@ -163,9 +163,10 @@ echo done
 
 // Steps is the commands that run in a release container, those of the runner
 // ($1, as in Runs) and those of qits-release's step daemon ($2), which this
-// runner does not start (qits-5511): "ends <id>" for one that publishes, which
-// a reset of the node mirror lets end, "runs <id>" for any other. One without a
-// pid yet, or whose environment cannot be read, may publish.
+// runner does not start (qits-5511): "person <id>" for the build or the push of
+// a release image, which a person reruns when it is cut off, "ends <id>" for one
+// that publishes, "runs <id>" for any other. One without a pid yet, or whose
+// environment cannot be read, may publish.
 const Steps = `for d in "$1"* "$2"/*; do
   [ -d "$d" ] && [ ! -L "$d" ] && [ ! -f "$d/exit" ] && [ ! -f "$d/cancelled" ] || continue
   is=ends
@@ -178,6 +179,8 @@ const Steps = `for d in "$1"* "$2"/*; do
 $vars" in
         *"
 QITS_IMAGE_PUSH_LAYOUT="*|*"
+QITS_IMAGE_BUILD_LAYOUT="*) is=person ;;
+        *"
 QITS_PUBLISH_MANIFEST"*) ;;
         *) is=runs ;;
       esac

@@ -1151,27 +1151,40 @@ func (e *Execs) Running(ctx context.Context, container string, cut bool) ([]stri
 	return ids, nil
 }
 
-// Recorded is what runs in a release container by its commands' records, the step daemon's too:
-// all of it, and those of it that publish and so are to end by themselves.
-func (e *Execs) Recorded(ctx context.Context, container string) (all, publish []string, err error) {
+// Recorded is what runs in a release container by its commands' records, the
+// step daemon's too: All of it, and those of it that are to end by themselves.
+type Recorded struct {
+	All []string
+	// Person is the builds and pushes of release images: one that is cut off is rerun by a person.
+	Person []string
+	// Publish is what else publishes, or may.
+	Publish []string
+}
+
+// Recorded reads them in container.
+func (e *Execs) Recorded(ctx context.Context, container string) (r Recorded, err error) {
 	ran := e.d.Docker.RunWithin(ctx, e.execArgv(container, false, []string{"sh", "-c", Steps, "qits-exec", e.d.Base, e.d.Steps}), e.look)
 	done := false
 	for _, line := range linesOf(ran) {
 		is, id, _ := strings.Cut(line, " ")
 		switch is {
+		case "person":
+			r.Person = append(r.Person, id)
 		case "ends":
-			publish = append(publish, id)
-			all = append(all, id)
+			r.Publish = append(r.Publish, id)
 		case "runs":
-			all = append(all, id)
 		case "done":
 			done = true
+			continue
+		default:
+			continue
 		}
+		r.All = append(r.All, id)
 	}
 	if !ran.OK() || !done {
-		return all, publish, fmt.Errorf("docker did not say: %s", ran.Detail())
+		return r, fmt.Errorf("docker did not say: %s", ran.Detail())
 	}
-	return all, publish, nil
+	return r, nil
 }
 
 type run struct {

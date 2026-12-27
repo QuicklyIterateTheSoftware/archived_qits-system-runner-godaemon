@@ -16,8 +16,8 @@ import (
 // What a reset of the node mirror interrupts (qits-5511): the containers of
 // RELEASE leases, a request's and the preparer. The lease stays; its container
 // is made anew. qits-release finds the commands that ran in it lost, and runs
-// them again. A push of a release image is not run again by itself, so a
-// command that publishes ends first. Nothing else is ever interrupted.
+// them again. A build or push of a release image may need a person for that, so
+// it ends first, and so does what publishes. Nothing else is ever interrupted.
 
 // Interruptible is a release container that a reset may have made anew.
 type Interruptible struct{ LeaseID, ContainerID, What string }
@@ -33,7 +33,8 @@ func (d *Domain) interruptible(s containers.Seen) bool {
 // goes reports whether s is to be removed already: its lease has ended, or it is being replaced.
 func (d *Domain) goes(s containers.Seen) bool {
 	entry, listed := d.entryOf(s.LeaseID)
-	return listed && (entry.Desired != protocol.DesiredRunning || d.launcher.Replacing(s.LeaseID, s.ID))
+	return listed && (entry.Desired != protocol.DesiredRunning || d.launcher.Replacing(s.LeaseID, s.ID) ||
+		!s.Running() && d.launcher.Interrupted(s.LeaseID, s.ID))
 }
 
 func whatOf(s containers.Seen) string {
@@ -81,25 +82,35 @@ func (d *Domain) byName(seen []containers.Seen) map[string]containers.Seen {
 	return by
 }
 
-// Readers is the release containers to interrupt before the node mirror goes:
-// those named mounting, and those in which a command runs, which may read
-// through it. first is what is to end by itself before that, "" for nothing;
-// what docker does not say counts as such.
-func (d *Domain) Readers(ctx context.Context, mounting []string) (first string, readers []Interruptible, err error) {
+// Reading is what may read through the node mirror before a reset, or mounts what it takes away.
+type Reading struct {
+	// Blocked is what is never interrupted, or cannot be now: it is waited for without a limit.
+	Blocked []string
+	// Person is a build or push of a release image: cut off, it is a person who reruns it.
+	Person string
+	// First is what else is to end by itself first; what docker does not say counts as such.
+	First string
+	// Go is the release containers to interrupt.
+	Go []Interruptible
+}
+
+// Readers is the Reading now. mounting is the names of the containers that
+// mount what goes; the others count only while a mirror runs.
+func (d *Domain) Readers(ctx context.Context, mounting []string, mirror bool) (r Reading, err error) {
+	first := func(at *string, why string) {
+		if *at == "" {
+			*at = why
+		}
+	}
 	if d.execs.Starting() {
-		first = "a command starts"
+		first(&r.First, "a command starts")
 	}
 	if d.beginning.Load() > 0 {
-		first = "an image build begins"
-	}
-	wait := func(why string) {
-		if first == "" {
-			first = why
-		}
+		first(&r.First, "an image build begins")
 	}
 	seen, err := d.containers.List(ctx)
 	if err != nil {
-		return "", nil, err
+		return Reading{}, err
 	}
 	by := d.byName(seen)
 	mounts := map[string]bool{}
@@ -108,17 +119,18 @@ func (d *Domain) Readers(ctx context.Context, mounting []string) (first string, 
 			mounts[s.LeaseID] = true
 		}
 	}
-	add := func(s containers.Seen) {
-		what := "release lease " + s.LeaseID
-		if entry, _ := d.entryOf(s.LeaseID); slots.For(entry) == slots.Preparer {
-			what = "the release preparer (lease " + s.LeaseID + ")"
-		}
-		readers = append(readers, Interruptible{LeaseID: s.LeaseID, ContainerID: s.ID, What: what})
-	}
 	for _, s := range seen {
+		if !mirror && !mounts[s.LeaseID] {
+			continue
+		}
+		entry, _ := d.entryOf(s.LeaseID)
+		interruptible := Interruptible{LeaseID: s.LeaseID, ContainerID: s.ID, What: "release lease " + s.LeaseID}
+		if entry.LeaseID != "" && slots.For(entry) == slots.Preparer {
+			interruptible.What = "the release preparer (lease " + s.LeaseID + ")"
+		}
 		if d.interruptible(s) && d.goes(s) {
 			if s.Running() || mounts[s.LeaseID] {
-				add(s) // nothing in it is waited for
+				r.Go = append(r.Go, interruptible) // nothing in it is waited for
 			}
 			continue
 		}
@@ -127,34 +139,45 @@ func (d *Domain) Readers(ctx context.Context, mounting []string) (first string, 
 		}
 		switch d.typeOf(s) {
 		case protocol.SlotImageBuild:
-			wait("image build " + s.LeaseID + " runs")
+			first(&r.Person, "image build "+s.LeaseID+" runs")
 		case protocol.SlotRelease, "":
-			all, publish, err := d.execs.Recorded(ctx, s.ID)
-			runs := len(all) > 0 || err != nil
+			recorded, err := d.execs.Recorded(ctx, s.ID)
+			runs := len(recorded.All) > 0 || err != nil
 			if !runs { // what nobody recorded, told from outside as Busy does
 				what, unsaid := d.execs.Reads(ctx, s.ID)
 				runs = what != "" || unsaid != nil
 			}
-			if len(publish) > 0 {
-				wait("command " + publish[0] + " in lease " + s.LeaseID + " publishes")
-			} else if err != nil {
-				wait("it is not known what runs in lease " + s.LeaseID + ": " + err.Error())
+			if !runs && !mounts[s.LeaseID] {
+				continue
 			}
-			if d.interruptible(s) && (mounts[s.LeaseID] || runs) {
-				add(s)
+			if !d.interruptible(s) {
+				r.Blocked = append(r.Blocked, whatOf(s)+", in which a command runs or may run")
+				continue
 			}
+			if waits := d.launcher.successorWaits(ctx, entry); waits != "" {
+				r.Blocked = append(r.Blocked, interruptible.What+", as "+waits)
+				continue
+			}
+			switch {
+			case len(recorded.Person) > 0:
+				first(&r.Person, "command "+recorded.Person[0]+" in lease "+s.LeaseID+" builds or pushes a release image")
+			case len(recorded.Publish) > 0:
+				first(&r.First, "command "+recorded.Publish[0]+" in lease "+s.LeaseID+" publishes")
+			case err != nil:
+				first(&r.First, "it is not known what runs in lease "+s.LeaseID+": "+err.Error())
+			}
+			r.Go = append(r.Go, interruptible)
 		}
 	}
-	slices.SortFunc(readers, func(a, b Interruptible) int { return strings.Compare(a.LeaseID, b.LeaseID) })
-	return first, readers, nil
+	slices.SortFunc(r.Go, func(a, b Interruptible) int { return strings.Compare(a.LeaseID, b.LeaseID) })
+	return r, nil
 }
 
 // Interrupt has each of readers' containers made anew, on its lease's lane.
-// The mark outlives the runner, so the next one goes on with it.
 func (d *Domain) Interrupt(readers []Interruptible) {
 	ids := make([]runner.LeaseID, 0, len(readers))
 	for _, r := range readers {
-		if d.launcher.Replace(r.LeaseID, r.ContainerID) {
+		if d.launcher.Interrupt(r.LeaseID, r.ContainerID) {
 			d.log.Warn(fmt.Sprintf("system-runner interrupts %s for a reset of its node mirror: its container is made anew,"+
 				" and what ran in it runs again", r.What))
 		}
@@ -164,3 +187,6 @@ func (d *Domain) Interrupt(readers []Interruptible) {
 		d.env.Kick(ids...)
 	}
 }
+
+// Spare has the containers that were to go for a reset, and have not begun to, stay.
+func (d *Domain) Spare() { d.launcher.Spare() }

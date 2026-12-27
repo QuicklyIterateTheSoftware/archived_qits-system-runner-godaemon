@@ -139,7 +139,11 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 		data["resetWaits"] = waits
 	}
 	if a.holdingLocked() {
-		data["hold"] = map[string]any{"since": a.hold.since.UTC().Format(time.RFC3339), "waits": a.hold.waits}
+		since, waits := a.hold.since, a.hold.waits
+		if !a.within(since) {
+			since, waits = a.hold.reset, a.hold.resetWaits
+		}
+		data["hold"] = map[string]any{"since": since.UTC().Format(time.RFC3339), "waits": waits}
 	}
 	return data
 }

@@ -8,6 +8,7 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 )
@@ -18,7 +19,7 @@ var thePreparer = leases.Interruptible{LeaseID: "l1", ContainerID: "c1", What: "
 
 func (c *commands) reads(first string, readers ...leases.Interruptible) {
 	c.mu.Lock()
-	c.first, c.readers = first, readers
+	c.reading = leases.Reading{First: first, Go: readers}
 	c.mu.Unlock()
 }
 
@@ -89,10 +90,10 @@ func TestAResetNeverInterruptsAnythingElseAndSaysWhatItWaitsFor(t *testing.T) {
 
 func TestACommandThatPublishesEndsFirstForTenMinutesAtMost(t *testing.T) {
 	f, n, c := busy(t)
-	c.reads("command imgp-1 in lease l1 publishes", thePreparer)
+	c.reads("command publish-1 in lease l1 publishes", thePreparer)
 	f.asksReset()
 	f.holds(n)
-	eq(t, "it waits for 10 min at most, as command imgp-1 in lease l1 publishes", f.waitsFor("git"))
+	eq(t, "it waits for 10 min at most, as command publish-1 in lease l1 publishes", f.waitsFor("git"))
 	f.goOn(nodemirror.HoldMax - time.Second)
 	f.asksReset()
 	eq(t, 0, c.interrupted)
@@ -106,15 +107,175 @@ func TestACommandThatPublishesEndsFirstForTenMinutesAtMost(t *testing.T) {
 	eq(t, *resets(1, 0, 0), f.a.Applied())
 }
 
-func TestAnImageBuildThatDoesNotEndIsMarkedAndTheResetDone(t *testing.T) {
+// awaitsPerson is what a person would have to rerun.
+func (c *commands) awaitsPerson(what string, readers ...leases.Interruptible) {
+	c.mu.Lock()
+	c.reading = leases.Reading{Person: what, Go: readers}
+	c.mu.Unlock()
+}
+
+const aBuild = "command imgr-1 in lease l1 builds or pushes a release image"
+
+// A build has its whole hour, and the steps of other releases start until its last ten minutes.
+func TestAReleaseImagesBuildEndsFirstForAnHourAtMost(t *testing.T) {
+	f, n, c := busy(t)
+	c.awaitsPerson(aBuild, thePreparer)
+	for at := time.Duration(0); at < nodemirror.ResetMax-nodemirror.HoldMax; at += 5 * time.Minute {
+		f.asksReset()
+		f.untouched(n)
+		eq(t, "", releaseWaits(f), at)
+		eq(t, "", f.a.ReleaseWaits(), at)
+		f.goOn(5 * time.Minute)
+	}
+	eq(t, "it waits for 60 min at most, as "+aBuild, f.waitsFor("git"))
+	f.asksReset()
+	eq(t, nodemirror.ResetWaits, releaseWaits(f), "the last ten minutes")
+	f.goOn(nodemirror.HoldMax - time.Second)
+	f.asksReset()
+	eq(t, 0, c.interrupted)
+	f.goOn(time.Second)
+	f.asksReset()
+	eq(t, 1, c.interrupted)
+}
+
+func TestABuildThatEndsLetsTheResetGoOnAtOnce(t *testing.T) {
 	f, _, c := busy(t)
-	c.reads("image build l2 runs")
+	c.awaitsPerson(aBuild, thePreparer)
+	f.asksReset()
+	f.goOn(20 * time.Minute)
+	c.reads("", thePreparer)
+	f.asksReset()
+	eq(t, 1, c.interrupted)
+	c.reads("")
+	f.asksReset()
+	eq(t, *resets(1, 0, 0), f.a.Applied())
+}
+
+func TestAnImageBuildLeaseThatDoesNotEndIsMarkedAndTheResetDone(t *testing.T) {
+	f, _, c := busy(t)
+	c.awaitsPerson("image build l2 runs")
+	f.asksReset()
+	f.goOn(nodemirror.ResetMax - nodemirror.HoldMax)
 	f.asksReset()
 	eq(t, protocol.NodeMirrorResets{}, f.a.Applied())
 	f.goOn(nodemirror.HoldMax)
 	f.asksReset()
 	eq(t, *resets(1, 0, 0), f.a.Applied())
 	eq(t, 1, len(c.cuts))
+}
+
+// failsAt has the docker call that match knows fail while broken.
+func (f *fixture) failsAt(broken *bool, match func([]string) bool) {
+	f.fake.Func(func(a []string) (fakedocker.Answer, bool) {
+		return fakedocker.Answer{Code: 1, Err: "Error response from daemon: it does not go"}, *broken && match(a)
+	})
+}
+
+// The releases are back once the hold is over; before, each look ended them again.
+func TestAResetThatFailsAfterTheReleasesWentInterruptsThemOnce(t *testing.T) {
+	for name, match := range map[string]func([]string) bool{
+		"unroute":   emptied,
+		"directory": func(a []string) bool { return contains(a, nodemirror.EmptyArg0) },
+		"volume":    func(a []string) bool { return fakedocker.Key(a) == "volume-rm" && a[len(a)-1] == stateVol },
+		"mirror":    func(a []string) bool { return fakedocker.Key(a) == "rm" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _, c := busy(t)
+			broken := true
+			f.failsAt(&broken, match)
+			c.reads("", thePreparer)
+			remade := false
+			for range 4 * 30 { // half an hour
+				before := c.interrupted
+				f.asksReset()
+				switch {
+				case c.interrupted > before:
+					c.reads("")
+				case !remade && releaseWaits(f) == "":
+					remade = true
+					c.reads("", thePreparer)
+				}
+				f.goOn(15 * time.Second)
+			}
+			eq(t, 1, c.interrupted)
+			truth(t, remade, "the releases go on")
+			eq(t, protocol.NodeMirrorResets{}, f.a.Applied())
+			truth(t, strings.Contains(f.waitsFor("git"), "it interrupts no release again before"), f.waitsFor("git"))
+
+			// a person asks once more, and docker works again
+			broken = false
+			cfg := on()
+			f.converge(&cfg, resets(2, 0, 0))
+			eq(t, 2, c.interrupted)
+			c.reads("")
+			f.converge(&cfg, resets(2, 0, 0))
+			eq(t, *resets(2, 0, 0), f.a.Applied())
+		})
+	}
+}
+
+func TestAFailureThatPassesIsTriedAgainBeforeTheReleasesAreBack(t *testing.T) {
+	f, _, c := busy(t)
+	broken := true
+	f.failsAt(&broken, func(a []string) bool { return contains(a, nodemirror.EmptyArg0) })
+	c.reads("")
+	f.asksReset()
+	eq(t, nodemirror.ResetWaits, releaseWaits(f))
+	broken = false
+	f.goOn(15 * time.Second)
+	f.asksReset()
+	eq(t, *resets(1, 0, 0), f.a.Applied())
+	eq(t, "", releaseWaits(f))
+}
+
+func TestAResetWaitsForACommandItMustNotInterrupt(t *testing.T) {
+	f, n, c := busy(t)
+	c.mu.Lock()
+	c.reading = leases.Reading{Blocked: []string{"release lease l9, in which a command runs or may run"}, Go: []leases.Interruptible{thePreparer}}
+	c.mu.Unlock()
+	cfg := on()
+	for range 3 {
+		f.converge(&cfg, resets(0, 1, 0))
+		f.untouched(n)
+		eq(t, "", releaseWaits(f))
+		f.goOn(time.Hour)
+	}
+	eq(t, 0, c.interrupted)
+	eq(t, "it waits, without interrupting it, for release lease l9, in which a command runs or may run", f.waitsFor("artifacts"))
+}
+
+// The hold of a mirror that is to be replaced is another one: nine minutes of it take nothing from the reset.
+func TestAPublishHasItsTimeAlsoAfterTheHoldOfAReplacement(t *testing.T) {
+	f, _, c := busy(t)
+	m := bumped()
+	f.on(m)
+	f.goOn(9 * time.Minute)
+	c.reads("command publish-1 in lease l1 publishes", thePreparer)
+	f.converge(&m, resets(1, 0, 0))
+	f.goOn(2 * time.Minute)
+	f.converge(&m, resets(1, 0, 0))
+	eq(t, 0, c.interrupted)
+	eq(t, nodemirror.ResetWaits, releaseWaits(f))
+}
+
+func TestAResetThatIsGivenUpSparesWhatHasNotGone(t *testing.T) {
+	f, _, c := busy(t)
+	c.reads("", thePreparer)
+	f.asksReset()
+	eq(t, 0, c.spared)
+	f.goOn(nodemirror.HoldMax + nodemirror.HoldGrace)
+	f.asksReset()
+	eq(t, 1, c.spared)
+}
+
+func TestNobodyIsInterruptedForAMirrorThatDoesNotRun(t *testing.T) {
+	f, n, c := busy(t)
+	n.set("exited")
+	c.reads("", thePreparer)
+	cfg := on()
+	f.converge(&cfg, resets(0, 1, 0))
+	eq(t, 0, c.interrupted)
+	eq(t, *resets(0, 1, 0), f.a.Applied())
 }
 
 // Else a container that docker cannot remove would cost the releases an attempt every eleven minutes.

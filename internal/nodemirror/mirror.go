@@ -170,6 +170,11 @@ func (s Seen) State() string {
 // Healthy is State() == healthy.
 func (s Seen) Healthy() bool { return s.State() == "healthy" }
 
+// Runs is whether it may be read through, healthy or not.
+func (s Seen) Runs() bool {
+	return s.Presence == buildplane.Present && s.Status != "exited" && s.Status != "created" && s.Status != "dead"
+}
+
 // KV is one environment entry in the mirror's fixed order.
 type KV struct{ Key, Value string }
 
@@ -293,9 +298,9 @@ type Area struct {
 	refused       *protocol.NodeMirror
 	foreignWarned bool
 	resetWarned   int64
-	resetAfter    time.Time // a reset interrupts nothing before it (ResetPause)
-	oldGone       bool      // oldVolume is known to be gone
-	copyFailed    bool      // the copy of oldVolume took too long once
+	tries         map[string]*resetTry // the resets that are not done, by volume
+	oldGone       bool                 // oldVolume is known to be gone
+	copyFailed    bool                 // the copy of oldVolume took too long once
 	copyWithin    time.Duration
 	noRoom        bool // there was no room to copy oldVolume
 	pulling       *pulling
@@ -319,7 +324,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 		registry: o.Registry, helper: o.HelperImage, probe: o.Probe, helpers: o.Helpers,
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
 		askAgain: o.AskAgain, asked: map[string]*asking{}, waited: map[needs]bool{}, leaseArtifacts: map[string]string{},
-		writeAgain: map[string]int{}, resetWaits: map[string]resetWait{}, timedOutHelpers: map[string]bool{},
+		writeAgain: map[string]int{}, resetWaits: map[string]resetWait{}, tries: map[string]*resetTry{}, timedOutHelpers: map[string]bool{},
 		copyWithin: o.CopyWithin, gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
@@ -668,7 +673,7 @@ func (a *Area) resetOption(ctx context.Context, option, volume string, generatio
 	if a.resetWarned != generation {
 		a.log.Info(fmt.Sprintf("system-runner resets its node %s: generation %d asked, %d applied", option, generation, before))
 	}
-	notDone := a.resetVolume(ctx, volume)
+	notDone := a.resetVolume(ctx, volume, generation)
 	a.resetIs(option, generation, notDone)
 	if notDone != "" {
 		if a.resetWarned != generation {
@@ -678,7 +683,6 @@ func (a *Area) resetOption(ctx context.Context, option, volume string, generatio
 		}
 		return
 	}
-	a.resetAfter = time.Time{}
 	unrecorded := statefile.WriteAtomic(a.resetsAt, []byte(wireResets(now)), 0o644)
 	a.mu.Lock()
 	a.applied = &now
@@ -701,22 +705,37 @@ func (a *Area) forgetReachesLocked() {
 	a.leaseGit = ""
 }
 
-func (a *Area) resetVolume(ctx context.Context, volume string) string {
+func (a *Area) resetVolume(ctx context.Context, volume string, generation int64) string {
 	seen := a.Mirror(ctx)
 	if seen.Presence == buildplane.Unknown {
+		a.hold.resetAsked = true // nothing is known to have changed
 		return "docker did not say whether " + a.container + " exists: " + seen.Detail
 	}
 	if seen.Presence == buildplane.Foreign {
 		return "a container named " + a.container + " is not this runner's node mirror"
 	}
-	git := volume == a.stateVolume
 	all := []string{volume}
-	if git {
+	if volume == a.stateVolume {
 		all = append(all, a.oldVolume) // else the next mirror would be filled from it again
 	}
-	if waits := a.clears(ctx, seen, all...); waits != "" {
+	t := a.try(volume, generation)
+	if waits := a.clears(ctx, seen, t, all...); waits != "" {
+		if t.until.IsZero() {
+			t.why = waits
+		}
 		return waits
 	}
+	if failed := a.wipe(ctx, seen, volume); failed != "" {
+		a.resetFailed(t, failed)
+		return failed
+	}
+	delete(a.tries, volume)
+	return ""
+}
+
+// wipe takes the mirror and the volume away: "" when done, else what stopped it.
+func (a *Area) wipe(ctx context.Context, seen Seen, volume string) string {
+	git := volume == a.stateVolume
 	if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 		return routed
 	}

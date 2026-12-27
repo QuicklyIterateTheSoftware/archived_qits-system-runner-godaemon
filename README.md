@@ -188,16 +188,22 @@ start again by themselves (qits-5511, `internal/nodemirror/hold.go`, `internal/l
   lost and runs them again. That costs each of them one of its three attempts.
 - **Never interrupted:** everything else that mounts the volume: a workspace of any kind, a release container that has exited
   or is not in the estate, a container the runner does not know. The reset waits for its end, without a limit, and touches
-  nothing meanwhile; releases go on.
-- **Ends first, for 10 minutes at most:** a command that pushes a release image or publishes artifacts, an image build lease,
-  and what docker does not tell. qits-release does not repeat a lost image push by itself: a person reruns that phase.
-- **Meanwhile** no release command starts, and no release container is made, so none comes between the end of the old ones
-  and the reset.
-- **A runner that is replaced in the middle:** which containers go is in the state file `lease-replacements`. The next runner
-  goes on with them, and looks anew.
+  nothing meanwhile; releases go on. It waits the same way for a running command in a release container that is not in the
+  estate, and for the image of an interrupted container's successor, so the node is never without a preparer for a pull.
+- **Ends first, for 60 minutes at most** (`ResetMax`): the build of a release image, in its request's container or as an image
+  build lease, and the push of one. When it is cut off, a person may have to rerun the publish phase. A build ends after an
+  hour at the latest. Releases go on meanwhile, but for the last 10 minutes.
+- **Ends first, for 10 minutes at most:** a command that publishes artifacts, one that starts, and what docker does not tell.
+- **The hold:** from the last wait on, which is at most 10 minutes before the interruption, until the reset is done, no
+  release command starts and no release container is made. So none comes between the end of the old ones and the reset.
+- **Without a running mirror** only what mounts the git directory is interrupted.
+- **A runner that is replaced in the middle:** the next one looks anew. A removal that had begun is in the state file
+  `lease-replacements`, and is finished.
+- **If the reset itself fails,** as when docker does not remove the volume, it is tried again every 15 seconds for 10 minutes
+  while the releases wait. Then they go on, and the reset interrupts none for an hour, or until a person asks for a new one.
 - **Not covered:** a step that a step daemon starts in an idle container after the last look, while a cache (not the git
   mirror) is reset. It may fail for that, as during a replacement.
-- **If the containers do not go** within 11 minutes, releases go on, and the reset interrupts none for an hour.
+- **If the containers do not go** within 11 minutes, it is the same, and the ones that have not begun to go stay.
 - **To see it:** the `nodeMirror` health check has `resetWaits`, for each of `git`, `artifacts` and `images` that is not done:
   `generation`, `since` and `waits`, the reason. The log says it once.
 
