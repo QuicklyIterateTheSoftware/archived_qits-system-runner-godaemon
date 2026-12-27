@@ -57,6 +57,7 @@ type backoff struct {
 
 // shrinks looks into containers before their memory limit goes down.
 type shrinks struct {
+	targetID string
 	docker   *runner.Docker
 	now      func() time.Time
 	log      *slog.Logger
@@ -65,10 +66,12 @@ type shrinks struct {
 
 	mu       sync.Mutex
 	backoffs map[string]backoff
+	// blind: the engine gives this node's figures for no container, and that was warned of.
+	blind bool
 }
 
-func newShrinks(docker *runner.Docker, now func() time.Time, log *slog.Logger, stepLook time.Duration) *shrinks {
-	return &shrinks{docker: docker, now: now, log: log, deadline: lookDeadline, stepLook: stepLook,
+func newShrinks(targetID string, docker *runner.Docker, now func() time.Time, log *slog.Logger, stepLook time.Duration) *shrinks {
+	return &shrinks{targetID: targetID, docker: docker, now: now, log: log, deadline: lookDeadline, stepLook: stepLook,
 		backoffs: map[string]backoff{}}
 }
 
@@ -141,13 +144,33 @@ func (s *shrinks) memory(ctx context.Context, leaseID, container string) (need, 
 		s.timedOut(leaseID, s.deadline)
 	}
 	if err != nil {
+		s.unable(err)
 		return 0, 0, err
 	}
 	s.mu.Lock()
+	s.blind = false
 	delete(s.backoffs, leaseID)
 	s.mu.Unlock()
 	unwritten = min(m.Unwritten, m.File)
 	return max(m.Usage-(m.File-unwritten)-m.SlabReclaimable, 0), unwritten, nil
+}
+
+// unable warns that no limit of this node goes down as the engine gives no
+// figures: once, and again only after a look had worked. The warning of a held
+// shrink (holdShrink) is one lease's and does not say so. An engine that is
+// only slow is no such case.
+func (s *shrinks) unable(err error) {
+	if !errors.As(err, new(runner.NodeWide)) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return
+	}
+	s.mu.Lock()
+	warned := s.blind
+	s.blind = true
+	s.mu.Unlock()
+	if !warned {
+		s.log.Warn(fmt.Sprintf("system-runner of target %s lowers no memory limit on this node until the docker engine says what its containers use: %s",
+			s.targetID, names.Brief(err.Error())))
+	}
 }
 
 func (s *shrinks) backedOff(leaseID string) bool {

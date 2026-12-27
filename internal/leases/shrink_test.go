@@ -3,7 +3,6 @@ package leases
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -28,6 +27,7 @@ type shrinkBench struct {
 	err    error
 	top    docker.Separated
 	looks  int
+	logs   strings.Builder
 	s      *shrinks
 }
 
@@ -46,7 +46,7 @@ func newShrinkBench() *shrinkBench {
 		b.looks++
 		return b.memory, b.err
 	}
-	b.s = newShrinks(d, func() time.Time { return b.now }, slog.New(slog.NewTextHandler(io.Discard, nil)), stepLook)
+	b.s = newShrinks(target, d, func() time.Time { return b.now }, slog.New(slog.NewTextHandler(&b.logs, nil)), stepLook)
 	return b
 }
 
@@ -137,4 +137,42 @@ func TestALookIsGoodForAMomentOnly(t *testing.T) {
 	b.now = b.now.Add(-time.Second)
 	eq(t, (*ShrinkWait)(nil), b.s.Set(look, func() { set++ }))
 	eq(t, 1, set)
+}
+
+// One warning per runner that no limit of the node goes down, however many leases ask.
+func TestAnEngineWithoutTheFiguresIsWarnedOfOnceForTheNode(t *testing.T) {
+	b := newShrinkBench()
+	ask := func(err error) {
+		t.Helper()
+		b.err = err
+		for _, id := range []string{l1, l2, l1} {
+			b.s.Look(context.Background(), release(id, h1), "c1", idleLimit, false)
+			b.now = b.now.Add(shrinkBackoffMax) // past what a timeout leaves alone
+		}
+	}
+	warned := func(want int) {
+		t.Helper()
+		if n := strings.Count(b.logs.String(), "lowers no memory limit on this node"); n != want {
+			t.Fatalf("%d warnings, want %d: %s", n, want, b.logs.String())
+		}
+	}
+	missing := runner.NodeWide{Err: errors.New("the docker engine's stats have no file_dirty")}
+	stopped, slow := errors.New("the container does not run"), runner.NodeWide{Err: context.DeadlineExceeded}
+	ask(stopped)
+	ask(slow)
+	warned(0)
+	ask(missing)
+	warned(1)
+	if !strings.Contains(b.logs.String(), "level=WARN msg=\"system-runner of target "+target+" lowers no memory limit on this node until the docker engine says"+
+		" what its containers use: the docker engine's stats have no file_dirty\"") {
+		t.Fatal(b.logs.String())
+	}
+	ask(stopped)
+	ask(slow)
+	ask(missing) // nothing worked in between
+	warned(1)
+	ask(nil)
+	warned(1)
+	ask(runner.NodeWide{Err: errors.New("dial unix /var/run/docker.sock: connect: no such file or directory")})
+	warned(2)
 }

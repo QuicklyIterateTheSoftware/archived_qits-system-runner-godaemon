@@ -144,7 +144,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		containers: d.containers, pulls: d.pulls, network: network, releaseWork: d.releaseWork, userns: userns,
 		sessions: newProjectSessions(env.Docker, d.names, d.volumes, volumes.NewHelpers(targetID, env.Docker, log),
 			d.containers.Deadline),
-		deps: deps, shrink: newShrinks(env.Docker, env.Clock, log, d.stepLook), probeImage: d.probeImage,
+		deps: deps, shrink: newShrinks(targetID, env.Docker, env.Clock, log, d.stepLook), probeImage: d.probeImage,
 		now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},

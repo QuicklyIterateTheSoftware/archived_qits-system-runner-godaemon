@@ -164,7 +164,7 @@ steps and talks to qits-release itself.
   three times within seconds, then every 15 seconds, and warns once when it goes on.
   Pages that are not yet on disk count as used. The kernel writes them within about half a minute, so waiting for them alone
   is warned of only after 10 minutes. When the engine does not give the figures, as on a host with cgroup v1, the larger limit
-  stays.
+  stays, and one warning for the node names what is missing. It comes again only after the figures had been there.
   A limit that was kept, and the first smaller one after a start of the runner, also wait until no step runs: a step may have
   started under the larger limit.
 - **A new spec:** the runner replaces the old container as soon as the new image is on the node, also under a step.
