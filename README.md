@@ -132,7 +132,7 @@ image is unpacked once for the node (qits-5447).
   build the runner does not know too. A build whose `END` never comes ends with its container. The hello says
   `sharedBuilder`.
 - **What stays:** what is in use, plus the latest. That is the base images a pin names, the newest release of each image, all
-  layers of the builds of open release requests, and all layers of the latest build of each image, its earlier stages too.
+  layers of the builds of open release requests, and all layers of the latest build of each base image, its earlier stages too: the images of a repository of which a pin names one, unless the pin is newer. Nothing is built on a deployable image, so its layers go with its request.
   No size and no age decides; BuildKit's own clean-up is off.
 - **Cache mounts** (`RUN --mount=type=cache`, such as Go's build and module caches) are the exception: every build of the
   node writes into the same one, and nothing says which files are still used. Each goes once it is a day old, unless a step

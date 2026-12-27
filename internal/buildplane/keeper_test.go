@@ -137,14 +137,15 @@ func (f *keeperFixture) build(t *testing.T, exec, request, image, layer string) 
 	f.End(context.Background(), exec)
 }
 
-func TestABuildsLayersStayWhileItsRequestIsOpenAndTheLatestAfterThat(t *testing.T) {
+func TestABuildsLayersStayWhileItsRequestIsOpenAndTheLatestOfABaseAfterThat(t *testing.T) {
+	const base = "bases|slot|Dockerfile||registry.qits.example/qits/slot:2026.1226."
 	f := newKeeper(t)
 	f.store.add("golang01", "pulled from registry.qits.example/hub/library/golang:1.27@sha256:a", f.now)
 	f.store.add("alpine01", "pulled from docker.io/library/alpine:3.1@sha256:b", f.now)
-	f.build(t, "l1/s1", "rel-1", "svc", "layer001")
+	f.build(t, "l1/s1", "rel-1", base+"1", "layer001")
 	f.same(t, "without pins nothing goes", "golang01", "alpine01", "layer001")
-	f.Pin([]string{"golang:1.27"})
-	f.build(t, "l1/s2", "rel-2", "svc", "layer002")
+	f.Pin([]string{"golang:1.27", "qits/slot:2026.1226.1"})
+	f.build(t, "l1/s2", "rel-2", base+"2", "layer002")
 	f.same(t, "both requests are open", "golang01", "layer001", "layer002")
 	f.open["rel-1"], f.open["rel-2"] = false, false
 	c := f.Clean(context.Background(), true)
@@ -157,6 +158,9 @@ func TestABuildsLayersStayWhileItsRequestIsOpenAndTheLatestAfterThat(t *testing.
 	f.Pin(nil)
 	f.Clean(context.Background(), false)
 	f.same(t, "empty pins change nothing", "golang01", "layer002")
+	f.Pin([]string{"golang:1.27"})
+	f.Clean(context.Background(), false)
+	f.same(t, "nothing is built on it any more", "golang01")
 	left := 0
 	for _, call := range f.fake.Joined() {
 		if strings.HasPrefix(call, "network disconnect ") {

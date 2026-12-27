@@ -17,7 +17,8 @@ import (
 //   - it is of the newest release of an image that was pulled, and no pin
 //     names a newer one,
 //   - a build of an open release request used it,
-//   - the latest build of an image used it (or reused it: Reused), or
+//   - the latest build of a base image used it (or reused it: Reused); a
+//     deployable image, on which nothing is built, keeps none (qits-5565), or
 //   - a build that is running now may use it;
 //
 // and with it every layer below it. The rest is deleted.
@@ -85,7 +86,9 @@ type Build struct {
 	// (leases/imagebuilds.go). One that a runner from before qits-5338 wrote
 	// down for a command names the lease and the command.
 	Exec string `json:"exec"`
-	// Request is the release request's work key, Image what it built.
+	// Request is the release request's work key, Image what it built:
+	// repository|directory|Dockerfile|target, and for a build that publishes
+	// also |image:version.
 	Request string    `json:"request"`
 	Image   string    `json:"image"`
 	Started time.Time `json:"started"`
@@ -151,19 +154,60 @@ func Reused(records []Record, before, b Build) []string {
 	return out
 }
 
+// step is what b built, the same in every release.
+func (b Build) step() string {
+	if fields := strings.Split(b.Image, "|"); len(fields) > 4 {
+		return strings.Join(fields[:4], "|")
+	}
+	return b.Image
+}
+
+// published is the repository of b and the image it published; ok is false for
+// one that published none, or did not say so.
+func (b Build) published() (repository, name, version string, ok bool) {
+	fields := strings.Split(b.Image, "|")
+	if len(fields) != 5 {
+		return "", "", "", false
+	}
+	name, version = splitTag(fields[4])
+	return fields[0], name, version, name != "" && version != ""
+}
+
 // CurrentBuilds is the builds that still keep layers: every one of an open
-// request, and the latest one of each image.
-func CurrentBuilds(builds []Build, open func(request string) bool) []Build {
+// request, and the latest one of each base image (qits-5565). The images of a
+// repository are base images when a pin names one of them: something is built
+// on it. They are released together, so a newer pin of one says that this
+// node's builds of all of them are not the latest: another node made that one.
+func CurrentBuilds(builds []Build, pins []string, open func(request string) bool) []Build {
 	latest := map[string]int{}
+	pinned := map[string][]string{} // by repository, the pins of its images
 	for i, b := range builds {
-		if j, ok := latest[b.Image]; b.Ended && (!ok || !b.Started.Before(builds[j].Started)) {
-			latest[b.Image] = i
+		repository, name, _, ok := b.published()
+		if !ok || !b.Ended {
+			continue
 		}
+		if j, had := latest[b.step()]; !had || !b.Started.Before(builds[j].Started) {
+			latest[b.step()] = i
+		}
+		for _, pin := range pins {
+			if of, _ := splitTag(strings.TrimSpace(pin)); sameImage(name, of) {
+				pinned[repository] = append(pinned[repository], pin)
+			}
+		}
+	}
+	base := func(i int, b Build) bool {
+		repository, _, version, ok := b.published()
+		if j, had := latest[b.step()]; !ok || !had || i != j || len(pinned[repository]) == 0 {
+			return false
+		}
+		return !slices.ContainsFunc(pinned[repository], func(pin string) bool {
+			_, release := splitTag(strings.TrimSpace(pin))
+			return calver(release) != nil && slices.Compare(calver(release), calver(version)) > 0
+		})
 	}
 	out := []Build{}
 	for i, b := range builds {
-		j, ok := latest[b.Image]
-		if open(b.Request) || ok && i == j {
+		if open(b.Request) || base(i, b) {
 			out = append(out, b)
 		}
 	}

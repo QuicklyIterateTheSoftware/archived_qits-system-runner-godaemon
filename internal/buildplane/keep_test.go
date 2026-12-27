@@ -93,13 +93,13 @@ func TestAPulledReleaseGoesOnceAPinNamesANewerOne(t *testing.T) {
 	}
 	// an open request built on it: in use, so it stays
 	builds := CurrentBuilds([]Build{{Exec: "1", Request: "rel-1", Image: "svc", Started: t0, Ended: true, Layers: []string{"release1"}}},
-		func(string) bool { return true })
+		nil, func(string) bool { return true })
 	if got := kept(records, []string{"qits/workspace-base:2026.1227.20453"}, builds); !slices.Contains(got, "release1") || !slices.Contains(got, "base0001") {
 		t.Errorf("used by an open request: keeps %v", got)
 	}
 }
 
-func TestIntermediateLayersOfOpenRequestsAndLatestBuildsStay(t *testing.T) {
+func TestIntermediateLayersOfOpenRequestsAndLatestBaseBuildsStay(t *testing.T) {
 	records := []Record{
 		rec("base0001", pull("docker.io/library/base:1", "a"), 0),
 		rec("release1", "[build 5/6] COPY . .", 1, "base0001"),
@@ -107,17 +107,18 @@ func TestIntermediateLayersOfOpenRequestsAndLatestBuildsStay(t *testing.T) {
 		rec("release3", "[build 5/6] COPY . .", 3),
 	}
 	all := []Build{
-		{Exec: "1", Request: "rel-1", Image: "svc", Started: t0.Add(1 * time.Minute), Ended: true, Layers: []string{"release1"}},
-		{Exec: "2", Request: "rel-2", Image: "svc", Started: t0.Add(2 * time.Minute), Ended: true, Layers: []string{"release2"}},
-		{Exec: "3", Request: "rel-3", Image: "other", Started: t0.Add(3 * time.Minute), Ended: true, Layers: []string{"release3"}},
+		{Exec: "1", Request: "rel-1", Image: "bases||Dockerfile||" + host + "qits/slot:2026.1227.1", Started: t0.Add(1 * time.Minute), Ended: true, Layers: []string{"release1"}},
+		{Exec: "2", Request: "rel-2", Image: "bases||Dockerfile||" + host + "qits/slot:2026.1227.2", Started: t0.Add(2 * time.Minute), Ended: true, Layers: []string{"release2"}},
+		{Exec: "3", Request: "rel-3", Image: "svc||Dockerfile||" + host + "qits/svc:2026.1227.3", Started: t0.Add(3 * time.Minute), Ended: true, Layers: []string{"release3"}},
 	}
+	pins := []string{"qits/slot:2026.1227.1"}
 	open := func(names ...string) func(string) bool {
 		return func(r string) bool { return slices.Contains(names, r) }
 	}
-	if got := kept(records, nil, CurrentBuilds(all, open("rel-1"))); len(got) != 4 {
-		t.Fatalf("with rel-1 open, keeps %v", got)
+	if got := kept(records, nil, CurrentBuilds(all, pins, open("rel-1", "rel-3"))); len(got) != 4 {
+		t.Fatalf("with rel-1 and rel-3 open, keeps %v", got)
 	}
-	if got := kept(records, nil, CurrentBuilds(all, open())); !slices.Equal(got, []string{"base0001", "release2", "release3"}) {
+	if got := kept(records, nil, CurrentBuilds(all, pins, open())); !slices.Equal(got, []string{"base0001", "release2"}) {
 		t.Fatalf("with none open, keeps %v", got)
 	}
 }
@@ -125,9 +126,9 @@ func TestIntermediateLayersOfOpenRequestsAndLatestBuildsStay(t *testing.T) {
 func TestARunningBuildKeepsWhatItMayUse(t *testing.T) {
 	records := []Record{rec("before01", "a", 0), rec("since001", "b", 5)}
 	builds := CurrentBuilds([]Build{
-		{Exec: "0", Request: "rel-0", Image: "svc", Started: t0, Ended: true, Layers: []string{}},
-		{Exec: "1", Request: "rel-1", Image: "svc", Started: t0.Add(4 * time.Minute)},
-	}, func(r string) bool { return r == "rel-1" })
+		{Exec: "0", Request: "rel-0", Image: "svc||Dockerfile||qits/svc:2026.1227.1", Started: t0, Ended: true, Layers: []string{}},
+		{Exec: "1", Request: "rel-1", Image: "svc||Dockerfile||qits/svc:2026.1227.2", Started: t0.Add(4 * time.Minute)},
+	}, []string{"qits/svc:2026.1227.1"}, func(r string) bool { return r == "rel-1" })
 	if len(builds) != 2 {
 		t.Fatalf("the running build does not take the latest ended one's place: %v", builds)
 	}
@@ -216,5 +217,43 @@ func TestTheStepsTheLatestBuildReusedStay(t *testing.T) {
 	keep = Keep(records, []string{"golang:1.27"}, []Build{third}, t0)
 	if keep["npmci001"] || keep["nodebase"] || !keep["compile2"] {
 		t.Fatalf("a base no Dockerfile names keeps %v", keep)
+	}
+}
+
+// Something is built on qits/browser, so the images of its repository are base
+// images: qits/slot too, which no Dockerfile names. Nothing is built on
+// qits/svc: its layers go with its request, though they are the latest.
+func TestOnlyBaseImagesKeepTheLayersOfTheirLatestBuild(t *testing.T) {
+	build := func(exec, image string, minute int) Build {
+		return Build{Exec: exec, Request: "rel-" + exec, Image: image, Started: t0.Add(time.Duration(minute) * time.Minute), Ended: true}
+	}
+	builds := []Build{
+		build("browser", "bases|browser|Dockerfile||"+host+"qits/browser:2026.1227.2", 1),
+		build("slot-old", "bases|slot|Dockerfile|slot|"+host+"qits/slot:2026.1227.1", 0),
+		build("slot", "bases|slot|Dockerfile|slot|"+host+"qits/slot:2026.1227.2", 1),
+		build("slot-check", "bases|slot|Dockerfile|check", 1),
+		build("svc", "svc|docker|Dockerfile||"+host+"qits/svc:2026.1227.9", 1),
+		build("unnamed", "svc|docker|Dockerfile|", 1),
+	}
+	for _, c := range []struct {
+		why  string
+		pins []string
+		want []string
+	}{
+		{"the pin is not bumped yet", []string{"golang:1.27", "qits/browser:2026.1227.1"}, []string{"browser", "slot"}},
+		{"the pin names it", []string{"qits/browser:2026.1227.2"}, []string{"browser", "slot"}},
+		{"another node made a newer release", []string{"qits/browser:2026.1227.2", "qits/browser:2026.1228.1"}, nil},
+		{"nothing is built on it any more", []string{"golang:1.27"}, nil},
+	} {
+		var got []string
+		for _, b := range CurrentBuilds(builds, c.pins, func(string) bool { return false }) {
+			got = append(got, b.Exec)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: keeps %v, want %v", c.why, got, c.want)
+		}
+	}
+	if got := CurrentBuilds(builds, []string{"golang:1.27"}, func(r string) bool { return r == "rel-svc" }); len(got) != 1 || got[0].Exec != "svc" {
+		t.Errorf("an open request keeps %v", got)
 	}
 }
