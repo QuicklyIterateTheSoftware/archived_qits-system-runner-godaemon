@@ -22,6 +22,7 @@ const (
 	agentMoved      = 10 // absent, stopped or replaced meanwhile: nothing was done
 	agentNotStaged  = 11 // could not prepare: nothing was changed
 	agentNoProgram  = 12 // the new program prints no unit: nothing was changed
+	agentPaused     = 13 // the tunnel is paused (nodes-15): nothing was changed. Only of install; look has a 13 of its own
 	agentBothFailed = 21 // the old one is back and does not stay up either
 	// agentDockerDown: the new agent is installed and up, but its service for containers did not stay up, or its unit could
 	// not be installed; that unit is back as it was, from what was kept beside it on the host, or the answer says that it
@@ -76,6 +77,7 @@ W=$B.swap
 no() { echo "$1"; case "$2" in read|look) exit 0 ;; esac; exit 10; }
 [ -f "$F" ] && [ -f "$B" ] || no absent "$1"
 host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+if [ "$1" = install ] && [ "$(host systemctl is-active qits-node-tunnel-back.timer 2>/dev/null)" = active ]; then echo "the tunnel is paused"; exit 13; fi
 if [ "$1" = use-off ]; then host /usr/local/bin/nodes-agent use off 2>&1 || exit 14; exit 0; fi
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 running() {
@@ -218,9 +220,6 @@ exit 23
 
 var agentHelper = hostHelper{purpose: AgentPurpose, script: AgentScript, reads: []string{"read", "look"}}
 
-// useOffHelper has a name of its own, so that an update of the agent does not keep it waiting.
-var useOffHelper = hostHelper{purpose: "nodes-use-off", script: AgentScript}
-
 // InstalledAgent is the agent on the host.
 type InstalledAgent struct {
 	// Why is "" for an agent that runs, else why it is left alone: "absent" or "stopped". agentHalf is for MendAgent.
@@ -336,11 +335,7 @@ func (h *dockerAgentHost) MendAgent(ctx context.Context) runner.DockerResult {
 }
 
 func (h *dockerAgentHost) UseOff(ctx context.Context) runner.DockerResult {
-	image := h.image(ctx)
-	if image == "" {
-		return noImage
-	}
-	return useOffHelper.run(ctx, h.docker, h.runnerID, image, h.log, "use-off")
+	return h.help(ctx, "use-off")
 }
 
 func (h *dockerAgentHost) LookAgent(ctx context.Context) (agentLook, error) {

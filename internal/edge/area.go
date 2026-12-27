@@ -38,6 +38,7 @@ type Area struct {
 	log      *slog.Logger
 	host     nodeHost
 	agents   AgentHost
+	turn     *hostTurn
 	platform *PlatformDNS
 	tunnel   *NodeTunnel
 	steady   *SteadyResolvers
@@ -106,11 +107,12 @@ func New(env runner.Env, o Options) *Area {
 		return env.Session.Bearer(ctx)
 	}
 	turn := &hostTurn{}
+	a.host, a.turn = host, turn // a pause takes its turn itself
 	host = tunnelTurn{nodeHost: host, turn: turn, now: env.Clock}
 	if o.AgentHost == nil {
 		o.AgentHost = &dockerAgentHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
 	}
-	a.host, a.agents = host, o.AgentHost
+	a.agents = o.AgentHost
 	if base := NodesURL(s.URL); o.AgentService == nil && base != "" {
 		o.AgentService = NewHTTPAgentService(base, bearer)
 	}

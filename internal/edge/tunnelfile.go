@@ -243,6 +243,10 @@ func (f *TunnelFile) apply(ctx context.Context, current, served Tunnel, body []b
 				". On the node: "+putBackByHand("/etc/qits/node-tunnel/tunnel.json"))
 			return false
 		}
+		if result.ExitCode == Paused {
+			f.note(slog.LevelInfo, "paused", "system-runner updates tunnel.json after the pause of the tunnel")
+			return false
+		}
 		if !result.OK() {
 			timed := ""
 			if result.TimedOut {
@@ -272,6 +276,11 @@ func (f *TunnelFile) apply(ctx context.Context, current, served Tunnel, body []b
 
 func (f *TunnelFile) restore(ctx context.Context, dns netip.AddrPort, change string) {
 	restored := f.host.RestoreTunnel(ctx)
+	if restored.ExitCode == Paused {
+		f.restoring = &dns
+		f.note(slog.LevelInfo, "paused", "system-runner looks at tunnel.json again after the pause of the tunnel")
+		return
+	}
 	if restored.OK() {
 		f.note(slog.LevelWarn, "restored", fmt.Sprintf("system-runner put the previous tunnel.json back: the tunnel did not answer within %d s of %s",
 			int64(TunnelBack/time.Second), change))

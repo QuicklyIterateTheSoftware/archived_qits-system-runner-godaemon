@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,7 +26,8 @@ verb=$1; shift
 case "$verb" in
   is-active) s=$(cat "$U/$1" 2>/dev/null || echo inactive); [ -n "${quiet:-}" ] || echo "$s"; [ "$s" = active ] ;;
   is-enabled) cat "$U/$1.enabled" 2>/dev/null || echo disabled ;;
-  stop) for u; do echo inactive > "$U/$u"; done ;;
+  stop) for u; do echo inactive > "$U/$u"; done
+    [ ! -e "$QITS_HOST_ROOT/on-stop-timer" ] || { cat "$QITS_HOST_ROOT/on-stop-timer" > "$U/qits-node-tunnel-back.timer"; cat "$QITS_HOST_ROOT/on-stop-service" > "$U/qits-node-tunnel-back.service"; } ;;
   start|restart) echo active > "$U/$1" ;;
   disable) echo inactive > "$U/$2" ;;
   show) echo 42 ;;
@@ -73,6 +75,10 @@ func (m pauseMachine) run(args ...string) scriptRun {
 	m.t.Helper()
 	return runHostScript(m.t, m.dir, pauseSystemctl, TunnelScript, args...)
 }
+func (m pauseMachine) pause(minutes string) scriptRun {
+	m.t.Helper()
+	return m.run("tunnel-pause", minutes, strconv.FormatInt(time.Now().Unix()+60, 10))
+}
 func (m pauseMachine) tunnel() string {
 	return strings.TrimSpace(readFile(m.t, filepath.Join(m.dir, "host/units/qits-node-tunnel")))
 }
@@ -88,11 +94,12 @@ func (m pauseMachine) log() string { return readFile(m.t, filepath.Join(m.dir, "
 func TestAPauseSetsTheWayBackBeforeItStopsTheTunnel(t *testing.T) {
 	m := pausable(t)
 	before := time.Now().Unix()
-	r := m.run("tunnel-pause", "15")
+	r := m.pause("15")
 	eq(t, 0, r.exit, r.out)
 	end, err := strconv.ParseInt(r.out, 10, 64)
 	check(t, err == nil && end >= before+900 && end <= time.Now().Unix()+900, r.out)
 	eq(t, "active", m.tunnel(), "the answer still has to get through")
+	check(t, strings.HasPrefix(readFile(t, filepath.Join(m.dir, "host/later")), "sleep 5; "), "the answer needs the tunnel for a moment")
 	log := m.log()
 	back := strings.Index(log, "--unit=qits-node-tunnel-back")
 	stop := strings.Index(log, "--unit=qits-node-tunnel-pause")
@@ -114,7 +121,7 @@ func TestTheTunnelIsNotStoppedWithoutAWayBack(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := pausable(t)
 			m.set(c.path, c.content)
-			r := m.run("tunnel-pause", "15")
+			r := m.pause("15")
 			check(t, r.exit == 14 || r.exit == 15, r.exit, r.out)
 			check(t, !exists(filepath.Join(m.dir, "host/later")), "nothing stops it later either")
 			if name == "the stop cannot be set" {
@@ -123,38 +130,60 @@ func TestTheTunnelIsNotStoppedWithoutAWayBack(t *testing.T) {
 		})
 	}
 	m := pausable(t)
-	eq(t, 0, m.run("tunnel-pause", "15").exit)
+	eq(t, 0, m.pause("15").exit)
 	m.set("units/qits-node-tunnel-back.timer", "inactive")
 	m.later()
 	eq(t, "active", m.tunnel(), "the timer went in between, as after a sleep of the machine")
 }
 
+// The machine sleeps after the last look at the timer, and the timer goes off before the stop: its start did nothing, as the tunnel still ran.
+func TestAStopThatComesAfterTheTimerIsUndone(t *testing.T) {
+	for name, after := range map[string][2]string{"the timer is gone": {"inactive", "inactive"}, "its start still runs": {"active", "active"}} {
+		t.Run(name, func(t *testing.T) {
+			m := pausable(t)
+			eq(t, 0, m.pause("15").exit)
+			m.set("on-stop-timer", after[0])
+			m.set("on-stop-service", after[1])
+			m.later()
+			eq(t, "active", m.tunnel())
+			check(t, strings.Contains(m.log(), "systemctl stop qits-node-tunnel\n"), m.log())
+		})
+	}
+}
+
+func TestAPauseThatComesTooLateIsNone(t *testing.T) {
+	m := pausable(t)
+	r := m.run("tunnel-pause", "15", strconv.FormatInt(time.Now().Unix()-1, 10))
+	eq(t, 14, r.exit, r.out)
+	check(t, !exists(filepath.Join(m.dir, "host/log")), "systemd is not asked")
+}
+
 func TestAPauseIsOneToFifteenMinutes(t *testing.T) {
 	for _, minutes := range []string{"", "0", "16", "99", "-1", "1h", "5 ", "1;reboot", "015"} {
 		m := pausable(t)
-		r := m.run("tunnel-pause", minutes)
+		r := m.pause(minutes)
 		eq(t, 14, r.exit, minutes, r.out)
 		check(t, !exists(filepath.Join(m.dir, "host/log")), "systemd is not asked")
 	}
-	eq(t, 0, pausable(t).run("tunnel-pause", "1").exit)
+	eq(t, 0, pausable(t).pause("1").exit)
 }
 
 func TestNothingEndsAPauseEarly(t *testing.T) {
 	m := pausable(t)
-	eq(t, 0, m.run("tunnel-pause", "15").exit)
+	eq(t, 0, m.pause("15").exit)
 	m.later()
 	for _, args := range [][]string{{"install", "ab"}, {"tunnel-install", "ab"}, {"tunnel-restore"}} {
 		r := m.run(args...)
 		eq(t, Paused, r.exit, r.out)
 		eq(t, "inactive", m.tunnel())
 	}
-	eq(t, 14, m.run("tunnel-pause", "15").exit, "nor makes it longer")
+	eq(t, 14, m.pause("15").exit, "nor makes it longer")
 	eq(t, 0, m.run("digest").exit, "a read is as before")
 }
 
 func TestATargetThatIsDeletedInAPauseStaysWithoutItsTunnel(t *testing.T) {
 	m := pausable(t)
-	eq(t, 0, m.run("tunnel-pause", "15").exit)
+	eq(t, 0, m.pause("15").exit)
 	eq(t, 0, m.run("leave").exit)
 	eq(t, "inactive", strings.TrimSpace(readFile(t, filepath.Join(m.dir, "host/units/qits-node-tunnel-back.timer"))))
 	eq(t, "inactive", m.tunnel())
@@ -229,7 +258,166 @@ func TestTheHelperOfAModeGetsTheModeAndTheMinutesAndNothingElse(t *testing.T) {
 	f.area.NodeMode(bg, protocol.Docker{RequestID: "r", Op: protocol.DockerUseOff})
 	runs := f.fake.callsWith("docker run")
 	eq(t, 2, len(runs))
-	eq(t, []string{TunnelScript, "sh", "tunnel-pause", "5"}, runs[0][len(runs[0])-4:])
+	eq(t, []string{TunnelScript, "sh", "tunnel-pause", "5"}, runs[0][len(runs[0])-5:len(runs[0])-1])
+	latest, err := strconv.ParseInt(runs[0][len(runs[0])-1], 10, 64)
+	check(t, err == nil && latest > time.Now().Unix()+50 && latest <= time.Now().Unix()+60, latest)
 	eq(t, []string{AgentScript, "sh", "use-off"}, runs[1][len(runs[1])-3:])
-	check(t, strings.Contains(strings.Join(runs[1], " "), "nodes-use-off"), "an update of the agent does not keep it waiting")
+	check(t, strings.Contains(strings.Join(runs[1], " "), AgentPurpose), "the name of the agent's helper: never beside an update by another runner")
+}
+
+// modeHost is a machine that a mode asks.
+type modeHost struct {
+	nodeHost
+	AgentHost
+	during func(ctx context.Context) runner.DockerResult
+	asked  int
+}
+
+func (h *modeHost) PauseTunnel(ctx context.Context, _ int, _ time.Time) runner.DockerResult {
+	h.asked++
+	return h.during(ctx)
+}
+func (h *modeHost) UseOff(ctx context.Context) runner.DockerResult { h.asked++; return h.during(ctx) }
+
+func modes(f *areaFixture, during func(ctx context.Context) runner.DockerResult) (*modeHost, map[protocol.DockerOp]func(ctx context.Context) protocol.DockerResult) {
+	h := &modeHost{during: during}
+	f.area.host, f.area.agents = h, h
+	five := 5
+	ask := func(op protocol.DockerOp, minutes *int) func(ctx context.Context) protocol.DockerResult {
+		return func(ctx context.Context) protocol.DockerResult {
+			return f.area.NodeMode(ctx, protocol.Docker{RequestID: "r", Op: op, Minutes: minutes})
+		}
+	}
+	return h, map[protocol.DockerOp]func(ctx context.Context) protocol.DockerResult{
+		protocol.DockerTunnelPause: ask(protocol.DockerTunnelPause, &five), protocol.DockerUseOff: ask(protocol.DockerUseOff, nil),
+	}
+}
+
+func TestAModeDoesNotWaitForAnUpdate(t *testing.T) {
+	f := newAreaFixture(t)
+	h, ask := modes(f, func(context.Context) runner.DockerResult { return ok("1798392600") })
+	check(t, f.area.turn.agentBegins(time.Now()))
+	for op, mode := range ask {
+		answered := make(chan protocol.DockerResult, 1)
+		go func() { answered <- mode(bg) }()
+		select {
+		case r := <-answered:
+			eq(t, protocol.StatusRefused, r.Status)
+			check(t, strings.Contains(*r.Stderr, "try again"), *r.Stderr)
+		case <-time.After(5 * time.Second):
+			t.Fatal(op, "waits for the update, and would be done long after its caller has given up")
+		}
+	}
+	eq(t, 0, h.asked, "the machine is not asked")
+	f.area.turn.agentEnds()
+	for _, mode := range ask {
+		eq(t, protocol.StatusOK, mode(bg).Status)
+	}
+}
+
+func TestNoUpdateBeginsDuringAMode(t *testing.T) {
+	f := newAreaFixture(t)
+	var began []bool
+	_, ask := modes(f, func(context.Context) runner.DockerResult {
+		began = append(began, f.area.turn.agentBegins(time.Now().Add(time.Hour)))
+		return failed(14, "no")
+	})
+	for _, mode := range ask {
+		mode(bg)
+	}
+	eq(t, []bool{false, false}, began)
+}
+
+func TestTheAgentIsNotUpdatedUntilTheTunnelIsBack(t *testing.T) {
+	for name, c := range map[string]struct {
+		ran   runner.DockerResult
+		waits bool
+	}{
+		"a pause": {ok("1798392600"), true}, "nobody knows": {timedOut(), true}, "it is refused": {failed(14, "a pause runs already"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAreaFixture(t)
+			_, ask := modes(f, func(context.Context) runner.DockerResult { return c.ran })
+			ask[protocol.DockerTunnelPause](bg)
+			// The tunnel's own round tries in the pause, and changes nothing.
+			(tunnelTurn{nodeHost: &turnHost{}, turn: f.area.turn, now: func() time.Time { return time.Now().Add(-time.Hour) }}).Install(bg, "")
+			back := time.Now().Add(5 * time.Minute) // later than AgentEvery after its start
+			begins := f.area.turn.agentBegins(back.Add(time.Second))
+			eq(t, !c.waits, begins)
+			if begins {
+				f.area.turn.agentEnds()
+			}
+			check(t, f.area.turn.agentBegins(back.Add(time.Minute+AgentEvery+time.Second)), "but after it")
+			f.area.turn.agentEnds()
+		})
+	}
+}
+
+// A runner that has started in the pause knows nothing of it: the machine does.
+func TestAnInstallationOfTheAgentInAPauseIsNoTry(t *testing.T) {
+	m := joinedAgent(t, "#!/bin/sh\n")
+	write(t, filepath.Join(m.dir, "host/paused"), "")
+	eq(t, scriptRun{agentPaused, "the tunnel is paused"}, m.run(t, "install", "ab", "cd"))
+
+	n := newAgentNode(t)
+	n.result = failed(agentPaused, "the tunnel is paused")
+	for range agentTries + 1 {
+		n.round()
+	}
+	check(t, n.agent.load() == agentState{}, n.agent.load())
+	eq(t, agentTries+1, len(n.did))
+	n.result = ok("")
+	n.round()
+	eq(t, buildB, n.on.Build, "after the pause")
+}
+
+func TestAModeGoesOnWhenItsRequestIsCutOff(t *testing.T) {
+	f := newAreaFixture(t)
+	gone, cut := context.WithCancel(bg)
+	cut()
+	_, ask := modes(f, func(ctx context.Context) runner.DockerResult {
+		check(t, ctx.Err() == nil, "the connection that the pause takes away ends it")
+		return ok("1798392600")
+	})
+	for _, mode := range ask {
+		eq(t, protocol.StatusOK, mode(gone).Status)
+	}
+}
+
+func TestAnUpdateOfThePausedTunnelIsTriedAgain(t *testing.T) {
+	f := newUpdateFixture(t, buildA, true, Paused, served([]byte("new")))
+	u := f.update()
+	log, buf := newLog()
+	u.log = log
+	check(t, u.Check(bg))
+	eq(t, buildA, u.hostDigest, "nothing was changed")
+	check(t, u.Check(bg))
+	eq(t, 2, len(f.installs), "it is not refused")
+	check(t, !strings.Contains(buf.String(), "WARN") && !strings.Contains(buf.String(), "ERROR"), buf.String())
+}
+
+func TestANewTunnelFileInAPauseIsNoError(t *testing.T) {
+	f := newFileFixture(t)
+	f.installExit = Paused
+	file := f.file(f.serving(routed))
+	file.Round(bg)
+	eq(t, "paused", file.State(), f.logged)
+	check(t, strings.Contains(strings.Join(f.logged, " "), "after the pause") && !strings.Contains(strings.Join(f.logged, " "), "could not"), f.logged)
+	f.installExit = 0
+	file.Round(bg)
+	eq(t, "applied", file.State(), f.logged)
+}
+
+// A file whose tunnel did not answer is looked at again after the pause, and not put back in it.
+func TestATunnelFileIsNotPutBackInAPause(t *testing.T) {
+	f := newFileFixture(t)
+	f.silentAfterTheFirst(100)
+	f.restoreExit = Paused
+	file := f.file(f.serving(routed))
+	file.Round(bg)
+	eq(t, "paused", file.State(), f.logged)
+	f.probes = nil // it answers again
+	f.calls = nil
+	file.Round(bg)
+	check(t, !strings.Contains(strings.Join(f.calls, " "), "restore"), f.calls)
 }

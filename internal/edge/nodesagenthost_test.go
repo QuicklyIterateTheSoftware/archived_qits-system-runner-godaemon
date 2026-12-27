@@ -19,6 +19,7 @@ B=$H/usr/local/bin/nodes-agent
 D=$H/etc/systemd/system/nodes-agent-docker.service
 for u; do :; done
 c=$B
+[ "$u" = qits-node-tunnel-back.timer ] && { [ -f "$H/paused" ] && echo active || echo inactive; exit; }
 [ "$u" = nodes-agent-docker ] && c=$D
 case "$1" in
   is-active)

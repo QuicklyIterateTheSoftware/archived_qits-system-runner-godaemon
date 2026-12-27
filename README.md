@@ -295,8 +295,12 @@ Two fixed modes of the same privileged helper, for the trials of the shared netw
 
 - **`TUNNEL_PAUSE`** with `minutes`, 1 to 15: takes qits-node-tunnel away. First a timer of the machine's systemd that starts it again (`qits-node-tunnel-back`), and only
   when that one waits, the stop, 5 seconds later. So it comes back without the runner and without the network, and after a restart of the machine because it is enabled.
-  It is refused while a pause runs, and when the tunnel is not enabled and running. Nothing installs or updates the tunnel meanwhile. Deleting the target ends the pause for good.
+  It is refused while a pause runs, and when the tunnel is not enabled and running, and it begins at most a minute after the runner was asked. Nothing installs or updates the tunnel or
+  nodes-agent until the tunnel is back. Deleting the target ends the pause for good.
 - **`USE_OFF`**: `nodes-agent use off`, which takes away only the routes that the agent has set for shared networks.
+
+Neither waits: while the runner changes the tunnel, or goes through its round of nodes-agent, both are refused with "try again". qits-system allows a pause only in a maintenance window and without
+releases on the target, as an offline target loses those.
 
 ## Contracts
 

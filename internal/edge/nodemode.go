@@ -18,6 +18,12 @@ import (
 // modeRefused is the exit of a pause that is refused. 10 is that there is nothing of the kind on the machine, anything else a failure.
 const modeRefused = 14
 
+// pauseWithin is how long after its request a pause may begin. qits-system waits longer for the answer, so that nothing goes after
+// it has told the caller that no answer came.
+const pauseWithin = time.Minute
+
+const busy = "the machine is being changed right now, for example by an update; try again"
+
 // NodeMode answers a TUNNEL_PAUSE or USE_OFF. The body of an OK is {"backAt": …} or {"said": …}.
 func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerResult {
 	answer := func(status protocol.DockerStatus, body any, why string) protocol.DockerResult {
@@ -38,7 +44,19 @@ func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerR
 		if r.Minutes == nil || *r.Minutes < 1 || *r.Minutes > protocol.MaxPauseMinutes {
 			return answer(protocol.StatusRefused, nil, "a pause is 1 to "+strconv.Itoa(protocol.MaxPauseMinutes)+" minutes")
 		}
-		ran := a.host.PauseTunnel(ctx, *r.Minutes)
+		asked := a.env.Clock()
+		latest := asked.Add(pauseWithin)
+		ran, turn := a.turn.now(func() runner.DockerResult {
+			ran := a.host.PauseTunnel(ctx, *r.Minutes, latest)
+			// nodes-agent stays as it is until the tunnel is back: also when nobody knows whether it goes.
+			if ran.OK() || ran.TimedOut {
+				a.turn.last = latest.Add(time.Duration(*r.Minutes) * time.Minute)
+			}
+			return ran
+		})
+		if !turn {
+			return answer(protocol.StatusRefused, nil, busy)
+		}
 		if !ran.OK() {
 			return answer(modeStatus(ran, modeRefused), nil, modeWhy(ran, "qits-node-tunnel is not installed on this machine"))
 		}
@@ -50,7 +68,11 @@ func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerR
 		a.log.Info("system-runner pauses qits-node-tunnel for "+strconv.Itoa(*r.Minutes)+" minutes, as an admin asked", "request", r.RequestID, "backAt", backAt)
 		return answer(protocol.StatusOK, map[string]string{"backAt": backAt}, "")
 	case protocol.DockerUseOff:
-		ran := a.agents.UseOff(ctx)
+		// Not during an update: the agent starts again, which would look as if the new one did not stay up.
+		ran, turn := a.turn.now(func() runner.DockerResult { return a.agents.UseOff(ctx) })
+		if !turn {
+			return answer(protocol.StatusRefused, nil, busy)
+		}
 		if !ran.OK() {
 			return answer(modeStatus(ran, 0), nil, modeWhy(ran, "nodes-agent is not installed on this machine"))
 		}
@@ -75,7 +97,7 @@ func modeWhy(ran runner.DockerResult, absent string) string {
 	case ran.ExitCode == agentMoved:
 		return absent
 	case strings.Contains(ran.Detail(), "is already in use"):
-		return "the machine is being changed right now, for example by an update; try again"
+		return busy
 	}
 	if said := lastLine(ran.Stdout); said != "" {
 		return clip(said)

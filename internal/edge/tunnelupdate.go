@@ -68,7 +68,7 @@ const (
 
 // TunnelScript is the helper's script; $1 is the mode (digest, install,
 // tunnel-read, tunnel-install, tunnel-restore, leave or tunnel-pause), $2 the
-// staged file's digest, or the minutes of a pause. QITS_HOST_ROOT and QITS_STAGE are unset in production and point a
+// staged file's digest, or the minutes of a pause, whose $3 is the last second it may begin in. QITS_HOST_ROOT and QITS_STAGE are unset in production and point a
 // test at a directory.
 //
 // Both installs keep the old one as .old, and put it back by renaming, which
@@ -84,8 +84,9 @@ const (
 // becomes of this helper, the runner or the platform: the timer $T is there before the stop, which looks for it once more.
 // It has two clocks, because the first one stands still while the machine sleeps. After a boot there is no timer, but the
 // tunnel starts by itself: one that would not is not paused. The stop comes after 5 s, by systemd too, so that the answer
-// still gets through the tunnel. Its exits: 0; 10 not joined; 14 refused; 15 the timer could not be made. Only at 0 is
-// the tunnel stopped.
+// still gets through the tunnel. After the stop it looks whether the timer still waits, and else starts the tunnel itself:
+// the machine may have slept in between, and the timer gone off just before the stop. Its exits: 0; 10 not joined;
+// 14 refused; 15 the timer could not be made. Only at 0 is the tunnel stopped.
 const TunnelScript = `set -u
 H=${QITS_HOST_ROOT:-/proc/1/root}
 S=${QITS_STAGE:-/state}
@@ -107,6 +108,7 @@ T=qits-node-tunnel-back
 paused() { [ "$(host systemctl is-active "$T.timer" 2>/dev/null)" = active ]; }
 if [ "$1" = tunnel-pause ]; then
   case "$2" in [1-9]|1[0-5]) ;; *) echo "a pause is 1 to 15 minutes"; exit 14 ;; esac
+  [ "$(date +%s)" -le "$3" ] || { echo "the machine was too slow; nothing was done, try again"; exit 14; }
   if paused; then echo "a pause runs already"; exit 14; fi
   [ "$(host systemctl is-active "$U" 2>/dev/null)" = active ] || { echo "the tunnel does not run"; exit 14; }
   [ "$(host systemctl is-enabled "$U" 2>/dev/null)" = enabled ] || { echo "the tunnel would not start after a restart of the machine"; exit 14; }
@@ -115,7 +117,7 @@ if [ "$1" = tunnel-pause ]; then
     --on-active="$2m" --on-calendar="@$end" --timer-property=AccuracySec=1s systemctl start "$U" && paused \
     || { echo "the way back could not be set"; exit 15; }
   host systemd-run --quiet --collect --unit="$U-pause" --description="Pauses $U" \
-    sh -c "sleep 5; systemctl is-active --quiet $T.timer && systemctl stop $U" \
+    sh -c "sleep 5; systemctl is-active --quiet $T.timer || exit 0; systemctl stop $U; ! systemctl is-active --quiet $T.service && systemctl is-active --quiet $T.timer || systemctl start $U" \
     || { host systemctl stop "$T.timer"; echo "the pause could not be set"; exit 15; }
   echo "$end"; exit 0
 fi
@@ -657,12 +659,12 @@ func (h *dockerTunnelHost) Leave(ctx context.Context) runner.DockerResult {
 	return h.docker.Run(ctx, argv)
 }
 
-func (h *dockerTunnelHost) PauseTunnel(ctx context.Context, minutes int) runner.DockerResult {
+func (h *dockerTunnelHost) PauseTunnel(ctx context.Context, minutes int, latest time.Time) runner.DockerResult {
 	image := h.image(ctx)
 	if image == "" {
 		return noImage
 	}
-	return tunnelHelp(ctx, h.docker, h.runnerID, image, "tunnel-pause", strconv.Itoa(minutes), h.log)
+	return tunnelHelper.run(ctx, h.docker, h.runnerID, image, h.log, "tunnel-pause", strconv.Itoa(minutes), strconv.FormatInt(latest.Unix(), 10))
 }
 
 func (h *dockerTunnelHost) SharedWithAnotherRunner(ctx context.Context) (bool, bool) {
