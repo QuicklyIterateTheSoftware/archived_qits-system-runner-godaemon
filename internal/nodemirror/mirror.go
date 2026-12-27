@@ -45,6 +45,8 @@ import (
 //     unique per-call name <base>-<6 hex> under the owner label, and one that
 //     timed out is removed in the background (volumes.Helpers); its file is
 //     written again at the next look.
+//   - The release containers are told when their steps wait for the mirror, and
+//     when it was stopped, by two more files of the routing volume (qits-5518, tell.go).
 //   - A replacement's image is on the node before the old mirror is touched
 //     (qits-5049): it is pulled beside the passes, which go on looking at and
 //     routing the old mirror, and one that cannot be had leaves it as it is.
@@ -126,7 +128,7 @@ func WriteScript(env, file string) string {
 		"mv -f /node-git/" + file + ".tmp /node-git/" + file + "\n"
 }
 
-// RoutingFile is one of the routing volume's two files.
+// RoutingFile is one of the routing volume's files: the two below, and what tell.go tells the release steps.
 type RoutingFile struct{ File, ContentEnv, Arg0, Script string }
 
 var (
@@ -295,6 +297,7 @@ type Area struct {
 	copyFailed    bool // the copy of oldVolume took too long once
 	copyWithin    time.Duration
 	noRoom        bool // there was no room to copy oldVolume
+	told          told
 	pulling       *pulling
 
 	stop     chan struct{}
@@ -526,6 +529,7 @@ func (a *Area) convergeLocked(ctx context.Context) {
 	if kick && a.env.Kick != nil {
 		a.env.Kick()
 	}
+	guard("tell its release steps of its node mirror", func() { a.tellWaits(ctx, true) })
 }
 
 func off() protocol.NodeMirror { return protocol.NodeMirror{} }
@@ -689,7 +693,7 @@ func (a *Area) resetVolume(ctx context.Context, volume string) string {
 	if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 		return routed
 	}
-	if seen.Presence == buildplane.Present && !a.remove(ctx) {
+	if seen.Presence == buildplane.Present && !a.end(ctx, seen) {
 		return a.container + " could not be removed"
 	}
 	if git {
@@ -737,6 +741,7 @@ func (a *Area) unroute(ctx context.Context) string {
 	a.leaseGit = ""
 	written, arts := a.written, a.writtenArts
 	a.mu.Unlock()
+	a.tellWaits(ctx, false) // before the stop: from here on it does not serve, also where no hold said so
 	if a.helper(ctx) != "" {
 		if written == nil || *written != "" {
 			if why := a.write(ctx, GitRouting, ""); why != "" {
@@ -790,7 +795,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 				a.log.Warn("system-runner keeps its node mirror until its routing is gone: " + routed)
 				return
 			}
-			a.remove(ctx)
+			a.end(ctx, seen)
 		}
 		return
 	}
@@ -856,7 +861,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			return
 		}
 		a.settle() // not before: one that stays is routed on
-		if !a.remove(ctx) {
+		if !a.end(ctx, seen) {
 			return
 		}
 	case buildplane.Absent:

@@ -17,6 +17,8 @@
 //	work volume        ws-<rowId>               rel-<request>
 //	caches             m2, pnpm                 none
 //	/run/qits-node     node-git volume          never
+//	/run/qits-node-    never                    node-git volume, read-only
+//	mirror                                      (also PREPARER)
 //	artifacts          artifacts.env there      the node's in the spec env
 //	networks           the lease network        the lease network
 //	BUILDKIT_HOST      never                    never
@@ -66,6 +68,10 @@ const (
 	ClaudeConfigDirValue = ClaudeHome + "/.claude"
 	// NodeGitTarget is where the node's git routing volume lands (qits-3003).
 	NodeGitTarget = "/run/qits-node"
+	// NodeMirrorTarget is where a RELEASE container finds that volume,
+	// read-only (qits-5518): its step daemon reads there when steps wait for the
+	// node mirror. Not NodeGitTarget, where git would read the node's routing.
+	NodeMirrorTarget = "/run/qits-node-mirror"
 	// GoCacheTarget is where a RELEASE container finds the node's Go cache
 	// (qits-5474). The release images have the directory, owned by their user,
 	// and docker gives an empty volume that owner.
@@ -394,6 +400,15 @@ func GitViews(gitVolume, workKey string) ([]docker.VolumeView, error) {
 		docker.VolumeViewReadOnly(gitVolume, "", names.WorkspaceTarget+"/"+names.ReleaseGit),
 		docker.VolumeViewReadOnly(gitVolume, "", alias+"/"+names.ReleaseGit),
 	}, nil
+}
+
+// NodeMirrorView is the read-only view of the routing volume a RELEASE lease
+// gets, the preparer included (qits-5518); none for another type.
+func (p *Policy) NodeMirrorView(nodeGit string) []docker.VolumeView {
+	if p.Type != protocol.SlotRelease {
+		return nil
+	}
+	return []docker.VolumeView{docker.VolumeViewReadOnly(nodeGit, "", NodeMirrorTarget)}
 }
 
 // Options is ContainerSpec's input: the Java overload chain's parameters,

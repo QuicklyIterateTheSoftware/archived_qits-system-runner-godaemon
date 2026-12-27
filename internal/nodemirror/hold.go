@@ -14,8 +14,8 @@ import (
 // the mirror goes once none runs, or after HoldMax: then the ones that still
 // run are marked first (Commands.Cut), so that one that fails is told as
 // ended without a result, which qits-release runs again. A daemon's steps are
-// not the runner's: a new one is not held back, and one that still runs at
-// HoldMax is not marked.
+// not the runner's: their daemon reads the hold, and the time of the mirror's
+// stop, from the files of tell.go (qits-5518).
 //
 // A pass never waits: it looks once, and the next one goes on. What ends the
 // hold is the end of a pass that did not ask for it again, and, whatever the
@@ -76,6 +76,7 @@ func (a *Area) mayStop(ctx context.Context, seen Seen) string {
 	}
 	since := a.hold.since
 	a.mu.Unlock()
+	a.tellWaits(ctx, false) // also before Busy looks: a daemon starts no step from here on
 
 	waits := names.Brief(commands.Busy(ctx))
 	a.mu.Lock()

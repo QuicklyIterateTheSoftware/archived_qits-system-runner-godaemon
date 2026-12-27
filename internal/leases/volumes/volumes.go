@@ -19,7 +19,8 @@
 //     qits.system.runner=<id> and qits.system.runner.project=<project>. It is
 //     no work volume: it outlives its leases and every purge, and goes only at
 //     decommission, which removes the volumes by the owner label;
-//   - the git routing volume (/run/qits-node): qits-system-runner-node-git-<id8>.
+//   - the git routing volume (/run/qits-node, and /run/qits-node-mirror in a
+//     release container): qits-system-runner-node-git-<id8>.
 //
 // The removed CI slot type's caches are removed once unused (RetiredCICaches).
 package volumes
