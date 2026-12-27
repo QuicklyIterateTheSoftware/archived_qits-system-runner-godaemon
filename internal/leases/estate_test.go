@@ -116,7 +116,8 @@ func TestAReleaseLeaseRunsItsStepOnTheRequestsVolumeAloneAndMakesNoCiCache(t *te
 		}
 	}
 	eq(t, []string{work(rr) + ":/workspace", work(rr) + ":/work/" + rr, "qits-system-runner-go-r1:/caches/go"}, vols)
-	if !strings.Contains(joined, "QITS_NODE_GO_CACHE=/caches/go") {
+	if !strings.Contains(joined, "QITS_NODE_GO_CACHE=/caches/go") || !strings.Contains(joined, "QITS_GO_TMP=/go-tmp") ||
+		!strings.Contains(joined, "--tmpfs /go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g") {
 		t.Fatal(joined)
 	}
 	eq(t, map[string]string{"qits.system.runner": target}, fx.fake.Volumes()["qits-system-runner-go-r1"])

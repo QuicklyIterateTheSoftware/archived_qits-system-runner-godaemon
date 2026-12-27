@@ -238,6 +238,10 @@ func TestAWorkspaceLeaseNeedsAWorkKeyOfItsOwnKind(t *testing.T) {
 
 // --- RELEASE (qits-3372) ---
 
+// inGoTmp is env as a step's container has it: with the directory in memory
+// go builds in (qits-5474).
+func inGoTmp(env map[string]string) map[string]string { return with(env, "QITS_GO_TMP", "/go-tmp") }
+
 func TestReleaseIsTheDossiersColumn(t *testing.T) {
 	r := Of(protocol.SlotRelease)
 	if r.CredentialHome || !r.WorkVolume || len(r.Caches) != 0 || r.BuildNetwork || r.InjectsBuildkitHost || !r.CapDropAll ||
@@ -255,7 +259,9 @@ func TestReleaseIsTheDossiersColumn(t *testing.T) {
 	eq(t, leases, c.Network)
 	eq(t, []docker.VolumeMount{{VolumeName: relVolume, ContainerPath: "/workspace"}}, c.VolumeMounts)
 	eq(t, []docker.SharedMount(nil), c.SharedMounts, "no credential volume, cache or routing volume")
-	eq(t, stepEnv(), c.Env)
+	eq(t, inGoTmp(stepEnv()), c.Env)
+	eq(t, []docker.Tmpfs{{ContainerPath: "/go-tmp", Size: "2g"}}, c.Tmpfs)
+	eq(t, []docker.Tmpfs(nil), cs(t, Preparer, o(s, releaseMounts(), nil, nil)).Tmpfs, "the preparer builds nothing")
 	eq(t, []string{"/bin/sh"}, c.Entrypoint)
 	eq(t, []string{"-c", StepWrapper}, c.Args)
 	eq(t, docker.SecurityPosture{CapDropAll: true, NoNewPrivileges: true, Memory: "4000m"}, c.Security)
@@ -313,7 +319,7 @@ func TestAReleaseLeaseReadsArtifactsThroughTheNodeWhileTheMirrorRoutesThem(t *te
 	node := nodeArtifacts("172.30.0.1")
 	platform := with(releasePlatformEnv(), "QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off")
 	c := cs(t, Release, o(specU(relImage, platform, "1001"), releaseMounts(), build, node))
-	expected := with(stepEnv(), "GONOSUMDB", "qits.example.eu", "QITS_NODE_GOPROXY", node["GOPROXY"])
+	expected := with(inGoTmp(stepEnv()), "GONOSUMDB", "qits.example.eu", "QITS_NODE_GOPROXY", node["GOPROXY"])
 	for k, v := range node {
 		expected[k] = v
 	}
@@ -321,14 +327,14 @@ func TestAReleaseLeaseReadsArtifactsThroughTheNodeWhileTheMirrorRoutesThem(t *te
 	eq(t, "qits_tok_X", c.Env["QITS_TOKEN"])
 	assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(t, c)
 	partial := cs(t, Release, o(specU(relImage, stepEnv(), "1001"), releaseMounts(), build, node))
-	eq(t, stepEnv(), partial.Env, "a key the spec lacks stays out, GOPROXY with it")
+	eq(t, inGoTmp(stepEnv()), partial.Env, "a key the spec lacks stays out, GOPROXY with it")
 }
 
 func TestAReleaseLeaseKeepsItsSpecsAddressesWhileTheMirrorRoutesNone(t *testing.T) {
 	platform := releasePlatformEnv()
 	forged := with(platform, "QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off")
 	c := cs(t, Release, o(specU(relImage, forged, "1001"), releaseMounts(), nil, map[string]string{}))
-	eq(t, platform, c.Env)
+	eq(t, inGoTmp(platform), c.Env)
 	assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(t, c)
 	eq(t, cs(t, Release, o(specU(relImage, platform, "1001"), releaseMounts(), nil, nil)).Env, c.Env)
 }
@@ -337,7 +343,7 @@ func TestAReleaseLeaseGetsTheNodesGitBaseOnlyWhileTheGitRoutingIsWritten(t *test
 	git := "http://172.30.0.1:47380/git/"
 	forged := with(stepEnv(), "QITS_NODE_GIT_URL", "http://10.0.0.9:47380/git/")
 	on := cs(t, Release, o(specU(relImage, forged, "1001"), releaseMounts(), nil, map[string]string{"QITS_NODE_GIT_URL": git}))
-	eq(t, with(stepEnv(), "QITS_NODE_GIT_URL", git), on.Env)
+	eq(t, with(inGoTmp(stepEnv()), "QITS_NODE_GIT_URL", git), on.Env)
 	assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(t, on)
 	withArtifacts := with(nodeArtifacts("172.30.0.1"), "QITS_NODE_GIT_URL", git)
 	both := cs(t, Release, o(specU(relImage, releasePlatformEnv(), "1001"), releaseMounts(), nil, withArtifacts))
@@ -345,7 +351,7 @@ func TestAReleaseLeaseGetsTheNodesGitBaseOnlyWhileTheGitRoutingIsWritten(t *test
 	eq(t, withArtifacts["QITS_MAVEN_REPOSITORY_URL"], both.Env["QITS_MAVEN_REPOSITORY_URL"])
 	for _, off := range []map[string]string{{}, nodeArtifacts("172.30.0.1")} {
 		c := cs(t, Release, o(specU(relImage, forged, "1001"), releaseMounts(), nil, off))
-		eq(t, stepEnv(), c.Env)
+		eq(t, inGoTmp(stepEnv()), c.Env)
 	}
 }
 
