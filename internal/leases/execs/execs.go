@@ -542,21 +542,34 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 		e.log.Warn(fmt.Sprintf("system-runner starts exec %s in lease %s while its memory limit is still being set", execID, r.LeaseID))
 	}
 	shared := false
-	if image := env.Env[EnvSharedImage]; image != "" && e.d.Shared != nil && !e.d.Shared.Runs(key2(r.LeaseID, execID)) {
-		if _, builder := e.policy(entry); builder {
-			why := e.d.Shared.Refusal(ctx)
-			if why != "" {
+	if image := env.Env[EnvSharedImage]; image != "" {
+		address, why := "", ""
+		_, builder := e.policy(entry)
+		switch {
+		case e.d.Shared == nil:
+			why = "this runner has no shared builder"
+		case !builder:
+			why = fmt.Sprintf("its %s lease is no image builder", entry.SlotType)
+			if entry.Spec == nil {
+				why += ", as it has no spec"
+			}
+		case e.d.Shared.Runs(key2(r.LeaseID, execID)):
+			why = "it runs already"
+		default:
+			if refusal := e.d.Shared.Refusal(ctx); refusal != "" {
 				if locked {
 					l.lock.RUnlock()
 				}
-				return *refused(r, why)
+				return *refused(r, refusal)
 			}
-			address := ""
-			if address, why = e.d.Shared.Begin(ctx, key2(r.LeaseID, execID), deref(entry.WorkVolume), image, container); address != "" {
-				env.Env[EnvBuildkitHost], shared = address, true
-			} else {
-				e.log.Warn(fmt.Sprintf("system-runner's exec %s in lease %s builds with its request's own builder: %s", execID, r.LeaseID, why))
-			}
+			address, why = e.d.Shared.Begin(ctx, key2(r.LeaseID, execID), deref(entry.WorkVolume), image, container)
+		}
+		// Never in silence: a build that keeps to its own builder looks like any other.
+		if address != "" {
+			env.Env[EnvBuildkitHost], shared = address, true
+			e.log.Info(fmt.Sprintf("system-runner's exec %s in lease %s builds %s with the shared builder", execID, r.LeaseID, image))
+		} else {
+			e.log.Warn(fmt.Sprintf("system-runner's exec %s in lease %s builds %s with its request's own builder: %s", execID, r.LeaseID, image, why))
 		}
 	}
 	ran := e.d.RunStdin(ctx, e.execArgv(container, true, command), StdinOf(env.Env, env.Unset, workdir, r.Argv, r.SecretFiles), e.d.Docker.Deadline)
