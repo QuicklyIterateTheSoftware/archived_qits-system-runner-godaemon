@@ -54,7 +54,7 @@ func housekeepingOptions(l leases.Leases) housekeeping.Options {
 	if wv, ok := l.(housekeeping.WorkVolumes); ok {
 		opts.WorkVolumes = wv
 	}
-	if p, ok := l.(interface{ ProtectedImages() []string }); ok {
+	if p, ok := l.(interface{ ProtectedImages() ([]string, bool) }); ok {
 		opts.ProtectedImages = p.ProtectedImages
 	}
 	if c, ok := l.(interface {

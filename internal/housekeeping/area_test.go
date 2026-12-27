@@ -167,6 +167,9 @@ func newAreaFixture(passes []runner.HousekeepingPass, o Options) *areaFixture {
 	if o.Interval == 0 {
 		o.Interval = time.Hour
 	}
+	if o.Sleep == nil {
+		o.Sleep = func(context.Context, time.Duration) error { return nil }
+	}
 	f.area = New(env, passes, o)
 	return f
 }
@@ -192,11 +195,13 @@ func TestThePassesRunInOrderOwnFirstTheOtherAreasNextTheHostCleanupLast(t *testi
 
 func TestTheScheduledPassFollowsTheEstatesScope(t *testing.T) {
 	f := newAreaFixture(nil, Options{})
+	_ = f.area.Purge(ctx, protocol.Estate{})
 	f.fake.answer("docker volume ls", "")
 	f.area.HostCleanup(ctx, nil)
 	f.area.schedule.Pass(ctx)
 	equal(t, 0, len(f.fake.starting("docker volume ls")), "OWN: no volume is looked at")
-	equal(t, 1, len(f.fake.starting("docker image prune -f")))
+	equal(t, 1, len(f.fake.starting("docker image ls --all --no-trunc --filter dangling=true")))
+	equal(t, 0, len(f.fake.starting("docker image prune")), "qits-5538")
 	equal(t, 1, len(f.fake.starting("docker builder prune")))
 	equal(t, 0, len(f.fake.starting("docker image rm")), "never a tagged image on schedule")
 
@@ -343,7 +348,7 @@ func TestAPurgeWithoutTheLeasesAreasWorkVolumesPurgesNothingAndSaysSo(t *testing
 }
 
 func TestTheProtectedImagesAreTheEstatesTheBuildersAndTheOptions(t *testing.T) {
-	f := newAreaFixture(nil, Options{ProtectedImages: func() []string { return []string{"mirror:1"} }})
+	f := newAreaFixture(nil, Options{ProtectedImages: func() ([]string, bool) { return []string{"mirror:1"}, true }})
 	f.area.env.Runner.Buildkit.Image = "moby/buildkit:v0.18"
 	_ = f.area.Purge(ctx, protocol.Estate{
 		Leases:     []protocol.LeaseEntry{{LeaseID: "l1", Spec: &protocol.LeaseSpec{Image: "app:1"}}},

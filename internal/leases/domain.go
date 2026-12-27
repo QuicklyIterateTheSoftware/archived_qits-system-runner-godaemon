@@ -802,29 +802,39 @@ func (d *Domain) imageScope() pulls.Scope {
 	for _, t := range protocol.SlotTypes() {
 		prefixes = append(prefixes, deref(ack.SlotImages.Of(t)))
 	}
+	return pulls.ScopeOf(current, prefixes, d.platformImages())
+}
+
+// platformImages is the node mirror's image of the Ack and the runner's own.
+func (d *Domain) platformImages() []string {
+	d.mu.Lock()
+	mirror := d.ack.NodeMirror
+	d.mu.Unlock()
 	var platform []string
-	if ack.NodeMirror != nil && ack.NodeMirror.Image != nil {
-		platform = append(platform, *ack.NodeMirror.Image)
+	if mirror != nil && mirror.Image != nil {
+		platform = append(platform, *mirror.Image)
 	}
 	if own := d.knownOwnImage(); own != "" {
 		platform = append(platform, own)
 	}
-	return pulls.ScopeOf(current, prefixes, platform)
+	return platform
 }
 
-// ProtectedImages is what the old lease images' pass keeps — the current
-// images (the probe image among them), the node mirror's and the runner's own
-// image — for the host image cleanup to keep PROTECTED. Nothing before an
-// estate was taken. Java: SystemRunnerDomain.protectedImages, its
-// imageScope().keep().
-func (d *Domain) ProtectedImages() []string {
-	keep := d.imageScope().Keep
-	out := make([]string, 0, len(keep))
-	for image := range keep {
-		out = append(out, image)
+// ProtectedImages is every image the node is told to use — the current images
+// (the probe image among them), the node mirror's and the runner's own — for
+// the image cleanups to keep PROTECTED. known is false while there may be more:
+// before an estate was taken, and while one has a lease that should run but
+// could not be read (runner.PartialEstate). Java: SystemRunnerDomain.protectedImages.
+func (d *Domain) ProtectedImages() (images []string, known bool) {
+	e := d.latest()
+	if e == nil {
+		return nil, false
 	}
-	sort.Strings(out)
-	return out
+	images = append(d.currentImages(), d.platformImages()...)
+	sort.Strings(images)
+	return slices.Compact(images), !slices.ContainsFunc(e.Leases, func(entry protocol.LeaseEntry) bool {
+		return entry.Desired == protocol.DesiredRunning && entry.Spec == nil
+	})
 }
 
 // currentImages is every spec image of the latest estate, its warm images and

@@ -169,15 +169,6 @@ func TestTheRunnerImagesPassIsTheLeftoverSweep(t *testing.T) {
 	equal(t, 1, len(f.starting("docker image rm")))
 }
 
-func TestTheDanglingImagesPassPrunesDanglingOnlyAndAFailureIsALogLine(t *testing.T) {
-	f := newFake()
-	f.answerWith("docker image prune", 1, "", "daemon gone")
-	p := DanglingImagesPass{C: Context{Docker: f.docker(), Log: discard()}}
-	equal(t, "dangling-images", p.Name())
-	equal(t, true, p.Run(ctx) == nil)
-	equalSlices(t, []string{"docker image prune -f"}, f.lines())
-}
-
 // --- SelfContainer ------------------------------------------------------------------------------
 
 const selfID = "137a7ce88caaea8690032dd0fdf96f0905ae2ed8fb03a7914d62b79deb58faa8"

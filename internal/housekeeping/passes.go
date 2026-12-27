@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,20 +12,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
-
-// Context is what this area's own passes are handed: who the runner is, its
-// docker and its own resources, the deadline, the state directory, a clock and
-// the log. Java: HousekeepingContext. Another area's pass
-// (runner.HousekeepingPass) takes what it needs at its own construction.
-type Context struct {
-	RunnerID string
-	Docker   *runner.Docker
-	Own      *OwnResources
-	Deadline time.Duration
-	StateDir string
-	Now      func() time.Time
-	Log      *slog.Logger
-}
 
 // RunnerImagesPass removes images of the runner's own repository that are not
 // the running image and that no container uses. Java: RunnerImagesPass.
@@ -36,17 +23,40 @@ func (p RunnerImagesPass) Run(ctx context.Context) error {
 	return nil
 }
 
-// DanglingImagesPass is `docker image prune -f`: dangling images only, never
-// -a, safe beside a neighbour because a dangling image is nobody's by name.
-// Java: DanglingImagesPass.
-type DanglingImagesPass struct{ C Context }
+// DanglingImagesPass removes the images without a tag that no container uses
+// and that nothing the node was told names (HostCleanup.DanglingImages), and
+// logs each. It was `docker image prune -f`, which also took the release image
+// (qits-5538). Java: DanglingImagesPass.
+type DanglingImagesPass struct {
+	Cleanup *HostCleanup
+	// Told waits until the runner knows what its node is told to use; false
+	// when it does not: then nothing is removed until the next pass.
+	Told func(ctx context.Context) bool
+	Log  *slog.Logger
+}
 
 func (DanglingImagesPass) Name() string { return "dangling-images" }
 func (p DanglingImagesPass) Run(ctx context.Context) error {
-	pruned := p.C.Docker.Run(ctx, p.C.Docker.Argv.ImagePruneDangling())
-	if !pruned.OK() {
-		p.C.Log.Warn(fmt.Sprintf("%s could not prune dangling images: %s", identity.LogName, pruned.Detail()))
+	who := identity.LogName
+	if !p.Told(ctx) {
+		p.Log.Warn(who + " left the dangling images until the next pass: it does not know yet which images its node is told to use")
+		return nil
 	}
+	r := p.Cleanup.DanglingImages(ctx)
+	if !r.OK() {
+		p.Log.Warn(fmt.Sprintf("%s could not remove dangling images: %s", who, r.Failure))
+		return nil
+	}
+	for _, i := range r.Images.Removed {
+		p.Log.Info(fmt.Sprintf("%s removed the dangling image %s", who, strings.Join(append([]string{i.ID}, i.Digests...), " ")))
+	}
+	for _, i := range r.Images.Failed {
+		p.Log.Warn(fmt.Sprintf("%s could not remove the dangling image %s: %s", who, i.ID, i.Error))
+	}
+	if r.Images.Stopped != nil {
+		p.Log.Warn(fmt.Sprintf("%s stopped removing dangling images: %s", who, *r.Images.Stopped))
+	}
+	p.Log.Info(fmt.Sprintf("%s's scheduled dangling image cleanup: %s", who, r.Summary()))
 	return nil
 }
 
