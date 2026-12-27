@@ -581,7 +581,7 @@ func TestATargetWithoutALoginGetsThePlaceholder(t *testing.T) {
 				t.Errorf("wrote %v, puts %d", wrote, len(f.door.puts))
 			}
 			if c.writes && (!strings.Contains(args, `"scopes":["user:inference","user:profile"],"subscriptionType":"max","rateLimitTier":"tier"`) ||
-				!strings.Contains(args, noFile)) {
+				!strings.Contains(args, "QITS_CLAUDE_CREDENTIAL_SHA256=none")) {
 				t.Error("the placeholder or its condition is wrong: " + args)
 			}
 		})
