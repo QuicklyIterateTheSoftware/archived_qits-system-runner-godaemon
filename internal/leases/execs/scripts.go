@@ -161,6 +161,34 @@ done
 echo done
 `
 
+// Steps is the commands that run in a release container, those of the runner
+// ($1, as in Runs) and those of qits-release's step daemon ($2), which this
+// runner does not start (qits-5511): "ends <id>" for one that publishes, which
+// a reset of the node mirror lets end, "runs <id>" for any other. One without a
+// pid yet, or whose environment cannot be read, may publish.
+const Steps = `for d in "$1"* "$2"/*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ ! -f "$d/exit" ] && [ ! -f "$d/cancelled" ] || continue
+  is=ends
+  if [ -f "$d/pid" ]; then
+    read -r pid _ < "$d/pid"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ -d "/proc/$pid" ] || continue
+    if vars=$(exec 2>/dev/null; tr '\000' '\n' < "/proc/$pid/environ") && [ -n "$vars" ]; then
+      case "
+$vars" in
+        *"
+QITS_IMAGE_PUSH_LAYOUT="*|*"
+QITS_PUBLISH_MANIFEST"*) ;;
+        *) is=runs ;;
+      esac
+    fi
+  fi
+  id=${d##*/}
+  echo "$is ${id#"${1##*/}"}"
+done
+echo done
+`
+
 // Page is LeaseExecs.PAGE.
 const Page = `f=$1/log
 [ -f "$f" ] || exit 3

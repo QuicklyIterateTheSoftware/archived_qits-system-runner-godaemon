@@ -111,7 +111,7 @@ the volume `qits-system-runner-mirror-git-<id8>`, which only names it.
   from the githost. The old volume goes once the mirror answers that its git is ready and no container mounts it; without room it does not wait
   for the answer. The
   preparer keeps it mounted until it is made anew: recreate it after the move.
-- **A reset** empties the directory. Workspaces keep what they linked.
+- **A reset** empties the directory. Workspaces keep what they linked. What it interrupts: "Resetting the node mirror".
 - **Taking a runner off a node** removes the volume and leaves the directory.
 - **After a rollback** to a runner that knows only docker's volume, the directory is out of date, and the next upgrade does
   not fill it again: reset the git mirror after that upgrade. Until the mirror is replaced then, a release may fail once.
@@ -151,7 +151,7 @@ image is unpacked once for the node (qits-5447).
 
 A release command reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy
 mirror is stopped only when no release command runs on the node (qits-5199, `internal/nodemirror/hold.go`). This holds for
-a new image or configuration, a reset, and switching the mirror off.
+a new image or configuration, and for switching the mirror off. A reset is not that patient, see the next section.
 
 - **The hold:** once the new image is on the node, no new release command starts (`REFUSED`, which qits-release reads as a
   wait), and no new build of the shared image builder. What runs keeps the old mirror. Workspaces, agents and release
@@ -177,6 +177,29 @@ a new image or configuration, a reset, and switching the mirror off.
 - **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
   the runner does. A restart of the runner begins it anew.
 - **To see it:** the log says when it begins, what for, and how long it took; the `nodeMirror` health check has `hold`.
+
+## Resetting the node mirror
+
+A reset of the git mirror, the artifacts cache or the image cache does not wait for releases: it interrupts them, and they
+start again by themselves (qits-5511, `internal/nodemirror/hold.go`, `internal/leases/interrupt.go`).
+
+- **Interrupted:** containers of release leases, the preparer among them, that mount the git directory or run a command. The
+  lease stays, reported `STARTING`; its container is removed and made anew after the reset. qits-release finds the commands
+  lost and runs them again. That costs each of them one of its three attempts.
+- **Never interrupted:** everything else that mounts the volume: a workspace of any kind, a release container that has exited
+  or is not in the estate, a container the runner does not know. The reset waits for its end, without a limit, and touches
+  nothing meanwhile; releases go on.
+- **Ends first, for 10 minutes at most:** a command that pushes a release image or publishes artifacts, an image build lease,
+  and what docker does not tell. qits-release does not repeat a lost image push by itself: a person reruns that phase.
+- **Meanwhile** no release command starts, and no release container is made, so none comes between the end of the old ones
+  and the reset.
+- **A runner that is replaced in the middle:** which containers go is in the state file `lease-replacements`. The next runner
+  goes on with them, and looks anew.
+- **Not covered:** a step that a step daemon starts in an idle container after the last look, while a cache (not the git
+  mirror) is reset. It may fail for that, as during a replacement.
+- **If the containers do not go** within 11 minutes, releases go on, and the reset interrupts none for an hour.
+- **To see it:** the `nodeMirror` health check has `resetWaits`, for each of `git`, `artifacts` and `images` that is not done:
+  `generation`, `since` and `waits`, the reason. The log says it once.
 
 ## The update of nodes-agent
 

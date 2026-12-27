@@ -63,12 +63,15 @@ type asking struct {
 }
 
 // needs is what a lease waits for at its create beside the artifacts, which
-// every one that waits needs: git routed, the hold over.
-type needs struct{ git, hold bool }
+// every one that waits needs: git routed, the hold over, a reset's hold over (qits-5511).
+type needs struct{ git, hold, reset bool }
 
 // waitsLocked is why a lease of n is not made now; "" when nothing it needs is
 // missing. GitWaits decides by it and the end of a pass wakes by it (qits-5510).
 func (a *Area) waitsLocked(n needs) string {
+	if n.reset && a.hold.reset && a.holdingLocked() {
+		return ResetWaits
+	}
 	if n.hold && a.holdingLocked() {
 		return HoldWaits
 	}
@@ -114,8 +117,9 @@ func (a *Area) GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) (why st
 	}
 	kind := policy.NodeGitObjects()
 	n := needs{
-		git:  kind == slots.NodeGitWhole || (kind == slots.NodeGitRepository && entry.Repository != nil),
-		hold: policy.Type == protocol.SlotImageBuild, // the shared builder pulls through the mirror (qits-5199)
+		git:   kind == slots.NodeGitWhole || (kind == slots.NodeGitRepository && entry.Repository != nil),
+		hold:  policy.Type == protocol.SlotImageBuild, // the shared builder pulls through the mirror (qits-5199)
+		reset: policy.Type == protocol.SlotRelease,
 	}
 	if n.git && kind == slots.NodeGitRepository && a.GitWaitsFor(a.current()) != "" {
 		if major := a.Engine(context.Background()); major != nil && *major < SubpathEngine {

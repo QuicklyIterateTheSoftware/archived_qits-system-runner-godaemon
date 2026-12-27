@@ -47,6 +47,9 @@ import (
 const (
 	// Base is where each command's files live in the container: <Base><execId>/.
 	Base = "/tmp/qits-exec."
+	// StepsDir is where qits-release's step daemon keeps its commands in a
+	// release container, <StepsDir>/<key>/ (its daemonproto.DefaultState).
+	StepsDir = "/tmp/qits-step-daemon"
 	// Shm is where a command's secret files live: <Shm><execId>/ (qits-3510).
 	Shm = "/dev/shm/qits-exec."
 	// NoTmpfs is START's exit code when a secret file would not land in a tmpfs.
@@ -207,6 +210,8 @@ type Deps struct {
 	// Base, Shm, Cgroup and Work are a suite's; "" is the production default
 	// (Work "" syncs the lease's work directory).
 	Base, Shm, Cgroup, Work string
+	// Steps is the step daemon's state directory; "" is StepsDir.
+	Steps string
 	// LookDeadline is a suite's; 0 is LookDeadline.
 	LookDeadline time.Duration
 }
@@ -337,6 +342,9 @@ type Execs struct {
 func New(d Deps) *Execs {
 	if d.Base == "" {
 		d.Base = Base
+	}
+	if d.Steps == "" {
+		d.Steps = StepsDir
 	}
 	if d.Shm == "" {
 		d.Shm = Shm
@@ -1141,6 +1149,29 @@ func (e *Execs) Running(ctx context.Context, container string, cut bool) ([]stri
 		return ids, fmt.Errorf("docker did not say: %s", ran.Detail())
 	}
 	return ids, nil
+}
+
+// Recorded is what runs in a release container by its commands' records, the step daemon's too:
+// all of it, and those of it that publish and so are to end by themselves.
+func (e *Execs) Recorded(ctx context.Context, container string) (all, publish []string, err error) {
+	ran := e.d.Docker.RunWithin(ctx, e.execArgv(container, false, []string{"sh", "-c", Steps, "qits-exec", e.d.Base, e.d.Steps}), e.look)
+	done := false
+	for _, line := range linesOf(ran) {
+		is, id, _ := strings.Cut(line, " ")
+		switch is {
+		case "ends":
+			publish = append(publish, id)
+			all = append(all, id)
+		case "runs":
+			all = append(all, id)
+		case "done":
+			done = true
+		}
+	}
+	if !ran.OK() || !done {
+		return all, publish, fmt.Errorf("docker did not say: %s", ran.Detail())
+	}
+	return all, publish, nil
 }
 
 type run struct {

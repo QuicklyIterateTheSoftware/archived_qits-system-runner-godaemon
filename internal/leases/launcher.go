@@ -436,6 +436,22 @@ func (l *Launcher) Replacing(leaseID, containerID string) bool {
 	return ok && sameContainer(mark, containerID)
 }
 
+// Replace marks the lease's container containerID as one to be made anew: its
+// next convergence removes it, whatever runs in it, and makes another, also
+// after a restart of the runner. False when it was marked before.
+func (l *Launcher) Replace(leaseID, containerID string) bool {
+	l.mu.Lock()
+	mark, marked := l.replacing[leaseID]
+	if marked && sameContainer(mark, containerID) {
+		l.mu.Unlock()
+		return false
+	}
+	l.replacing[leaseID] = containerID
+	l.mu.Unlock()
+	l.saveReplacing()
+	return true
+}
+
 // honoursMark reports whether the lease's mark is of seen, the container
 // there now. A mark of another container (the one a runner before this one,
 // or a Java runner, has replaced since) is dropped (qits-4294 second review, N1).

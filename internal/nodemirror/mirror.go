@@ -286,13 +286,16 @@ type Area struct {
 	asked    map[string]*asking
 	commands Commands
 	hold     hold
+	// resetWaits is each reset that is asked for and not done, by option.
+	resetWaits map[string]resetWait
 
 	// converge-only state
 	refused       *protocol.NodeMirror
 	foreignWarned bool
 	resetWarned   int64
-	oldGone       bool // oldVolume is known to be gone
-	copyFailed    bool // the copy of oldVolume took too long once
+	resetAfter    time.Time // a reset interrupts nothing before it (ResetPause)
+	oldGone       bool      // oldVolume is known to be gone
+	copyFailed    bool      // the copy of oldVolume took too long once
 	copyWithin    time.Duration
 	noRoom        bool // there was no room to copy oldVolume
 	pulling       *pulling
@@ -316,7 +319,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 		registry: o.Registry, helper: o.HelperImage, probe: o.Probe, helpers: o.Helpers,
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
 		askAgain: o.AskAgain, asked: map[string]*asking{}, waited: map[needs]bool{}, leaseArtifacts: map[string]string{},
-		writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
+		writeAgain: map[string]int{}, resetWaits: map[string]resetWait{}, timedOutHelpers: map[string]bool{},
 		copyWithin: o.CopyWithin, gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
@@ -612,20 +615,50 @@ func wireResets(r protocol.NodeMirrorResets) string {
 	return s + "}\n"
 }
 
+// The reset options, as they are logged and, by their short name, reported.
+const (
+	gitOption, artifactsOption, imagesOption = "git mirror", "artifacts cache", "image cache"
+)
+
+var resetNames = map[string]string{gitOption: "git", artifactsOption: "artifacts", imagesOption: "images"}
+
+// resetWait is a reset that is not done yet: since when it is tried, and why it waits.
+type resetWait struct {
+	generation int64
+	since      time.Time
+	why        string
+}
+
+// resetIs keeps why option's reset is not done; "" when it is.
+func (a *Area) resetIs(option string, generation int64, why string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	was, waited := a.resetWaits[option]
+	if why == "" {
+		delete(a.resetWaits, option)
+		return
+	}
+	if !waited || was.generation != generation {
+		was = resetWait{generation: generation, since: a.env.Clock()}
+	}
+	was.why = names.Brief(why)
+	a.resetWaits[option] = was
+}
+
 func (a *Area) reset(ctx context.Context, asked protocol.NodeMirrorResets) {
 	done := a.Applied()
 	if asked.Git > done.Git {
-		a.resetOption(ctx, "git mirror", a.stateVolume, asked.Git, done.Git,
+		a.resetOption(ctx, gitOption, a.stateVolume, asked.Git, done.Git,
 			protocol.NodeMirrorResets{Git: asked.Git, Artifacts: done.Artifacts, Images: done.Images})
 	}
 	done = a.Applied()
 	if asked.Artifacts > done.Artifacts {
-		a.resetOption(ctx, "artifacts cache", a.artifactsVolume, asked.Artifacts, done.Artifacts,
+		a.resetOption(ctx, artifactsOption, a.artifactsVolume, asked.Artifacts, done.Artifacts,
 			protocol.NodeMirrorResets{Git: done.Git, Artifacts: asked.Artifacts, Images: done.Images})
 	}
 	done = a.Applied()
 	if asked.Images > done.Images {
-		a.resetOption(ctx, "image cache", a.imagesVolume, asked.Images, done.Images,
+		a.resetOption(ctx, imagesOption, a.imagesVolume, asked.Images, done.Images,
 			protocol.NodeMirrorResets{Git: done.Git, Artifacts: done.Artifacts, Images: asked.Images})
 	}
 }
@@ -635,7 +668,9 @@ func (a *Area) resetOption(ctx context.Context, option, volume string, generatio
 	if a.resetWarned != generation {
 		a.log.Info(fmt.Sprintf("system-runner resets its node %s: generation %d asked, %d applied", option, generation, before))
 	}
-	if notDone := a.resetVolume(ctx, volume); notDone != "" {
+	notDone := a.resetVolume(ctx, volume)
+	a.resetIs(option, generation, notDone)
+	if notDone != "" {
 		if a.resetWarned != generation {
 			a.resetWarned = generation
 			a.log.Warn(fmt.Sprintf("system-runner could not reset its node %s yet (generation %d), it tries again"+
@@ -643,6 +678,7 @@ func (a *Area) resetOption(ctx context.Context, option, volume string, generatio
 		}
 		return
 	}
+	a.resetAfter = time.Time{}
 	unrecorded := statefile.WriteAtomic(a.resetsAt, []byte(wireResets(now)), 0o644)
 	a.mu.Lock()
 	a.applied = &now
@@ -674,16 +710,11 @@ func (a *Area) resetVolume(ctx context.Context, volume string) string {
 		return "a container named " + a.container + " is not this runner's node mirror"
 	}
 	git := volume == a.stateVolume
-	if held := a.heldBy(ctx, volume); held != "" {
-		return held
-	}
+	all := []string{volume}
 	if git {
-		// Else the next mirror would be filled from it again.
-		if held := a.heldBy(ctx, a.oldVolume); held != "" {
-			return held
-		}
+		all = append(all, a.oldVolume) // else the next mirror would be filled from it again
 	}
-	if waits := a.mayStop(ctx, seen); waits != "" {
+	if waits := a.clears(ctx, seen, all...); waits != "" {
 		return waits
 	}
 	if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
@@ -711,22 +742,19 @@ func (a *Area) removeVolume(ctx context.Context, volume string) string {
 	return ""
 }
 
-func (a *Area) heldBy(ctx context.Context, volume string) string {
+// mounting is the containers that mount volume, but the mirror; why is what docker did not say.
+func (a *Area) mounting(ctx context.Context, volume string) (others []string, why string) {
 	argv, err := a.docker.Argv.PsFiltered(true, []string{"volume=" + volume}, "{{.Names}}")
 	users := a.run(ctx, argv, err)
 	if !users.OK() {
-		return "docker did not say which containers mount " + volume + ": " + users.Detail()
+		return nil, "docker did not say which containers mount " + volume + ": " + users.Detail()
 	}
-	var others []string
 	for _, line := range strings.Split(users.Stdout, "\n") {
 		if n := strings.TrimSpace(line); n != "" && n != a.container {
 			others = append(others, n)
 		}
 	}
-	if len(others) == 0 {
-		return ""
-	}
-	return volume + " is mounted by " + strings.Join(others, ", ") + "; it waits for them"
+	return others, ""
 }
 
 // unroute sends both routings back to the platform and new RELEASE leases the

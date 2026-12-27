@@ -9,6 +9,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
@@ -24,7 +25,13 @@ type commands struct {
 	busy string
 	look func() // called at each Busy
 	cuts []int  // how many docker calls there were at each Cut
-	f    *fixture
+
+	// for a reset (qits-5511)
+	never       []string
+	first       string
+	readers     []leases.Interruptible
+	interrupted int
+	f           *fixture
 }
 
 func (c *commands) Busy(context.Context) string {
@@ -42,6 +49,20 @@ func (c *commands) Cut(context.Context) {
 	defer c.mu.Unlock()
 	c.cuts = append(c.cuts, len(c.f.fake.Calls()))
 }
+
+func (c *commands) Never(context.Context, []string) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.never, nil
+}
+
+func (c *commands) Readers(context.Context, []string) (string, []leases.Interruptible, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.first, c.readers, nil
+}
+
+func (c *commands) Interrupt([]leases.Interruptible) { c.mu.Lock(); c.interrupted++; c.mu.Unlock() }
 
 func (c *commands) set(busy string) { c.mu.Lock(); c.busy = busy; c.mu.Unlock() }
 
@@ -276,34 +297,6 @@ func TestAMirrorWhoseRoutingCannotBeWithdrawnIsNotMarkedForAndHoldsForItsTimeOnl
 	f.on(bumped())
 	eq(t, f.stamp(bumped(), gateway), n.runs())
 	eq(t, 1, len(c.cuts))
-}
-
-func TestAResetWaitsForTheCommandsToo(t *testing.T) {
-	f, n, c := busy(t)
-	f.fake.Volume(stateVol, map[string]string{"qits.system.runner.mirror": "state"})
-	cfg := on()
-	for range 3 {
-		f.converge(&cfg, resets(1, 0, 0))
-		f.holds(n)
-		eq(t, protocol.NodeMirrorResets{}, f.a.Applied())
-	}
-	eq(t, 1, f.logged("resets its node git mirror"), f.logs.all())
-	eq(t, 1, f.logged("could not reset its node git mirror yet"), f.logs.all())
-	c.set("")
-	f.converge(&cfg, resets(1, 0, 0))
-	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, "", f.a.ReleaseWaits())
-}
-
-func TestAResetAtTheLimitMarksWhatRuns(t *testing.T) {
-	f, _, c := busy(t)
-	cfg := on()
-	f.converge(&cfg, resets(1, 0, 0))
-	f.goOn(nodemirror.HoldMax)
-	f.converge(&cfg, resets(1, 0, 0))
-	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, 1, len(c.cuts))
-	eq(t, "", f.a.ReleaseWaits())
 }
 
 func TestOffWaitsForTheCommandsToo(t *testing.T) {
