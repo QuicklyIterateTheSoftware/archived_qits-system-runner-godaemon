@@ -92,9 +92,15 @@ type Launcher struct {
 	// the id of the container that goes (qits-4294 second review, N1): a mark
 	// holds for that container alone, never for the one made in its place.
 	replacing map[string]string
+	// interrupted is the containers a reset of the node mirror asks to be made anew (qits-5511), as replacing.
+	interrupted map[string]string
 	// kept is the leases whose old release container runs on until the image
-	// of their new spec is here (qits-4734).
+	// of their new spec is here (qits-4734), or, true, until its steps ended.
 	kept map[string]bool
+	// runsIn is what runs in a container, "" for nothing; stepWaits is the
+	// leases whose container is kept for that (stepwait.go).
+	runsIn    func(ctx context.Context, container string) (string, error)
+	stepWaits map[string]stepWait
 
 	// marks keeps replacing across a restart (qits-4383): a container this
 	// process stopped to replace it, cut off before its removal, is not its
@@ -286,6 +292,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 			delete(l.replacing, id)
 		}
 	}
+	for id := range l.interrupted {
+		if !running[id] {
+			delete(l.interrupted, id)
+		}
+	}
 	for id := range l.applied {
 		if !running[id] {
 			delete(l.applied, id)
@@ -321,15 +332,35 @@ func (l *Launcher) Retain(running map[string]bool) {
 			delete(l.kept, id)
 		}
 	}
+	for id := range l.stepWaits {
+		if !running[id] {
+			delete(l.stepWaits, id)
+		}
+	}
 }
 
 // Kept reports whether the lease's old container still runs in the place of
-// a new one, as the new one's image is not here yet (qits-4734).
+// a new one, as the new one's image is not here yet (qits-4734) or a step
+// runs in it (qits-5526).
 func (l *Launcher) Kept(leaseID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, ok := l.kept[leaseID]
 	return ok
+}
+
+// KeptBusy is the leases of Kept whose new image is here, so that only their
+// steps keep the old container.
+func (l *Launcher) KeptBusy() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for id, busy := range l.kept {
+		if busy {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // changes tells the listings that the lease's container is made, started,
@@ -382,6 +413,48 @@ func (l *Launcher) Replacing(leaseID, containerID string) bool {
 	defer l.mu.Unlock()
 	mark, ok := l.replacing[leaseID]
 	return ok && sameContainer(mark, containerID)
+}
+
+// Interrupt asks for the lease's container containerID to be made anew: its next
+// convergence removes it, whatever runs in it, once the next one's image is
+// here. Not kept across a restart: the next runner's reset looks anew, and a
+// removal that has begun is in replacing. False when it was asked for before.
+func (l *Launcher) Interrupt(leaseID, containerID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if mark, ok := l.interrupted[leaseID]; ok && sameContainer(mark, containerID) {
+		return false
+	}
+	l.interrupted[leaseID] = containerID
+	return true
+}
+
+// Interrupted reports whether that was asked for.
+func (l *Launcher) Interrupted(leaseID, containerID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mark, ok := l.interrupted[leaseID]
+	return ok && sameContainer(mark, containerID)
+}
+
+// Spare takes back every Interrupt whose container has not begun to go.
+func (l *Launcher) Spare() {
+	l.mu.Lock()
+	clear(l.interrupted)
+	l.mu.Unlock()
+}
+
+// successorWaits is why the lease's next container cannot be made yet, its
+// image not being here; "" when it can. It asks for the image.
+func (l *Launcher) successorWaits(ctx context.Context, entry protocol.LeaseEntry) string {
+	if entry.Spec == nil || l.present(ctx, entry.Spec.Image) {
+		return ""
+	}
+	why := "its next container's image " + entry.Spec.Image + " is not on the node yet"
+	if status := l.pulls.Status(entry.Spec.Image, l.registryPull(entry.Spec.Image)); status.IsFailed() {
+		why += ": could not pull it: " + names.Brief(status.Detail)
+	}
+	return why
 }
 
 // honoursMark reports whether the lease's mark is of seen, the container
@@ -475,7 +548,9 @@ func (l *Launcher) removed(leaseID string) {
 	delete(l.unstarted, leaseID)
 	delete(l.found, leaseID)
 	delete(l.replacing, leaseID)
+	delete(l.interrupted, leaseID)
 	delete(l.kept, leaseID)
+	delete(l.stepWaits, leaseID)
 }
 
 // Converge brings the node to the entry's desired state. Never panics: a failure is the outcome's.
@@ -579,11 +654,15 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 	}
 	mounts := l.mountsOf(entry, policy, workVolume)
 	replacing := l.honoursMark(leaseID, seen, there)
+	if there && !replacing && l.Interrupted(leaseID, seen.ID) {
+		replacing = l.present(ctx, entry.Spec.Image) // else the lease would have no container until the pull works
+	}
 	// one that is being replaced or removed goes, even when the entry is its own again
 	if there && !replacing && !seen.Goes() && deref(entry.SpecHash) == seen.SpecHash &&
 		mounts == seen.Mounts && entry.Generation == seen.Generation {
 		l.mu.Lock()
 		delete(l.kept, leaseID)
+		delete(l.stepWaits, leaseID)
 		l.mu.Unlock()
 		if seen.Status != "created" {
 			l.mu.Lock()
@@ -639,7 +718,7 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		// qits-4734: the old preparer runs on, on this lease's lane alone. Its
 		// new image is asked after, and its memory set, without a turn: it
 		// takes one only around its replacement (qits-4294 second review, N6).
-		switch l.keepsPreparer(ctx, entry, func() bool {
+		switch l.keepsPreparer(ctx, entry, name, func() bool {
 			if !l.inTurn(entry, policy, workVolume) {
 				return false
 			}
@@ -700,18 +779,19 @@ const (
 // has no turn and so did nothing. Every release request of the node needs it,
 // so it goes only once the new image is here (gigabytes, minutes on a slow
 // line). A pull that fails is tried again from a later estate, as the pulls
-// say. It does not wait for the steps that run in it: qits-release drains the
-// preparers before it changes their spec (qits-5338). Never waits on the
-// pull, and holds nothing but this lease's lane.
-func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, replace func() bool) preparerFate {
+// say. Nor does it go under a step of its step daemon (keptForSteps,
+// qits-5526): that look comes last and before the turn, so a container that is
+// kept takes none. Never waits on the pull or a step, and holds nothing but
+// this lease's lane.
+func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, name string, replace func() bool) preparerFate {
 	leaseID := entry.LeaseID
 	image := entry.Spec.Image
 	l.mu.Lock()
-	had := l.kept[leaseID]
+	_, had := l.kept[leaseID]
 	l.mu.Unlock()
-	keep := func() {
+	keep := func(busy bool) {
 		l.mu.Lock()
-		l.kept[leaseID] = true
+		l.kept[leaseID] = busy
 		l.mu.Unlock()
 	}
 	status := pulls.Status{Phase: pulls.Ready}
@@ -720,21 +800,25 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 	}
 	switch {
 	case status.IsFailed():
-		keep()
+		keep(false)
 		l.log.Warn(fmt.Sprintf("system-runner keeps lease %s's old container: could not pull %s: %s", leaseID, image,
 			names.Brief(status.Detail)))
 		return preparerKept
 	case status.IsPulling():
-		keep()
+		keep(false)
 		if !had {
 			l.log.Info(fmt.Sprintf("system-runner keeps lease %s's old container until %s is pulled", leaseID, image))
 		}
 		return preparerKept
 	}
+	if l.keptForSteps(ctx, leaseID, name) {
+		keep(true)
+		return preparerKept
+	}
 	if replace() {
 		return preparerReplaced
 	}
-	keep()
+	keep(false)
 	return preparerWaits
 }
 
@@ -1199,7 +1283,8 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 		// a plain volume would stay plain: the preparer never sees it (qits-3956)
 		return l.silent(leaseID, unsure, true)
 	}
-	views = append([]docker.VolumeView(nil), views...)
+	// qits-5518: never hashed either, so no running container is replaced for it
+	views = append(policy.NodeMirrorView(l.volumes.NodeGit()), views...)
 	if gitReadOnly {
 		if entry.Adopt != nil || !bound {
 			return l.failed(leaseID, "mount policy "+string(protocol.MountGitReadOnly)+
@@ -1259,12 +1344,13 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if why := l.network.Ensure(ctx); why != "" {
 		return l.unable(leaseID, names.Brief(why), true)
 	}
-	// A RELEASE lease (qits-3372) mounts its work volume and the node's Go cache (qits-5474).
+	// A RELEASE lease (qits-3372) mounts its work volume, the node's Go cache
+	// (qits-5474) and the git routing volume read-only (qits-5518).
 	var nodeVolumes []string
 	if policy.AgentVolumes() {
 		nodeVolumes = append(nodeVolumes, l.volumes.Owned()...)
 	}
-	if policy.NodeGit {
+	if policy.NodeGit || policy.Type == protocol.SlotRelease {
 		// qits-3003: made here too, labelled, so the -v never makes it unlabelled
 		nodeVolumes = append(nodeVolumes, l.volumes.NodeGit())
 	}

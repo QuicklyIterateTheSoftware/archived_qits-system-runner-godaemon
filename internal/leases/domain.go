@@ -148,8 +148,12 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]string{}, kept: map[string]bool{},
-		waitsSince: map[string]time.Time{}}
+		found: map[string]foundContainer{}, replacing: map[string]string{}, interrupted: map[string]string{}, kept: map[string]bool{},
+		waitsSince: map[string]time.Time{}, stepWaits: map[string]stepWait{}}
+	d.launcher.runsIn = func(ctx context.Context, container string) (string, error) {
+		what, err := runsIn(ctx, env.Docker, container, d.stepLook)
+		return what.name, err
+	}
 	d.launcher.heldKey = d.holdsWorkKey
 	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
 		if d.env.Kick != nil && !d.closed.Load() {
@@ -569,8 +573,8 @@ func (d *Domain) Busy(ctx context.Context) string {
 			if err != nil {
 				return "it is not known what runs in lease " + s.LeaseID + ": " + err.Error()
 			}
-			if what != "" {
-				return what + " runs in lease " + s.LeaseID
+			if what.name != "" {
+				return what.name + " runs in lease " + s.LeaseID
 			}
 		}
 	}
@@ -620,13 +624,16 @@ func (d *Domain) tick() {
 	}
 }
 
-// RetryShrinks asks every lease whose smaller memory waits to try it again.
+// RetryShrinks asks every lease whose smaller memory or new container waits to try it again.
 func (d *Domain) RetryShrinks() {
 	var ids []runner.LeaseID
 	for _, id := range d.launcher.HeldShrinks() {
 		if d.launcher.RetryShrink(id) {
 			ids = append(ids, runner.LeaseID(id))
 		}
+	}
+	for _, id := range d.launcher.KeptBusy() {
+		ids = append(ids, runner.LeaseID(id))
 	}
 	if len(ids) > 0 && d.env.Kick != nil {
 		d.env.Kick(ids...)

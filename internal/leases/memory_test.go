@@ -410,6 +410,11 @@ func TestAReleaseLeaseLivesAndEndsWithoutADockerExec(t *testing.T) {
 			fx.node.top(c, topStep)
 			apply("2g", 2)
 			fx.d.Busy(t.Context())
+			for _, mounting := range [][]string{nil, {lease(l1)}} { // a reset of the mirror looks (qits-5511)
+				if r, err := fx.d.Readers(t.Context(), mounting, true); err != nil || len(r.Go) != 1 {
+					t.Fatal(r, err)
+				}
+			}
 			fx.node.uses(twoG)
 			apply("1g", 3) // held for the memory in use
 			fx.node.uses(0)

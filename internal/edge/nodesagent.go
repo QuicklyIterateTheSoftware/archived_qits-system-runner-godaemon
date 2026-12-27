@@ -330,6 +330,8 @@ func (a *NodesAgent) settle(ctx context.Context, offer agentOffer, stayed time.D
 func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.Duration) bool {
 	began := a.now()
 	last, down := began, 0
+	watched := stayed   // the installation's part of the proof
+	before := offer.Run // what the installation started, or an earlier round saw last
 	for a.now().Sub(began) < AgentWatch {
 		look, err := a.host.LookAgent(ctx)
 		now := a.now()
@@ -365,6 +367,9 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 				a.putBack(ctx, *offer, "the new agent ended within 90 seconds")
 				return false
 			}
+			if before == nil && run.PID != 0 {
+				before = &run
+			}
 			switch {
 			case run.PID == 0: // between two runs: the next look tells
 			case offer.Run == nil || run.PID != offer.Run.PID || run.Boot != offer.Run.Boot:
@@ -372,6 +377,8 @@ func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.D
 			default:
 				offer.Run = &run
 				if stayed += min(since, 2*AgentLookEvery); stayed >= AgentProof {
+					a.log.Info(fmt.Sprintf("system-runner's proof of nodes-agent %s took %s: before %s, after %s",
+						offer.Version, (watched + now.Sub(began)).Round(time.Second), before, run))
 					return true
 				}
 			}

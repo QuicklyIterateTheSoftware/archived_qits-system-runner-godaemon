@@ -111,7 +111,7 @@ the volume `qits-system-runner-mirror-git-<id8>`, which only names it.
   from the githost. The old volume goes once the mirror answers that its git is ready and no container mounts it; without room it does not wait
   for the answer. The
   preparer keeps it mounted until it is made anew: recreate it after the move.
-- **A reset** empties the directory. Workspaces keep what they linked.
+- **A reset** empties the directory. Workspaces keep what they linked. What it interrupts: "Resetting the node mirror".
 - **Taking a runner off a node** removes the volume and leaves the directory.
 - **After a rollback** to a runner that knows only docker's volume, the directory is out of date, and the next upgrade does
   not fill it again: reset the git mirror after that upgrade. Until the mirror is replaced then, a release may fail once.
@@ -155,7 +155,8 @@ steps and talks to qits-release itself.
   when the mirror is routed (qits-5510). The replacement of a mirror does not change them. After the mirror is switched on or
   off, a running container keeps the old ones until it is made again. This matters for the preparer, which runs for a long time.
 - **The work volume** in the preparer is the folder `/work/<work key>`. The step daemon refuses a step while it is missing.
-- **While the mirror is not routed** or is about to be replaced, only image builds wait. Other steps start.
+- **While the mirror is not routed**, or is about to be replaced or reset, image builds and steps wait. The step daemon reads
+  that from a file (see "Replacing the node mirror").
 - **Memory:** a larger limit is set at once. Before a smaller one, the runner asks the docker engine, on its socket, how much memory
   the container uses that the kernel cannot take back (`internal/leases/shrink.go`, qits-4348). It does not enter the container:
   nothing runs `docker exec` in a release container except an operator's docker op. The look is the same for every kind of lease.
@@ -167,19 +168,19 @@ steps and talks to qits-release itself.
   stays, and one warning for the node names what is missing. It comes again only after the figures had been there.
   A limit that was kept, and the first smaller one after a start of the runner, also wait until no step runs: a step may have
   started under the larger limit.
-- **A new spec:** the runner replaces the old container as soon as the new image is on the node, also under a step.
-  qits-release waits for the preparer's steps before it changes the spec.
+- **A new spec or mount:** the runner replaces the old container once the new image is on the node and no step runs in it. It
+  looks again every 15 seconds. After 30 minutes it replaces the container all the same, with a warning (qits-5526).
 - **After an update** from a runner that ran commands: a command that still runs goes on to its end, but nobody reads its
   result. Its folders `/tmp/qits-exec.<id>` and `/dev/shm/qits-exec.<id>` go with the container; nothing removes them before.
 
 ## Replacing the node mirror
 
 A release step reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy
-mirror is stopped only when no release step and no image build runs on the node (qits-5199, `internal/nodemirror/hold.go`). This holds for
-a new image or configuration, a reset, and switching the mirror off.
+mirror is stopped only when no release step and no image build runs on the node (qits-5199, `internal/nodemirror/hold.go`).
+This holds for a new image or configuration, and for switching the mirror off. A reset is not that patient, see the next section.
 
-- **The hold:** once the new image is on the node, no new build of the shared image builder starts (`REFUSED`, which
-  qits-release reads as a wait). What runs keeps the old mirror. Workspaces, agents and release
+- **The hold:** once the new image is on the node, no new release step starts, as its step daemon is told (see below), and no
+  new build of the shared image builder (`REFUSED`, which qits-release reads as a wait). What runs keeps the old mirror. Workspaces, agents and release
   containers go on. The runner looks again every 15 seconds. While the mirror is gone, no new release container is made until
   its git and artifacts are routed again (qits-5510).
 - **What counts as running:** read from outside with one `docker top` for each running release container, the preparer among
@@ -192,14 +193,58 @@ a new image or configuration, a reset, and switching the mirror off.
   - A command that a runner from before qits-5338 started, after an update.
   - A container that docker says nothing about. The host's `ps` must know `-eo pid,ppid,stat,args`; on a host whose `ps` does
     not (busybox), each running release container counts.
-- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway, with a warning.
-- **Not covered:** qits-release gives a step to the step daemon without asking the runner. So new steps start during the hold
-  too, and one that starts just after the last look is not seen. When a step fails because the mirror went, qits-release
-  reads its exit code as the step's own failure.
+  - The same look is taken right before the runner replaces a running release container, as after a changed mount: the old one
+    runs on for its steps, 30 minutes at most (`StepWaitMax`, qits-5526, `internal/leases/stepwait.go`).
+- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway, with a warning. A step that ran then and fails is
+  reported as lost by its step daemon, which reads `mirror-stopped`, and qits-release runs it again.
+- **The steps of a step daemon** start without asking the runner. So the runner writes two files to the node's git routing
+  volume, which each release container and preparer mounts read-only at `/run/qits-node-mirror` (qits-5518,
+  `internal/nodemirror/tell.go`). The step daemon of qits-release-service reads them.
+  - `release-waits`: empty, or `{"reason":"<text>","until":"<RFC 3339, UTC>"}` while no new step may start: during
+    the hold, and until the new mirror is routed. It is written before the runner looks what runs, and before the mirror is
+    stopped. `until` is the end of the hold by the clock, or 5 minutes ahead while no mirror serves. So a runner that died
+    stops no step for good.
+  - `mirror-stopped`: the time just before the mirror was last stopped (RFC 3339 with nanoseconds, UTC).
+  - A write that fails is logged and delays the replacement by its own docker calls only, each 30 seconds at most.
+  - A container that was made before the mount came runs on without it.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
 - **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
   the runner does. A restart of the runner begins it anew.
 - **To see it:** the log says when it begins, what for, and how long it took; the `nodeMirror` health check has `hold`.
+
+## Resetting the node mirror
+
+A reset of the git mirror, the artifacts cache or the image cache does not wait for releases: it interrupts them, and they
+start again by themselves (qits-5511, `internal/nodemirror/hold.go`, `internal/leases/interrupt.go`).
+
+- **Interrupted:** containers of release leases, the preparer among them, that mount the git directory or run a step. The
+  lease stays, reported `STARTING`; its container is removed and made anew after the reset. qits-release finds the steps
+  lost and runs them again. That costs each of them one of its three attempts.
+- **Never interrupted:** everything else that mounts the volume: a workspace of any kind, a release container that has exited
+  or is not in the estate, a container the runner does not know. The reset waits for its end, without a limit, and touches
+  nothing meanwhile; releases go on. It waits the same way for a running step in a release container that is not in the
+  estate, and for the image of an interrupted container's successor, so the node is never without a preparer for a pull.
+- **Ends first, for 60 minutes at most** (`ResetMax`): an image build, in its request's container, on the shared builder or as an
+  image build lease, and the push of a release image. When it is cut off, a person may have to rerun the publish phase. A build ends after an
+  hour at the latest. Releases go on meanwhile, but for the last 10 minutes.
+- **Ends first, for 10 minutes at most:** a step that stages or publishes artifacts, an image build that begins, and what docker
+  does not tell.
+- **How it knows them:** by the script in the step's command line, from the same `docker top` as above. The words it looks for
+  (`personWords`, `publishWords` in `internal/leases/steps.go`) are those of qits-release's scripts and must change with them.
+  An image build in a request's container counts whether it is for a release or only a check: its environment, which says
+  which, is not in the command line.
+- **The hold:** from the last wait on, which is at most 10 minutes before the interruption, until the reset is done, no
+  release step starts and no release container is made. So none comes between the end of the old ones and the reset.
+- **Without a running mirror** only what mounts the git directory is interrupted.
+- **A runner that is replaced in the middle:** the next one looks anew. A removal that had begun is in the state file
+  `lease-replacements`, and is finished.
+- **If the reset itself fails,** as when docker does not remove the volume, it is tried again every 15 seconds for 10 minutes
+  while the releases wait. Then they go on, and it is not tried for an hour, or until a person asks for a new one.
+- **Step daemons** are told of the hold by `release-waits`, as for a replacement. One that does not read it yet may start a step
+  in an idle container after the last look, which can fail when a cache is reset.
+- **If the containers do not go** within 11 minutes, it is the same, and the ones that have not begun to go stay.
+- **To see it:** the `nodeMirror` health check has `resetWaits`, for each of `git`, `artifacts` and `images` that is not done:
+  `generation`, `since` and `waits`, the reason. The log says each reason once.
 
 ## The update of nodes-agent
 
@@ -215,7 +260,8 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
 - **The proof (qits-5502):** the update counts only when systemd has not restarted the new agent within 90 seconds of its
   start (`NRestarts`; by its process ID where systemd does not count). The runner looks every 10 seconds, and puts the old
   program and unit back together otherwise. It tells the control service of the new build only after that, so the next node
-  waits. This needs no network. A good update takes about 100 seconds.
+  waits. This needs no network. A good update takes about 100 seconds. One log line then says how long the proof took, and
+  `MainPID` and `NRestarts` before and after it.
   - The 90 seconds begin anew when a person restarts the agent, after a boot, and when 70 seconds or more lie between two
     looks, as when a laptop slept or the runner was replaced. The next runner goes on with a proof that this one began. A
     restart in such a gap does not count; an agent with a fault is restarted again.

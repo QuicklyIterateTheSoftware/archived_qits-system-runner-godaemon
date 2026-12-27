@@ -154,7 +154,7 @@ func (a *Area) dropOldVolume(ctx context.Context, built Desired) {
 		return
 	}
 	if there {
-		if a.heldBy(ctx, a.oldVolume) != "" || a.removeVolume(ctx, a.oldVolume) != "" {
+		if held, unsaid := a.mounting(ctx, a.oldVolume); unsaid != "" || len(held) > 0 || a.removeVolume(ctx, a.oldVolume) != "" {
 			return
 		}
 		a.log.Info("system-runner removed " + a.oldVolume + ": its node mirror's repositories are in " + GitDirectory)

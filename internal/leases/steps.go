@@ -38,29 +38,49 @@ const (
 	stepLook = 8 * time.Second
 )
 
+// What a step does is told by its command line, which holds its script: these
+// are words of qits-release's scripts (qits-5511).
+var (
+	// personWords are of the scripts that build an image in the request's own
+	// container (checkout.OwnBuildScript) or push a release's
+	// (checkout.ImagePushScript). Whether a build is a release's is in the
+	// step's environment, which docker top does not show: each counts as one.
+	personWords = []string{"QITS_IMAGE_PUSH_LAYOUT", "QITS_IMAGE_BUILD_LAYOUT"}
+	// publishWords are of the tool commands that hold the publish manifest.
+	publishWords = []string{"qits-release-service publish-artifacts", "qits-release-service stage-artifacts"}
+)
+
+// running is what runs in a release container.
+type running struct {
+	// name is "" for nothing, and never holds any of a command line.
+	name string
+	// person: it builds or pushes a release image, or may; publish: it publishes.
+	person, publish bool
+}
+
 type process struct {
 	pid, parent int
 	args        []string
 }
 
 // runsIn is what runs in container and may read through the node mirror, as a
-// step; "" for nothing. One docker call, under deadline; an error is docker,
-// or its ps, not saying.
-func runsIn(ctx context.Context, d *runner.Docker, container string, deadline time.Duration) (string, error) {
+// step. One docker call, under deadline; an error is docker, or its ps, not
+// saying.
+func runsIn(ctx context.Context, d *runner.Docker, container string, deadline time.Duration) (running, error) {
 	ran := d.RunWithin(ctx, []string{d.Binary, "top", container, "-eo", topColumns}, deadline)
 	if ran.TimedOut {
-		return "", fmt.Errorf("docker did not say: %s (%w)", ran.Detail(), context.DeadlineExceeded)
+		return running{}, fmt.Errorf("docker did not say: %s (%w)", ran.Detail(), context.DeadlineExceeded)
 	}
 	if !ran.OK() {
-		return "", errors.New("docker did not say: " + ran.Detail())
+		return running{}, errors.New("docker did not say: " + ran.Detail())
 	}
 	if ran.StdoutTruncated {
-		return "", errors.New("docker top said too much")
+		return running{}, errors.New("docker top said too much")
 	}
 	seen, ok := processes(ran.Stdout)
 	if !ok {
 		// never the text: a command line may hold a secret
-		return "", errors.New("docker top's answer is not understood")
+		return running{}, errors.New("docker top's answer is not understood")
 	}
 	return stepOf(seen), nil
 }
@@ -92,11 +112,20 @@ func processes(out string) ([]process, bool) {
 }
 
 // stepOf is runsIn for the processes seen.
-func stepOf(seen []process) string {
+func stepOf(seen []process) (r running) {
+	is := func(name string, p process) {
+		if r.name == "" {
+			r.name = name
+		}
+		line := strings.Join(p.args, " ")
+		says := func(word string) bool { return strings.Contains(line, word) }
+		r.person = r.person || slices.ContainsFunc(personWords, says)
+		r.publish = r.publish || slices.ContainsFunc(publishWords, says)
+	}
 	var daemons []int
 	for _, p := range seen {
 		if slices.Contains(p.args, olderMark) {
-			return "a command of an older runner"
+			is("a command of an older runner", p)
 		}
 		if strings.Join(p.args, " ") == stepDaemon {
 			daemons = append(daemons, p.pid)
@@ -105,17 +134,17 @@ func stepOf(seen []process) string {
 	for _, p := range seen {
 		if len(daemons) > 0 {
 			if slices.Contains(daemons, p.parent) {
-				return "a step"
+				is("a step", p)
 			}
 			continue
 		}
 		// Without a daemon nobody tells a step from what one left behind: its
 		// steps outlive it, and the container's first process may be the step.
 		if !initial(p.args) && strings.Join(p.args, " ") != hold {
-			return "a process without a step daemon"
+			is("a process without a step daemon", p)
 		}
 	}
-	return ""
+	return r
 }
 
 // initial is docker's own first process, whose arguments are the container's command.

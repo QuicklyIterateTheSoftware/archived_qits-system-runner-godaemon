@@ -156,6 +156,35 @@ func TestAChangedAgentIsInstalled(t *testing.T) {
 	eq(t, 1, n.loads)
 }
 
+func TestAProofThatHeldIsLogged(t *testing.T) {
+	const proof = "system-runner's proof of nodes-agent 2 took "
+	n := newAgentNode(t)
+	n.run = agentRun{PID: 41, Boot: "b1"}
+	n.round()
+	n.round()
+	eq(t, 1, strings.Count(n.log.String(), proof), n.log.String())
+	check(t, strings.Contains(n.log.String(), proof+"1m31s: before MainPID 42, NRestarts 0, after MainPID 42, NRestarts 0"), n.log.String())
+
+	// a person restarts it in the middle: the proof takes longer, and is of another process
+	n = newAgentNode(t)
+	n.run = agentRun{PID: 41, Boot: "b1"}
+	looks := 0
+	n.paused = func(n *agentNode) {
+		if looks++; looks == 3 {
+			n.started()
+		}
+	}
+	n.round()
+	check(t, strings.Contains(n.log.String(), "before MainPID 42, NRestarts 0, after MainPID 43, NRestarts 0"), n.log.String())
+
+	// one that did not hold is told as put back, and not as proven
+	n = newAgentNode(t)
+	n.paused = func(n *agentNode) { n.restarts() }
+	n.round()
+	eq(t, 0, strings.Count(n.log.String(), proof), n.log.String())
+	eq(t, "MainPID 7, NRestarts not known", agentRun{PID: 7, Restarts: -1}.String())
+}
+
 func TestTheAgentIsLeftAlone(t *testing.T) {
 	for _, why := range []string{"absent", "stopped"} {
 		n := newAgentNode(t)

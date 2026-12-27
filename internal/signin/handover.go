@@ -126,6 +126,9 @@ const (
 	MissingExit = 3
 	// ChangedExit is the write mode's exit when the file is no longer the one ExpectEnv names.
 	ChangedExit = 4
+
+	// noFile is the ExpectEnv of a write that only goes where there is no file.
+	noFile = "none"
 )
 
 // CredentialScript: read prints the file's SHA-256 on a line of its own, then
@@ -134,8 +137,6 @@ const (
 // when $QITS_CLAUDE_CREDENTIAL_SHA256 is set, only while the file still has
 // that SHA-256 (checked right before the rename), else exit ChangedExit.
 // noFile, given as the expected SHA-256, writes only where there is no file.
-const noFile = "none"
-
 var CredentialScript = strings.Join([]string{
 	`set -u`,
 	`dir="${CLAUDE_CONFIG_DIR:?CLAUDE_CONFIG_DIR is not set}"`,

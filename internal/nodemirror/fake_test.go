@@ -232,6 +232,8 @@ type fixture struct {
 	helper   string
 	mu       sync.Mutex
 	seq      int
+	// tick is how much each look at the clock moves it: docker's calls take time.
+	tick time.Duration
 	// clock is the area's Now while set; kicked the leases it kicked; askAgain its Options.AskAgain.
 	clock  time.Time
 	kicked []runner.LeaseID
@@ -293,6 +295,7 @@ func (f *fixture) now() time.Time {
 	if f.clock.IsZero() {
 		return time.Now()
 	}
+	f.clock = f.clock.Add(f.tick)
 	return f.clock
 }
 

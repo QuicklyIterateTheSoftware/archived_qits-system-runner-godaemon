@@ -9,6 +9,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
@@ -23,6 +24,13 @@ type readers struct {
 	mu   sync.Mutex
 	busy string
 	look func() // called at each Busy
+
+	// for a reset (qits-5511)
+	never       []string
+	reading     leases.Reading
+	asked       []bool // was a mirror said to run
+	interrupted int
+	spared      int
 }
 
 func (c *readers) Busy(context.Context) string {
@@ -34,6 +42,23 @@ func (c *readers) Busy(context.Context) string {
 	}
 	return busy
 }
+
+func (c *readers) Never(context.Context, []string) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.never, nil
+}
+
+func (c *readers) Readers(_ context.Context, _ []string, mirror bool) (leases.Reading, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked = append(c.asked, mirror)
+	return c.reading, nil
+}
+
+func (c *readers) Spare() { c.mu.Lock(); c.spared++; c.mu.Unlock() }
+
+func (c *readers) Interrupt([]leases.Interruptible) { c.mu.Lock(); c.interrupted++; c.mu.Unlock() }
 
 func (c *readers) set(busy string) { c.mu.Lock(); c.busy = busy; c.mu.Unlock() }
 
@@ -51,7 +76,7 @@ func busy(t *testing.T) (*fixture, *node, *readers) {
 	f, n := running(t)
 	n.refuse("")
 	f.mu.Lock()
-	f.clock = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	f.clock, f.tick = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC), time.Millisecond
 	f.mu.Unlock()
 	c := &readers{busy: stepRuns}
 	f.a.UseReaders(c)
@@ -158,7 +183,8 @@ func TestAWantedImageThatChangesBackEndsTheHold(t *testing.T) {
 
 	f.on(on())
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 	eq(t, 1, f.logged("no longer wait for the end of its node mirror"), f.logs.all())
 
 	// and a later replacement has its whole time
@@ -178,7 +204,8 @@ func TestAWantedImageThatIsNotHereHoldsNothing(t *testing.T) {
 	f.on(third)
 	f.ended(1)
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 }
 
 func TestARestartedRunnerHoldsAnew(t *testing.T) {
@@ -242,7 +269,8 @@ func TestAPanicLeavesNoHoldOn(t *testing.T) {
 
 	f.on(bumped())
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 }
 
 func TestAMirrorWhoseRoutingCannotBeWithdrawnHoldsForItsTimeOnly(t *testing.T) {
@@ -263,33 +291,6 @@ func TestAMirrorWhoseRoutingCannotBeWithdrawnHoldsForItsTimeOnly(t *testing.T) {
 	broken = false
 	f.on(bumped())
 	eq(t, f.stamp(bumped(), gateway), n.runs())
-}
-
-func TestAResetWaitsForTheStepsToo(t *testing.T) {
-	f, n, c := busy(t)
-	f.fake.Volume(stateVol, map[string]string{"qits.system.runner.mirror": "state"})
-	cfg := on()
-	for range 3 {
-		f.converge(&cfg, resets(1, 0, 0))
-		f.holds(n)
-		eq(t, protocol.NodeMirrorResets{}, f.a.Applied())
-	}
-	eq(t, 1, f.logged("resets its node git mirror"), f.logs.all())
-	eq(t, 1, f.logged("could not reset its node git mirror yet"), f.logs.all())
-	c.set("")
-	f.converge(&cfg, resets(1, 0, 0))
-	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, "", f.a.ReleaseWaits())
-}
-
-func TestAResetAtTheLimitGoesOn(t *testing.T) {
-	f, _, _ := busy(t)
-	cfg := on()
-	f.converge(&cfg, resets(1, 0, 0))
-	f.goOn(nodemirror.HoldMax)
-	f.converge(&cfg, resets(1, 0, 0))
-	eq(t, *resets(1, 0, 0), f.a.Applied())
-	eq(t, "", f.a.ReleaseWaits())
 }
 
 func TestOffWaitsForTheStepsToo(t *testing.T) {

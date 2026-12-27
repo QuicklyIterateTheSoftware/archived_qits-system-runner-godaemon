@@ -127,6 +127,8 @@ func TestABuildJoinsTheSharedBuilderUntilItsEnd(t *testing.T) {
 	b.begins(step, protocol.StatusOK, builderAt, "")
 	eq(t, true, b.joined())
 	eq(t, sharedByStep, b.busy())
+	b.node.image(b.entry.Spec.Image)
+	eq(t, sharedByStep, b.reads().Person) // a reset of the mirror waits for it (qits-5511)
 	b.begins("step-2-1", protocol.StatusOK, builderAt, "")
 	b.ends(step)
 	eq(t, true, b.joined())

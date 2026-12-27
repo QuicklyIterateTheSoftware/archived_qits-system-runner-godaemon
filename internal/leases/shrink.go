@@ -127,8 +127,8 @@ func (s *shrinks) step(ctx context.Context, leaseID, container string) *ShrinkWa
 	switch {
 	case err != nil:
 		return &ShrinkWait{Why: "what runs in it could not be read: " + err.Error()}
-	case what != "":
-		return &ShrinkWait{Why: what + " runs in it and may have started under a larger limit", ByWork: true}
+	case what.name != "":
+		return &ShrinkWait{Why: what.name + " runs in it and may have started under a larger limit", ByWork: true}
 	}
 	return nil
 }

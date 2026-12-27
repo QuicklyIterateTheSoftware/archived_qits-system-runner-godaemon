@@ -29,7 +29,7 @@ const (
 	older     = "a command of an older runner"
 )
 
-func topOf(t *testing.T, answer docker.Separated) (string, error) {
+func topOf(t *testing.T, answer docker.Separated) (running, error) {
 	t.Helper()
 	d := runner.NewFakeDocker("docker", time.Second, func(_ context.Context, argv []string, deadline time.Duration) docker.Separated {
 		eq(t, []string{"docker", "top", "c1", "-eo", "pid,ppid,stat,args"}, argv)
@@ -63,7 +63,7 @@ func TestWhatRunsInAContainerIsToldByItsProcesses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			eq(t, c.want, got)
+			eq(t, running{name: c.want}, got)
 		})
 	}
 }
@@ -81,9 +81,37 @@ func TestATopThatDoesNotSayIsAnErrorWithoutACommandLine(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := topOf(t, a)
-			if err == nil || got != "" || strings.Contains(err.Error(), "hush") {
+			if err == nil || got != (running{}) || strings.Contains(err.Error(), "hush") {
 				t.Fatal(got, err)
 			}
+		})
+	}
+}
+
+// qits-5511: what a reset waits for is told by the step's script, which docker
+// top prints on one line; the words are those of qits-release.
+func TestAStepsScriptTellsWhetherItPublishes(t *testing.T) {
+	const push = "layout=${QITS_IMAGE_PUSH_LAYOUT:?}"
+	for name, c := range map[string]struct {
+		top  string
+		want running
+	}{
+		"an image push":        {waiting + "120 111 Ss /usr/bin/bash -c set -euo pipefail " + push + " want=x\n", running{name: "a step", person: true}},
+		"an image build":       {waiting + "120 111 Ss /bin/sh -c rm -rf -- \"$root/$QITS_IMAGE_BUILD_LAYOUT\" || true\n", running{name: "a step", person: true}},
+		"a publish":            {waiting + "120 111 Ssl qits-release-service publish-artifacts\n", running{name: "a step", publish: true}},
+		"a stage":              {waiting + "120 111 Ss bash -c exec qits-release-service stage-artifacts\n", running{name: "a step", publish: true}},
+		"a check":              {waiting + "120 111 Ssl qits-release-service check-outputs\n", running{name: "a step"}},
+		"the second of two":    {waiting + aStep + "130 111 Ss bash -c " + push + "\n", running{name: "a step", person: true}},
+		"what a push left":     {waiting + "130 100 S bash -c " + push + "\n", running{}},
+		"an older runner's":    {waiting + "130 100 Ss sh -c d=$1 qits-exec-run /tmp/qits-exec.e1 /work  bash -c " + push + "\n", running{name: older, person: true}},
+		"without a daemon too": {topTitles + first + heldOpen + "120 100 Ss bash -c " + push + "\n", running{name: noDaemons, person: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := topOf(t, docker.Separated{Stdout: c.top})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eq(t, c.want, got)
 		})
 	}
 }

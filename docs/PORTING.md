@@ -16,9 +16,11 @@
 > docker engine's one-shot stats (`internal/runner/enginestats.go`) instead of
 > the container's cgroup by `docker exec`, runs no `sync` in it, no longer
 > knows a command's cancel, start limit or end and asks `docker top` whether a
-> step runs, a preparer of a changed spec is replaced once its new image
-> is here (qits-release drains it first), and the node mirror's hold marks
-> nothing at its limit. What runs in a release container is told by `docker top`
+> step runs. The wait before a release container is replaced (qits-5526) and
+> a reset of the node mirror (qits-5511) ask `docker top` alone too; the reset
+> tells an image push, an image build and a publish by the step's script. The
+> node mirror's hold marks nothing at its limit: the step daemons read
+> `mirror-stopped` (qits-5518). What runs in a release container is told by `docker top`
 > (`internal/leases/steps.go`). Where this record names those parts it
 > describes the runner before qits-5338.
 
@@ -396,6 +398,7 @@ dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
 Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
 Diverges from the Java (qits-5510): `GitWaits` waits for the artifacts too, for every lease that gets the mirror's addresses in its environment (RELEASE, preparer, image builds), as they are fixed when the container is made. The end of a pass wakes a lease once nothing it needs is missing.
 Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release step and no image build runs, or after 10 minutes (qits-5199, qits-5338, `hold.go`; README, "Replacing the node mirror").
+Diverges from the Java (qits-5518): the routing volume has two more files, `release-waits` and `mirror-stopped` (`tell.go`), which release containers read at `/run/qits-node-mirror`.
 
 ### facts — `internal/facts`
 
@@ -540,6 +543,9 @@ also log `could not converge lease`, since the lease does not fail. Tests:
 `preparer_test.go` (the three new `EstateReconcileTest` cases, plus the
 unread clock resetting), `execs_test.go`
 `TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer`.
+Diverges from the Java (qits-5526): right before a release container goes,
+`stepwait.go` looks for steps of its step daemon (`runsIn`, `steps.go`). While one runs, or docker does not say, the old container is kept,
+`StepWaitMax` (30 min) at most, then replaced with a WARN. Tests: `stepwait_test.go`.
 
 **LeaseExecs** (`c0f4c07`, `9ae2c66`, `08547f6`): `watches(pid)` -> implement
 `Watches(pid int) bool` on the `Leases` value (`wiring.ExecWatchers`), true

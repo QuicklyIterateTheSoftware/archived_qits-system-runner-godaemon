@@ -53,7 +53,14 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 		}
 	}
 	if hold, ok := data["hold"].(map[string]any); ok {
-		detail += fmt.Sprintf(", to be stopped since %s, no image build starts while %s", hold["since"], hold["waits"])
+		detail += fmt.Sprintf(", to be stopped since %s, no release step and no image build starts while %s", hold["since"], hold["waits"])
+	}
+	if waits, ok := data["resetWaits"].(map[string]any); ok {
+		for _, option := range []string{"git", "artifacts", "images"} {
+			if w, ok := waits[option].(map[string]any); ok {
+				detail += fmt.Sprintf(", the reset of its %s is not done since %s: %s", option, w["since"], w["waits"])
+			}
+		}
 	}
 	return runner.CheckResult{OK: true, Detail: detail, Data: data}
 }
@@ -63,8 +70,9 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 // {git, artifacts}: the last probe of each part, reached, unreachable or
 // unknown (timed out). routing is mirror, githost, unreachable, unwritten, or
 // unknown (timed out) while the last git probe timed out and the file names
-// no mirror. While image builds wait for the mirror's end there is hold
-// {since, waits}: since when, and what for.
+// no mirror. While release steps and image builds wait for the mirror's end there is hold
+// {since, waits}: since when, and what for. A reset that is asked for and not
+// done is in resetWaits, by git, artifacts and images: {generation, since, waits}.
 func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]any {
 	seen := a.Mirror(ctx)
 	wanted := off()
@@ -123,8 +131,19 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	}
 	data["probe"] = map[string]any{"git": nilIfEmpty(a.gitReach.last), "artifacts": nilIfEmpty(a.artifactsReach.last)}
 	data["resets"] = map[string]any{"git": applied.Git, "artifacts": applied.Artifacts, "images": applied.Images}
+	if len(a.resetWaits) > 0 {
+		waits := map[string]any{}
+		for option, w := range a.resetWaits {
+			waits[resetNames[option]] = map[string]any{"generation": w.generation, "since": w.since.UTC().Format(time.RFC3339), "waits": w.why}
+		}
+		data["resetWaits"] = waits
+	}
 	if a.holdingLocked() {
-		data["hold"] = map[string]any{"since": a.hold.since.UTC().Format(time.RFC3339), "waits": a.hold.waits}
+		since, waits := a.hold.since, a.hold.waits
+		if !a.within(since) {
+			since, waits = a.hold.reset, a.hold.resetWaits
+		}
+		data["hold"] = map[string]any{"since": since.UTC().Format(time.RFC3339), "waits": waits}
 	}
 	return data
 }

@@ -118,19 +118,34 @@ func (d *Domain) endBuild(ctx context.Context, r protocol.SharedImageBuild) {
 // imageBuilds is a begun build that has not ended, or one being begun, as Busy
 // says it; "" when there is none. A build whose container went is none.
 func (d *Domain) imageBuilds(ctx context.Context) string {
-	k := d.sharedBuilds()
-	if k == nil {
-		return ""
-	}
 	if d.beginning.Load() > 0 {
 		return "an image build begins"
+	}
+	if running := d.sharedBuildsNow(ctx); len(running) > 0 {
+		return running[0].String()
+	}
+	return ""
+}
+
+// sharedBuild is an image build begun by a frame.
+type sharedBuild struct{ leaseID, buildID string }
+
+func (b sharedBuild) String() string {
+	return "image build " + b.buildID + " of lease " + b.leaseID + " runs"
+}
+
+// sharedBuildsNow is the begun builds that have not ended.
+func (d *Domain) sharedBuildsNow(ctx context.Context) (running []sharedBuild) {
+	k := d.sharedBuilds()
+	if k == nil {
+		return nil
 	}
 	// One of an older runner's commands is not asked for: the command itself
 	// counts while it runs (steps.go), and nobody ends the build. It ends with
 	// its container (buildplane.Keeper.settle).
 	for _, key := range k.Building(ctx, func(key string) bool { return strings.Contains(key, builds) }) {
 		leaseID, buildID, _ := strings.Cut(key, builds)
-		return "image build " + buildID + " of lease " + leaseID + " runs"
+		running = append(running, sharedBuild{leaseID, buildID})
 	}
-	return ""
+	return running
 }
