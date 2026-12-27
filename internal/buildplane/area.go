@@ -101,7 +101,7 @@ func (a *Area) OnAck(_ context.Context, ack protocol.Ack) {
 }
 
 // Recache is the current plane with the node cache the mirror names now,
-// after each mirror convergence; the same plane when it did not change.
+// in each mirror convergence, before it routes; the same plane when it did not change.
 func (a *Area) Recache() {
 	a.mu.Lock()
 	defer a.mu.Unlock()

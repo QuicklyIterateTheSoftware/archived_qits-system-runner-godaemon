@@ -147,7 +147,8 @@ a new image or configuration, a reset, and switching the mirror off.
 
 - **The hold:** once the new image is on the node, no new release command starts (`REFUSED`, which qits-release reads as a
   wait), and no new build of the shared image builder. What runs keeps the old mirror. Workspaces, agents and release
-  containers go on. The runner looks again every 15 seconds.
+  containers go on. The runner looks again every 15 seconds. While the mirror is gone, no new release container is made until
+  its git and artifacts are routed again (qits-5510).
 - **What counts as running:** read in the release containers, the preparer among them, so it is right after a restart of the
   runner too. A command that is starting, a running image build lease, and a container that docker says nothing about count.
 - **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a

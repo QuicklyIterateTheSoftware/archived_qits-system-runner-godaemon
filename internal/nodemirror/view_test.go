@@ -398,3 +398,265 @@ func TestTestDsNoIsAnExit1InTimeWithNothingOnStderr(t *testing.T) {
 	truth(t, !nodemirror.Absent(runner.DockerResult{ExitCode: 126}))
 	truth(t, !nodemirror.Absent(runner.DockerResult{}))
 }
+
+// --- qits-5510: the artifacts are waited for too -------------------------------------------------
+
+// waiter is a lease that gets the mirror's addresses in its environment.
+type waiter struct {
+	what   string
+	policy *slots.Policy
+	entry  protocol.LeaseEntry
+}
+
+// objectsWaiters see the mirror's git objects too; addressWaiters only read through it.
+func objectsWaiters() []waiter {
+	return []waiter{{"release", slots.Release, request(repo)}, {"preparer", slots.Preparer, preparer()}}
+}
+
+func addressWaiters() []waiter {
+	build := protocol.LeaseEntry{LeaseID: "l3", SlotType: protocol.SlotImageBuild}
+	fromGit := build
+	fromGit.LeaseID, fromGit.Repository = "l4", repo
+	return []waiter{{"no repository", slots.Release, request(nil)}, {"image build", slots.ImageBuild, build},
+		{"image build from git", slots.ImageBuildGit, fromGit}}
+}
+
+func allWaiters() []waiter { return append(objectsWaiters(), addressWaiters()...) }
+
+// waitsAre asks GitWaits for each; part is in every answer, "" for no wait.
+func (f *fixture) waitsAre(part string, ws []waiter, msg ...any) {
+	f.t.Helper()
+	for _, w := range ws {
+		why := f.a.GitWaits(w.policy, w.entry)
+		truth(f.t, (why == "") == (part == "") && strings.Contains(why, part), append([]any{w.what, ": ", why, " "}, msg...)...)
+	}
+}
+
+func (f *fixture) kicksAre(want int, msg ...any) {
+	f.t.Helper()
+	f.mu.Lock()
+	got := f.kickedAll
+	f.mu.Unlock()
+	eq(f.t, want, got, msg...)
+}
+
+// restarted is a runner that just restarted beside a healthy mirror of m; the paths in unready answer 503.
+func restarted(t *testing.T, m protocol.NodeMirror, unready ...string) *fixture {
+	t.Helper()
+	f := newView(t)
+	f.mirrorIs(f.stamp(m, gateway), "running", "healthy")
+	f.on(m)
+	f.a = f.area()
+	for _, path := range unready {
+		f.probe.answer(path, answered503)
+	}
+	f.mu.Lock()
+	f.kickedAll = 0
+	f.mu.Unlock()
+	f.fake.Reset()
+	return f
+}
+
+func (f *fixture) ready(path string) { f.probe.answer(path, nodemirror.ProbeAnswer{OK: true}) }
+
+const (
+	noGit       = "does not serve its git yet"
+	noArtifacts = "does not serve its artifacts yet"
+	neither     = "does not serve its git and artifacts yet"
+)
+
+func TestAfterARestartNoContainerIsMadeWhileGitIsRoutedAndTheArtifactsAreNot(t *testing.T) {
+	for _, w := range allWaiters() {
+		t.Run(w.what, func(t *testing.T) {
+			f := restarted(t, both(), readyArtifacts)
+			f.on(both())
+			eq(t, nodemirror.NodeGitURL(gateway), f.a.LeaseGit())
+			for range 2 * nodemirror.AskAttempts {
+				f.waitsAre(noArtifacts, []waiter{w})
+			}
+			eq(t, 0, len(f.fake.CallsOf("exec")), "a lease that waits spends no attempt at docker")
+			f.on(both())
+			f.kicksAre(0, "the artifacts are still missing")
+
+			f.ready(readyArtifacts)
+			f.on(both())
+			f.kicksAre(1)
+			f.waitsAre("", []waiter{w})
+			truth(t, f.a.Artifacts(w.policy.NodeArtifacts)["QITS_NPM_PROXY_URL"] != "")
+			f.on(both())
+			f.kicksAre(1, "kicked once")
+		})
+	}
+}
+
+func TestEachLeaseIsKickedOnceItsOwnLastPartIsRouted(t *testing.T) {
+	t.Run("artifacts first", func(t *testing.T) {
+		f := restarted(t, both(), readyGit, readyArtifacts)
+		f.on(both())
+		f.waitsAre(neither, objectsWaiters())
+		f.waitsAre(noArtifacts, addressWaiters())
+		f.ready(readyArtifacts)
+		f.on(both())
+		f.kicksAre(1, "those that need no git")
+		f.waitsAre("", addressWaiters())
+		f.on(both())
+		f.kicksAre(1, "git is still missing")
+		f.ready(readyGit)
+		f.on(both())
+		f.kicksAre(2, "the others, though none asked since")
+		f.waitsAre("", allWaiters())
+	})
+	t.Run("git first", func(t *testing.T) {
+		f := restarted(t, both(), readyGit, readyArtifacts)
+		f.on(both())
+		f.waitsAre(neither, objectsWaiters())
+		f.waitsAre(noArtifacts, addressWaiters())
+		f.ready(readyGit)
+		f.on(both())
+		f.kicksAre(0, "all need the artifacts")
+		f.ready(readyArtifacts)
+		f.on(both())
+		f.kicksAre(1)
+		f.waitsAre("", allWaiters())
+	})
+	t.Run("both in one pass", func(t *testing.T) {
+		f := restarted(t, both(), readyGit, readyArtifacts)
+		f.on(both())
+		f.waitsAre(neither, objectsWaiters())
+		f.ready(readyGit)
+		f.ready(readyArtifacts)
+		f.on(both())
+		f.kicksAre(1)
+	})
+	t.Run("git off", func(t *testing.T) {
+		f := restarted(t, artifactsOnly(), readyArtifacts)
+		f.on(artifactsOnly())
+		f.waitsAre(noArtifacts, allWaiters())
+		f.ready(readyArtifacts)
+		f.on(artifactsOnly())
+		f.kicksAre(1)
+		f.waitsAre("", allWaiters())
+	})
+	t.Run("the artifacts are switched off", func(t *testing.T) {
+		f := restarted(t, both(), readyArtifacts)
+		f.on(both())
+		f.waitsAre(noArtifacts, allWaiters())
+		f.mirrorIs(f.stamp(on(), gateway), "running", "healthy")
+		f.on(on())
+		f.kicksAre(1)
+		f.waitsAre("", allWaiters())
+	})
+}
+
+// A lease that asks while the pass routes: before the part is there, and after the last look at it.
+func TestALeaseThatBeginsToWaitDuringAPassIsKickedAtItsEnd(t *testing.T) {
+	f := restarted(t, both())
+	asked := 0
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		if contains(args, nodemirror.ArtifactsArg0) {
+			asked++
+			f.waitsAre(noArtifacts, allWaiters())
+		}
+		return fakedocker.Answer{}, false
+	})
+	f.on(both())
+	eq(t, 1, asked)
+	f.kicksAre(1)
+	f.waitsAre("", allWaiters())
+}
+
+// The mirror goes while docker is asked what the lease sees of it.
+func TestALeaseWaitsForAMirrorThatWentWhileDockerWasAsked(t *testing.T) {
+	f := restarted(t, both())
+	f.on(both())
+	went := false
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		if fakedocker.Key(args) == "exec" && !went {
+			went = true
+			f.mirrorIs(f.stamp(both(), gateway), "running", "unhealthy")
+			f.on(both())
+		}
+		return fakedocker.Answer{}, false
+	})
+	f.waitsAre(neither, objectsWaiters()[:1])
+	truth(t, went)
+	f.mirrorIs(f.stamp(both(), gateway), "running", "healthy")
+	f.on(both())
+	f.kicksAre(1)
+	f.waitsAre("", objectsWaiters())
+}
+
+func TestALeaseWaitsOnlyForThePartsThatAreOnAndThatItReads(t *testing.T) {
+	workspace := []waiter{{"workspace", slots.Workspace, protocol.LeaseEntry{LeaseID: "l5", SlotType: protocol.SlotWorkspace}}}
+	refusedOne := both()
+	refusedOne.ClientSecret = nil
+
+	f := newView(t) // git alone is on, and not routed
+	f.waitsAre(noGit, objectsWaiters())
+	f.waitsAre("", addressWaiters(), "the artifacts are off")
+	for what, m := range map[string]*protocol.NodeMirror{"off": ptr(off()), "refused": &refusedOne, "no mirror": nil} {
+		f.viewConfig(m)
+		f.waitsAre("", allWaiters(), what)
+	}
+	f.viewConfig(ptr(both()))
+	f.waitsAre(neither, objectsWaiters())
+	f.waitsAre("", workspace)
+
+	f.a = f.area()
+	f.waitsAre("", append(allWaiters(), workspace...), "no Ack yet")
+
+	f = restarted(t, both(), readyGit)
+	f.on(both())
+	f.waitsAre(noGit, objectsWaiters())
+	f.waitsAre("", append(addressWaiters(), workspace...))
+}
+
+func TestOnADockerOlderThan26AReleaseLeaseWaitsForTheArtifactsAlone(t *testing.T) {
+	f := restarted(t, both(), readyGit, readyArtifacts)
+	f.fake.Answer("version", 0, "25.0.3\n", "")
+	f.on(both())
+	f.waitsAre(noArtifacts, objectsWaiters()[:1])
+	f.ready(readyArtifacts)
+	f.on(both())
+	f.kicksAre(1)
+	f.waitsAre("", objectsWaiters()[:1])
+}
+
+// During a hold the old mirror is routed on: a release container waits for its artifacts, an image build for the end too.
+func TestAReleaseLeaseThatWaitsForTheArtifactsDoesNotWaitForAHold(t *testing.T) {
+	f, n, c := busy(t)
+	n.mu.Lock()
+	n.stamp = f.stamp(both(), gateway)
+	n.mu.Unlock()
+	next := both()
+	next.Image = p(newImg)
+	f.probe.answer(readyArtifacts, answered503)
+	f.on(next)
+	release, build := addressWaiters()[:1], addressWaiters()[1:]
+	f.waitsAre(noArtifacts, release)
+	f.waitsAre(nodemirror.HoldWaits, build)
+
+	f.ready(readyArtifacts)
+	f.on(next)
+	f.kicksAre(1, "the release lease")
+	f.waitsAre("", release)
+	f.waitsAre(nodemirror.HoldWaits, build)
+	f.on(next)
+	f.kicksAre(1, "the hold goes on")
+	c.set("")
+	f.on(next)
+	f.kicksAre(2, "the image builds")
+	f.waitsAre("", build)
+}
+
+// What route lets go reads registry tables that have the image cache already.
+func TestTheBuildPlaneKnowsTheImageCacheBeforeAnythingIsRouted(t *testing.T) {
+	f := newView(t)
+	m := gitAndImages()
+	f.mirrorIs(f.stamp3(m, gateway, buildGW), "running", "healthy")
+	var seen []string
+	f.plane.recached = func() { seen = append(seen, f.a.ImageCacheGateway(&m)+" "+f.a.LeaseGit()) }
+	f.on(m)
+	eq(t, []string{buildGW + " "}, seen)
+	eq(t, nodemirror.NodeGitURL(gateway), f.a.LeaseGit())
+}

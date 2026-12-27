@@ -161,6 +161,8 @@ type fakePlane struct {
 	mu      sync.Mutex
 	ensures int
 	answer  string
+	// recached is called at each Recache, when set.
+	recached func()
 }
 
 func (f *fakePlane) BuildNetwork() string { return buildNet }
@@ -170,7 +172,11 @@ func (f *fakePlane) EnsureNetwork(context.Context) string {
 	f.ensures++
 	return f.answer
 }
-func (f *fakePlane) Recache() {}
+func (f *fakePlane) Recache() {
+	if f.recached != nil {
+		f.recached()
+	}
+}
 
 // fakeRegistry is the runner's registry pull: the images it was asked for and its answer.
 type fakeRegistry struct {

@@ -669,10 +669,11 @@ func withDeadline(d time.Duration) option {
 
 // plane is the suite's build plane: up, its image on the node.
 type plane struct {
-	mu        sync.Mutex
-	up        string
-	present   bool
-	connected []string
+	mu         sync.Mutex
+	up         string
+	present    bool
+	connected  []string
+	registries string // under mu
 }
 
 func (p *plane) LeaseNetwork() (string, string) {
@@ -682,7 +683,7 @@ func (p *plane) BuilderImage() string                     { return "moby/buildki
 func (p *plane) BuilderImagePresent(context.Context) bool { return p.present }
 func (p *plane) PullBuilderImage(context.Context) string  { return "" }
 func (p *plane) EnsureBuilder(context.Context) string     { return p.up }
-func (p *plane) RegistryToml() string                     { return "" }
+func (p *plane) RegistryToml() string                     { p.mu.Lock(); defer p.mu.Unlock(); return p.registries }
 func (p *plane) ConnectBuilder(_ context.Context, c string) string {
 	p.mu.Lock()
 	p.connected = append(p.connected, c)

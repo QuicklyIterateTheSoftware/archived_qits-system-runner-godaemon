@@ -275,7 +275,7 @@ func (l *Launcher) WorkVolumeOf(entry protocol.LeaseEntry) (string, error) {
 	return l.volumes.Work(deref(entry.WorkVolume))
 }
 
-// MirrorWaited reports whether a create waited for the node mirror's git
+// MirrorWaited reports whether a create waited for the node mirror
 // since the last ask, which clears it (qits-4030).
 func (l *Launcher) MirrorWaited() bool {
 	l.mu.Lock()
@@ -1257,7 +1257,6 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	}
 	// qits-3959: a request lease that builds its images itself, with user namespaces of its own
 	var nested *docker.UserNamespaces
-	registries := ""
 	if policy.ImageBuilder(&spec) {
 		uid, _ := strconv.Atoi(deref(spec.User))
 		ns, err := l.userns.Get(uid)
@@ -1265,11 +1264,8 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			return l.failed(leaseID, "its image builder cannot be given user namespaces: "+err.Error())
 		}
 		nested = &ns
-		if l.deps.BuildPlane != nil {
-			registries = l.deps.BuildPlane.RegistryToml()
-		}
 	}
-	// qits-4030: never made while the mirror's git is on but not routed
+	// qits-4030, qits-5510: never made while a part of the mirror it is given at its create is on but not routed
 	var gitEnv map[string]string
 	var views []docker.VolumeView
 	if l.deps.Mirror != nil {
@@ -1297,6 +1293,11 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	var artifacts map[string]string
 	if l.deps.Mirror != nil {
 		artifacts = l.deps.Mirror.Artifacts(policy.NodeArtifacts)
+	}
+	registries := ""
+	if nested != nil && l.deps.BuildPlane != nil {
+		// after the wait: the mirror's image cache is in them by then (qits-5510)
+		registries = l.deps.BuildPlane.RegistryToml()
 	}
 	var kvm *slots.KVMDevice
 	if len(spec.Requires) > 0 && l.deps.KVM != nil {

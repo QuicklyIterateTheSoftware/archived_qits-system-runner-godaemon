@@ -197,7 +197,7 @@ type reach struct {
 func (r *reach) forget() { r.reachedFor, r.unreachable, r.last = "", false, "" }
 
 // Plane is what the mirror takes of the build plane: its network, made the
-// builder's way, and the replan after each convergence. buildplane.Area.
+// builder's way, and the replan before each routing. buildplane.Area.
 type Plane interface {
 	BuildNetwork() string
 	EnsureNetwork(ctx context.Context) string
@@ -279,8 +279,9 @@ type Area struct {
 	// timed out, which docker may still run and which may write over a newer content.
 	writeAgain      map[string]int
 	timedOutHelpers map[string]bool
-	waited          bool
-	engine          *int
+	// waited is what the leases not made yet wait for, until each is there (qits-5510).
+	waited map[needs]bool
+	engine *int
 	// asked is what docker answered a lease not made yet, by lease id (qits-4677).
 	asked    map[string]*asking
 	commands Commands
@@ -314,7 +315,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 	a := &Area{env: env, log: log, docker: env.Docker, targetID: id, network: network, plane: o.Plane,
 		registry: o.Registry, helper: o.HelperImage, probe: o.Probe, helpers: o.Helpers,
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
-		askAgain: o.AskAgain, asked: map[string]*asking{}, leaseArtifacts: map[string]string{},
+		askAgain: o.AskAgain, asked: map[string]*asking{}, waited: map[needs]bool{}, leaseArtifacts: map[string]string{},
 		writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
 		copyWithin: o.CopyWithin, gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
@@ -509,14 +510,17 @@ func (a *Area) convergeLocked(ctx context.Context) {
 	}
 	guard("reset its node mirror", func() { a.reset(ctx, resets) })
 	guard("reconcile its node mirror", func() { a.reconcile(ctx, cfg) })
+	a.plane.Recache() // before route: a lease it lets go reads the builder's tables (qits-5510)
 	guard("write its node's routing", func() { a.route(ctx, cfg) })
 	guard("end its node mirror's hold", a.endHold)
-	a.plane.Recache()
-	// qits-4030: a release container that waited for the mirror's git is made now
+	// qits-4030, qits-5510: a lease that waited is made now, once nothing it needs is missing
 	a.mu.Lock()
-	kick := a.waited && a.gitWaitsLocked(a.config) == "" && !a.holdingLocked()
-	if kick {
-		a.waited = false
+	kick := false
+	for n := range a.waited {
+		if a.waitsLocked(n) == "" {
+			delete(a.waited, n)
+			kick = true
+		}
 	}
 	a.mu.Unlock()
 	if kick && a.env.Kick != nil {

@@ -446,6 +446,15 @@ func (a *Area) gitWaitsLocked(cfg *protocol.NodeMirror) string {
 	return "the node mirror does not serve its git yet; a release container that reads its objects is made once it does"
 }
 
+// artifactsWaitsLocked is why a lease that gets the mirror's addresses in its
+// environment is not made now (qits-5510); "" while the artifacts are routed, off or refused.
+func (a *Area) artifactsWaitsLocked(cfg *protocol.NodeMirror) string {
+	if cfg == nil || !cfg.Artifacts || Refusal(*cfg) != "" || len(a.leaseArtifacts) > 0 {
+		return ""
+	}
+	return "the node mirror does not serve its artifacts yet; a container that reads them through it is made once it does"
+}
+
 // ImageCacheGateway is the build network's gateway the image part binds for
 // cfg while images is on, cfg runs and the last convergence read it; ""
 // otherwise. The build plane's ImageCache (qits-3005).

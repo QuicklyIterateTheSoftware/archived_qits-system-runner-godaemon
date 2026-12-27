@@ -26,6 +26,10 @@ import (
 // real no is never asked again, and no answer outlives the create that got it:
 // a mirror reset may remove the repository. Java: NodeGitObjectsView, which
 // takes no answer as no.
+//
+// qits-5510: the addresses in a container's environment are decided at its
+// create too, so GitWaits also waits for the artifacts, for every lease that
+// gets them there, with or without git objects.
 
 // SubpathEngine is the first docker Engine whose --mount takes volume-subpath.
 const SubpathEngine = runner.SubpathEngine
@@ -58,9 +62,46 @@ type asking struct {
 	seen        *sight
 }
 
+// needs is what a lease waits for at its create beside the artifacts, which
+// every one that waits needs: git routed, the hold over.
+type needs struct{ git, hold bool }
+
+// waitsLocked is why a lease of n is not made now; "" when nothing it needs is
+// missing. GitWaits decides by it and the end of a pass wakes by it (qits-5510).
+func (a *Area) waitsLocked(n needs) string {
+	if n.hold && a.holdingLocked() {
+		return HoldWaits
+	}
+	artifacts, git := a.artifactsWaitsLocked(a.config), ""
+	if n.git {
+		git = a.gitWaitsLocked(a.config)
+	}
+	switch {
+	case git == "":
+		return artifacts
+	case artifacts == "":
+		return git
+	}
+	return "the node mirror does not serve its git and artifacts yet; a container that reads both through it is made once it does"
+}
+
+// waits is waitsLocked, and has the end of a pass wake the lease. Both under
+// one lock: a part routed in between would be missed.
+func (a *Area) waits(n needs) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	why := a.waitsLocked(n)
+	if why != "" {
+		a.waited[n] = true
+	}
+	return why
+}
+
 // GitWaits is the leases port: why a lease of entry under policy is not made
-// now, as it would see the mirror's objects and git is on but not routed
-// (qits-4030), or docker did not answer what it sees yet (qits-4677). Java:
+// now: it gets the mirror's addresses in its environment and the artifacts are
+// on but not routed (qits-5510), it would see the mirror's objects and git is
+// on but not routed (qits-4030), it builds images during a hold (qits-5199),
+// or docker did not answer what it sees yet (qits-4677). Java:
 // NodeGitObjectsView.waits.
 func (a *Area) GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) (why string) {
 	defer func() {
@@ -68,38 +109,26 @@ func (a *Area) GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) (why st
 			why = ""
 		}
 	}()
-	if policy == nil {
-		return ""
-	}
-	if policy.Type == protocol.SlotImageBuild {
-		// the shared builder pulls through the mirror (qits-5199)
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if a.holdingLocked() {
-			a.waited = true
-			return HoldWaits
-		}
+	if policy == nil || !policy.NodeArtifacts.InEnvironment() {
 		return ""
 	}
 	kind := policy.NodeGitObjects()
-	if kind == slots.NodeGitNone || (kind == slots.NodeGitRepository && entry.Repository == nil) {
-		return ""
+	n := needs{
+		git:  kind == slots.NodeGitWhole || (kind == slots.NodeGitRepository && entry.Repository != nil),
+		hold: policy.Type == protocol.SlotImageBuild, // the shared builder pulls through the mirror (qits-5199)
 	}
-	if why = a.GitWaitsFor(a.current()); why != "" {
-		if kind == slots.NodeGitRepository {
-			if major := a.Engine(context.Background()); major != nil && *major < SubpathEngine {
-				return ""
-			}
+	if n.git && kind == slots.NodeGitRepository && a.GitWaitsFor(a.current()) != "" {
+		if major := a.Engine(context.Background()); major != nil && *major < SubpathEngine {
+			n.git = false
 		}
-	} else {
-		why = a.ask(policy, entry)
 	}
-	if why != "" {
-		a.mu.Lock()
-		a.waited = true
-		a.mu.Unlock()
+	if why = a.waits(n); why != "" || !n.git {
+		return why
 	}
-	return why
+	if why = a.ask(policy, entry); why != "" {
+		return why
+	}
+	return a.waits(n) // the mirror may have gone while docker was asked
 }
 
 // ask is one attempt for entry: "" once docker answered, or the attempts are
@@ -126,6 +155,7 @@ func (a *Area) ask(policy *slots.Policy, entry protocol.LeaseEntry) string {
 		return ""
 	}
 	q.seen = nil
+	a.waited[needs{git: true}] = true
 	if a.askAgain > 0 && a.env.Kick != nil {
 		id := runner.LeaseID(entry.LeaseID)
 		time.AfterFunc(a.askAgain, func() {
