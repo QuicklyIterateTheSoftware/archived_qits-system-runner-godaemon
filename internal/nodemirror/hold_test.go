@@ -84,7 +84,7 @@ func busy(t *testing.T) (*fixture, *node, *commands) {
 	f, n := running(t)
 	n.refuse("")
 	f.mu.Lock()
-	f.clock = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	f.clock, f.tick = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC), time.Millisecond
 	f.mu.Unlock()
 	c := &commands{busy: e1Runs, f: f}
 	f.a.UseCommands(c)

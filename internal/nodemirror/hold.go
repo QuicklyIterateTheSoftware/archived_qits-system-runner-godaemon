@@ -44,7 +44,7 @@ const (
 	// ResetMax is how long the build or push of a release image may keep a
 	// reset. qits-release ends a build after an hour at the latest.
 	ResetMax = time.Hour
-	// ResetPause is how long a reset that failed interrupts nothing: else it
+	// ResetPause is how long a reset that failed is not tried again: else it
 	// would end the releases again and again.
 	ResetPause = time.Hour
 )
@@ -182,9 +182,38 @@ type resetTry struct {
 	since time.Time
 	// interrupted: releases were, and it is not done.
 	interrupted bool
-	// until is when it may interrupt again after it failed; why is the reason, or the last answer.
+	// until is when it is tried again after it failed; why is the reason, or the last answer.
 	until time.Time
 	why   string
+	// again is until when one that failed is tried again all the same. After that nothing is touched before until.
+	again time.Time
+	// said is the reasons it was logged with.
+	said map[string]bool
+}
+
+// paused is why the reset is not even tried now; "" when it is.
+func (a *Area) paused(t *resetTry) string {
+	if now := a.env.Clock(); !now.Before(t.until) || now.Before(t.again) {
+		return ""
+	}
+	return t.pause()
+}
+
+func (t *resetTry) pause() string {
+	return t.why + "; it is not tried again before " + t.until.UTC().Format(time.RFC3339)
+}
+
+// news reports whether why was not logged yet. Two tries of one cause differ in a helper's name.
+func (t *resetTry) news(why string) bool {
+	cause := anyID.ReplaceAllString(why, "")
+	if t.said[cause] {
+		return false
+	}
+	if t.said == nil {
+		t.said = map[string]bool{}
+	}
+	t.said[cause] = true
+	return true
 }
 
 // try is the volume's; a person's new reset begins anew.
@@ -197,20 +226,21 @@ func (a *Area) try(volume string, generation int64) *resetTry {
 	return t
 }
 
-// pauses has a reset that failed interrupt no release for ResetPause.
+// pauses has a reset that failed touch nothing for ResetPause.
 func (a *Area) pauses(t *resetTry, why string) {
-	*t = resetTry{generation: t.generation, until: a.env.Clock().Add(ResetPause), why: why}
+	*t = resetTry{generation: t.generation, until: a.env.Clock().Add(ResetPause), why: why, said: t.said}
 }
 
 // resetFailed is a reset that did not get done although nothing was in its
-// way any more. While the hold is on nobody is back, and it is tried again;
-// later it is tried only while nobody is there, and holds nobody back.
+// way any more. It is tried again for the rest of HoldMax, a hold that is on
+// stays on; then not before the pause is over: each try stops the mirror.
 func (a *Area) resetFailed(t *resetTry, why string) {
-	held, first := a.resetHeld(), t.until.IsZero()
-	if !a.env.Clock().Before(t.until) {
+	now := a.env.Clock()
+	if !now.Before(t.until) {
 		a.pauses(t, why)
+		t.again = now.Add(HoldMax - a.resetHeld())
 	}
-	a.hold.resetAsked = held < HoldMax && (first || held > 0)
+	a.hold.resetAsked = now.Before(t.again)
 }
 
 // resetHeld is how long the reset's hold is on, 0 when it is not.
@@ -272,11 +302,15 @@ func (a *Area) clears(ctx context.Context, seen Seen, t *resetTry, volumes ...st
 		}
 		now := a.env.Clock()
 		if len(reads.Blocked) > 0 {
-			t.since = time.Time{}
+			// Once releases were interrupted it may be one look of docker's that failed.
+			a.hold.resetAsked = t.interrupted && a.resetHeld() < HoldMax
+			if !t.interrupted {
+				t.since = time.Time{}
+			}
 			return "it waits, without interrupting it, for " + strings.Join(reads.Blocked, ", ")
 		}
 		if now.Before(t.until) && len(reads.Go) > 0 {
-			return t.why + "; it interrupts no release again before " + t.until.UTC().Format(time.RFC3339)
+			return t.pause()
 		}
 		if t.since.IsZero() {
 			t.since = now
@@ -296,7 +330,7 @@ func (a *Area) clears(ctx context.Context, seen Seen, t *resetTry, volumes ...st
 	switch {
 	case held >= HoldMax && (wantsPerson || held >= HoldMax+HoldGrace && len(reads.Go) > 0):
 		a.pauses(t, "the releases' containers did not go within "+minutes(held))
-		return t.why + "; it interrupts no release again before " + t.until.UTC().Format(time.RFC3339)
+		return t.pause()
 	case wantsPerson:
 		why = a.waitsForPerson(reads)
 	case reads.First != "" && held < HoldMax:

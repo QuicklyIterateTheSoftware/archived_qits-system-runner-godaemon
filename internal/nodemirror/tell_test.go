@@ -81,6 +81,7 @@ func TestTheStepsAreToldToWaitBeforeItIsLookedWhatRuns(t *testing.T) {
 
 func TestAnIdleNodesStepsAreToldBeforeTheMirrorIsStoppedAndAreFreeOnceTheNewOneIsRouted(t *testing.T) {
 	f, _, c := busy(t)
+	f.tick = 0 // it reads exact times
 	c.set("")
 
 	f.on(bumped())
@@ -96,6 +97,7 @@ func TestAnIdleNodesStepsAreToldBeforeTheMirrorIsStoppedAndAreFreeOnceTheNewOneI
 
 func TestTheStepsWaitUntilTheNewMirrorIsRoutedAndALongWaitIsToldAnew(t *testing.T) {
 	f, _, c := busy(t)
+	f.tick = 0 // it reads exact times
 	c.set("")
 	f.probe.answer(ready, refused)
 
@@ -145,6 +147,7 @@ func TestAPassWithNothingToTellStartsNoHelperAndTheFirstOneClearsWhatADeadRunner
 // The hold has a minute left then, and the new mirror may take longer.
 func TestAtTheLimitTheStepsAreToldToWaitForTheNewMirrorToo(t *testing.T) {
 	f, _, _ := busy(t)
+	f.tick = 0 // it reads exact times
 	f.on(bumped())
 	f.goOn(nodemirror.HoldMax)
 

@@ -209,12 +209,12 @@ start again by themselves (qits-5511, `internal/nodemirror/hold.go`, `internal/l
 - **A runner that is replaced in the middle:** the next one looks anew. A removal that had begun is in the state file
   `lease-replacements`, and is finished.
 - **If the reset itself fails,** as when docker does not remove the volume, it is tried again every 15 seconds for 10 minutes
-  while the releases wait. Then they go on, and the reset interrupts none for an hour, or until a person asks for a new one.
+  while the releases wait. Then they go on, and it is not tried for an hour, or until a person asks for a new one.
 - **Step daemons** are told of the hold by `release-waits`, as for a replacement. One that does not read it yet may start a step
   in an idle container after the last look, which can fail when a cache is reset.
 - **If the containers do not go** within 11 minutes, it is the same, and the ones that have not begun to go stay.
 - **To see it:** the `nodeMirror` health check has `resetWaits`, for each of `git`, `artifacts` and `images` that is not done:
-  `generation`, `since` and `waits`, the reason. The log says it once.
+  `generation`, `since` and `waits`, the reason. The log says each reason once.
 
 ## The update of nodes-agent
 

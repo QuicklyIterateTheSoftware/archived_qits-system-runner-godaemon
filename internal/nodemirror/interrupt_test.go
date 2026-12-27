@@ -200,7 +200,7 @@ func TestAResetThatFailsAfterTheReleasesWentInterruptsThemOnce(t *testing.T) {
 			eq(t, 1, c.interrupted)
 			truth(t, remade, "the releases go on")
 			eq(t, protocol.NodeMirrorResets{}, f.a.Applied())
-			truth(t, strings.Contains(f.waitsFor("git"), "it interrupts no release again before"), f.waitsFor("git"))
+			truth(t, strings.Contains(f.waitsFor("git"), "it is not tried again before"), f.waitsFor("git"))
 
 			// a person asks once more, and docker works again
 			broken = false
@@ -212,6 +212,75 @@ func TestAResetThatFailsAfterTheReleasesWentInterruptsThemOnce(t *testing.T) {
 			eq(t, *resets(2, 0, 0), f.a.Applied())
 		})
 	}
+}
+
+// A reset that never works, on a node where nobody is in its way: one hold and
+// ten minutes of tries for each pause, not a hold and a stopped mirror each pass.
+func TestAResetThatKeepsFailingHoldsAnIdleNodeForTenMinutesOnly(t *testing.T) {
+	for option, volume := range map[string]string{"git": stateVol, "artifacts": artsVol} {
+		f, _, c := busy(t)
+		f.tick = 20 * time.Millisecond
+		broken, tries := true, 0
+		f.failsAt(&broken, func(a []string) bool {
+			hit := fakedocker.Key(a) == "volume-rm" && a[len(a)-1] == volume
+			if hit {
+				tries++
+			}
+			return hit
+		})
+		c.reads("")
+		asked := map[string]*protocol.NodeMirrorResets{"git": resets(1, 0, 0), "artifacts": resets(0, 1, 0)}[option]
+		cfg, held, stops := on(), 0, 0
+		for pass := range 4 * 55 { // minutes, the pause is an hour
+			f.converge(&cfg, asked)
+			if f.a.ReleaseWaits() != "" || releaseWaits(f) != "" {
+				held++
+			}
+			if pass == 4*11 {
+				stops = len(f.fake.CallsOf("stop"))
+			}
+			f.goOn(15 * time.Second)
+		}
+		truth(t, held > 30 && held <= 41, option, "held after passes", held)
+		truth(t, tries > 30 && tries <= 41, option, "tries", tries)
+		eq(t, stops, len(f.fake.CallsOf("stop")), "the mirror runs on in the pause")
+		eq(t, 2, f.logged("could not reset its node"), "the failure, and the pause")
+		f.goOn(nodemirror.ResetPause)
+		broken = false
+		f.converge(&cfg, asked)
+		eq(t, *asked, f.a.Applied())
+	}
+}
+
+// After an interruption one look that docker did not answer looks like an image that is not here.
+func TestOneFailedLookAfterTheInterruptionCostsNoPause(t *testing.T) {
+	f, _, c := busy(t)
+	c.reads("", thePreparer)
+	f.asksReset()
+	c.mu.Lock()
+	c.reading = leases.Reading{Blocked: []string{"x, as its next container's image is not on the node yet"}}
+	c.mu.Unlock()
+	f.goOn(15 * time.Second)
+	f.asksReset()
+	eq(t, nodemirror.ResetWaits, releaseWaits(f))
+	eq(t, 0, c.spared)
+	c.reads("")
+	f.goOn(15 * time.Second)
+	f.asksReset()
+	eq(t, *resets(1, 0, 0), f.a.Applied())
+}
+
+func TestEachNewReasonOfAResetIsLoggedOnce(t *testing.T) {
+	f, _, c := busy(t)
+	for range 3 {
+		c.never = []string{"workspace lease l9 in ws9"}
+		f.asksReset()
+		c.never = []string{"container somebodys"}
+		f.asksReset()
+	}
+	eq(t, 1, f.logged("yet (generation 1), it tries again at the next look: it waits for the end of workspace lease l9"))
+	eq(t, 1, f.logged("yet (generation 1), it tries again at the next look: it waits for the end of container somebodys"))
+	eq(t, 1, f.logged("resets its node git mirror"))
 }
 
 func TestAFailureThatPassesIsTriedAgainBeforeTheReleasesAreBack(t *testing.T) {
@@ -293,7 +362,7 @@ func TestAResetThatDoesNotGetDoneInterruptsAgainOnlyAfterAnHour(t *testing.T) {
 	eq(t, "", releaseWaits(f))
 	eq(t, f.stamp(on(), gateway), n.runs())
 	eq(t, 0, len(f.fake.CallsOf("stop")))
-	truth(t, strings.Contains(f.waitsFor("git"), "interrupts no release again before 2026-12-24T19:11:00Z"), f.waitsFor("git"))
+	truth(t, strings.Contains(f.waitsFor("git"), "is not tried again before 2026-12-24T19:11:00Z"), f.waitsFor("git"))
 	f.goOn(nodemirror.ResetPause)
 	f.asksReset()
 	eq(t, 2, c.interrupted)

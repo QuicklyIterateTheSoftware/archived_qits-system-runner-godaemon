@@ -299,7 +299,6 @@ type Area struct {
 	// converge-only state
 	refused       *protocol.NodeMirror
 	foreignWarned bool
-	resetWarned   int64
 	tries         map[string]*resetTry // the resets that are not done, by volume
 	oldGone       bool                 // oldVolume is known to be gone
 	copyFailed    bool                 // the copy of oldVolume took too long once
@@ -674,14 +673,14 @@ func (a *Area) reset(ctx context.Context, asked protocol.NodeMirrorResets) {
 
 func (a *Area) resetOption(ctx context.Context, option, volume string, generation, before int64,
 	now protocol.NodeMirrorResets) {
-	if a.resetWarned != generation {
+	t := a.try(volume, generation)
+	if len(t.said) == 0 {
 		a.log.Info(fmt.Sprintf("system-runner resets its node %s: generation %d asked, %d applied", option, generation, before))
 	}
-	notDone := a.resetVolume(ctx, volume, generation)
+	notDone := a.resetVolume(ctx, volume, t)
 	a.resetIs(option, generation, notDone)
 	if notDone != "" {
-		if a.resetWarned != generation {
-			a.resetWarned = generation
+		if t.news(notDone) {
 			a.log.Warn(fmt.Sprintf("system-runner could not reset its node %s yet (generation %d), it tries again"+
 				" at the next look: %s", option, generation, notDone))
 		}
@@ -709,7 +708,10 @@ func (a *Area) forgetReachesLocked() {
 	a.leaseGit = ""
 }
 
-func (a *Area) resetVolume(ctx context.Context, volume string, generation int64) string {
+func (a *Area) resetVolume(ctx context.Context, volume string, t *resetTry) string {
+	if paused := a.paused(t); paused != "" {
+		return paused
+	}
 	seen := a.Mirror(ctx)
 	if seen.Presence == buildplane.Unknown {
 		a.hold.resetAsked = true // nothing is known to have changed
@@ -722,7 +724,6 @@ func (a *Area) resetVolume(ctx context.Context, volume string, generation int64)
 	if volume == a.stateVolume {
 		all = append(all, a.oldVolume) // else the next mirror would be filled from it again
 	}
-	t := a.try(volume, generation)
 	if waits := a.clears(ctx, seen, t, all...); waits != "" {
 		if t.until.IsZero() {
 			t.why = waits
