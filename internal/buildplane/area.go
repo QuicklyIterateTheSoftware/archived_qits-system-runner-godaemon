@@ -2,6 +2,7 @@ package buildplane
 
 import (
 	"context"
+	"runtime"
 	"sync"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
@@ -52,7 +53,7 @@ var _ BuildPlane = (*Area)(nil)
 // nil (no --dns: the edge's BuilderResolvers in production, see ResolversOf).
 func New(env runner.Env, resolvers func(ctx context.Context) []string) (*Area, error) {
 	base, err := NewPlane(env.Settings.RunnerID, env.Docker, env.Logger(area), env.Runner.Buildkit,
-		env.Settings.Slots, resolvers)
+		steps(env.Settings.Slots), resolvers)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +62,12 @@ func New(env runner.Env, resolvers func(ctx context.Context) []string) (*Area, e
 		env.Runner.PullReserve.Bytes, env.Clock, env.Logger(area))
 	return a, nil
 }
+
+// steps is how many build steps the builder runs at once, over all its builds
+// (qits-5447): the slots, and at least one for each CPU. A release node reports
+// one slot, which would run its builds one step at a time. The builder's memory
+// cap holds either way, and BUILDKIT_MAX_PARALLELISM still wins.
+func steps(slots int) int { return max(slots, runtime.NumCPU()) }
 
 // ResolversOf is v's BuilderResolvers when it has them, else nil.
 func ResolversOf(v any) func(ctx context.Context) []string {
@@ -87,7 +94,7 @@ func (a *Area) OnAck(_ context.Context, ack protocol.Ack) {
 	defer a.mu.Unlock()
 	a.ack = ack
 	if ack.Slots > 0 {
-		a.planSlots = ack.Slots
+		a.planSlots = steps(ack.Slots)
 	}
 	a.plane = a.base.WithRegistryMirrors(ack.RegistryMirrors).WithSlots(a.planSlots).
 		WithReleaseMemory(ack.BuilderMemory).WithNodeCache(a.cacheLocked(ack.NodeMirror))
