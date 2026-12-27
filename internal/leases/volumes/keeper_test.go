@@ -104,6 +104,17 @@ func TestAKeeperThatStoppedIsMadeAgain(t *testing.T) {
 }
 
 func TestAKeeperOfAnotherImageIsReplacedButNeverWhileItPurges(t *testing.T) {
+	for _, purge := range []string{
+		`/bin/sh -c rm -rf -- "/work/$1"? sh ` + keyOf(9), // of a runner from before qits-5456
+		"mv -- /work/" + keyOf(9) + " /work/.purged/" + keyOf(9) + ".0a1b2c",
+		"rm -rf -- /work/.purged/" + keyOf(9) + ".0a1b2c",
+	} {
+		keeperNotReplacedDuring(t, purge)
+	}
+}
+
+func keeperNotReplacedDuring(t *testing.T, purge string) {
+	t.Helper()
 	fx := newFixture(t)
 	fx.node()
 	ctx := context.Background()
@@ -113,7 +124,7 @@ func TestAKeeperOfAnotherImageIsReplacedButNeverWhileItPurges(t *testing.T) {
 	}
 	next := "registry.example/qits/qits-system-runner:2026.1223.1"
 	fx.setImage(next)
-	fx.f.Processes(keeper, "/bin/sh -c "+Keep, `/bin/sh -c rm -rf -- "/work/$1"? sh `+keyOf(9))
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, purge)
 	why := fx.w.Ensure(ctx, fx.d.Driver, keyOf(2), deadline)
 	if !strings.Contains(why, "still purges the release work directory "+keyOf(9)) || !runner.DockerUnsettled(why) {
 		t.Fatal(why)
@@ -179,12 +190,13 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 	cmdline := func(argv ...string) string {
 		return strings.NewReplacer("\x00", " ", "\n", " ").Replace(strings.Join(argv, "\x00"))
 	}
-	k := "rel-qrels-rr-1"
+	key := "rel-qrels-rr-1"
+	k := key + ".0a1b2c"
 	rm := regexp.MustCompile(KillPattern(Remove, k))
 	for _, own := range []string{
 		cmdline("/bin/sh", "-c", Remove, "sh", k),
 		cmdline("/bin/sh", "-c", Remove, "sh", k) + " ",
-		cmdline("rm", "-rf", "--", "/work/"+k),
+		cmdline("rm", "-rf", "--", "/work/.purged/"+k),
 	} {
 		if !rm.MatchString(own) {
 			t.Fatalf("%q", own)
@@ -193,7 +205,9 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 	for _, other := range []string{
 		cmdline("/bin/sh", "-c", Remove, "sh", k+"0"),
 		cmdline("/bin/sh", "-c", Remove, "sh", "x"+k),
-		cmdline("rm", "-rf", "--", "/work/"+k+"/git"),
+		cmdline("rm", "-rf", "--", "/work/.purged/"+k+"/git"),
+		cmdline("rm", "-rf", "--", "/work/"+key),
+		cmdline("/bin/sh", "-c", Move, "sh", key, key+".ffffff"),
 		cmdline("/bin/sh", "-c", Keep),
 		cmdline("pkill", "-KILL", "-f", "--", KillPattern(Remove, k)),
 	} {
@@ -201,6 +215,24 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 			t.Fatalf("%q", other)
 		}
 	}
+	mv := regexp.MustCompile(KillPattern(Move, key, k))
+	for own, want := range map[string]bool{
+		cmdline("/bin/sh", "-c", Move, "sh", key, k):                     true,
+		cmdline("mv", "--", "/work/"+key, "/work/.purged/"+k):            true,
+		cmdline("/bin/sh", "-c", Remove, "sh", k):                        false,
+		cmdline("mv", "--", "/work/"+key+"0", "/work/.purged/"+k):        false,
+		cmdline("/bin/sh", "-c", Move, "sh", key, key+".ffffff"):         false,
+		cmdline("pkill", "-KILL", "-f", "--", KillPattern(Move, key, k)): false,
+	} {
+		if mv.MatchString(own) != want {
+			t.Fatalf("%q", own)
+		}
+	}
+	if list := regexp.MustCompile(KillPattern(List)); !list.MatchString(cmdline("/bin/sh", "-c", List, "sh")) ||
+		list.MatchString(cmdline("/bin/sh", "-c", Keep)) || list.MatchString(cmdline("/bin/sh", "-c", Remove, "sh", k)) {
+		t.Fatal(KillPattern(List))
+	}
+	k = key // the mkdir's
 	git := regexp.MustCompile(KillPattern(Mkdir, k, "git"))
 	if !git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k, "git")) || git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k)) {
 		t.Fatal(KillPattern(Mkdir, k, "git"))
@@ -211,7 +243,7 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 	}
 	mkdir := regexp.MustCompile(KillPattern(Mkdir, k))
 	if !mkdir.MatchString(questioned("/bin/sh", "-c", Mkdir, "sh", k)) || !git.MatchString(questioned("/bin/sh", "-c", Mkdir, "sh", k, "git")) ||
-		!rm.MatchString(questioned("/bin/sh", "-c", Remove, "sh", k)) {
+		!rm.MatchString(questioned("/bin/sh", "-c", Remove, "sh", k+".0a1b2c")) {
 		t.Fatal("a '?' for the newline")
 	}
 	// the git mkdir is another exec; any shell of the key is the one at work, its lock serialises them
@@ -221,7 +253,17 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 }
 
 func TestAPurgeIsReadOffTheKeepersProcesses(t *testing.T) {
+	q := func(script string) string { return strings.ReplaceAll(script, "\n", "?") }
 	for line, want := range map[string]string{
+		// qits-5456: a move is at its key, a deletion at its entry, which is no key
+		"/bin/sh -c " + q(Move) + " sh rel-f-rr-6 rel-f-rr-6.0a1b2c": "rel-f-rr-6",
+		"/bin/sh -c " + Move + " sh rel-f-rr-6 rel-f-rr-6.0a1b2c":    "rel-f-rr-6",
+		"mv -- /work/rel-g-rr-7 /work/.purged/rel-g-rr-7.0a1b2c":     "rel-g-rr-7",
+		"/bin/sh -c " + q(Remove) + " sh rel-h-rr-8.0a1b2c":          "rel-h-rr-8.0a1b2c",
+		"rm -rf -- /work/.purged/rel-h-rr-8.0a1b2c":                  "rel-h-rr-8.0a1b2c",
+		"/bin/sh -c " + q(Mkdir) + " sh rel-i-rr-9 git":              "",
+		"/bin/sh -c " + q(List) + " sh":                              "",
+		// a runner from before qits-5456, in place
 		`/bin/sh -c rm -rf -- "/work/$1"? sh rel-a-rr-1`: "rel-a-rr-1",
 		`/bin/sh -c rm -rf -- "/work/$1"  sh rel-e-rr-5`: "rel-e-rr-5",
 		"ps -o pid,args":             "",

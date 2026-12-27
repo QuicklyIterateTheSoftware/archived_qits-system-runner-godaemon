@@ -1,6 +1,7 @@
 package housekeeping
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"testing"
@@ -10,10 +11,10 @@ import (
 
 type guarded struct {
 	workVolumes
-	gmu     sync.Mutex
-	held    []string
-	said    []string
-	removed []string
+	gmu   sync.Mutex
+	held  []string
+	said  []string
+	stays []string
 }
 
 func (g *guarded) StillPurged(volume string) bool {
@@ -22,10 +23,11 @@ func (g *guarded) StillPurged(volume string) bool {
 	return !slices.Contains(g.held, volume)
 }
 
-func (g *guarded) ReleaseWorkPurging(key string) {
+func (g *guarded) ReleaseWorkPurging(_ context.Context, _, key string) bool {
 	g.gmu.Lock()
+	defer g.gmu.Unlock()
 	g.said = append(g.said, "purging "+key)
-	g.gmu.Unlock()
+	return !slices.Contains(g.stays, key)
 }
 
 func (g *guarded) ReleaseWorkKept(key string) {
@@ -36,14 +38,15 @@ func (g *guarded) ReleaseWorkKept(key string) {
 
 // qits-4383: a request's volume is told before docker is asked; docker's
 // clear refusal keeps it, its silence does not; a volume the newest estate
-// holds again is not removed.
+// holds again is not removed. One whose directory could not be moved away is
+// not removed either, and does not hold back the next (qits-5456).
 func TestAPurgeTellsTheReleaseWorkAndSkipsAVolumeHeldAgain(t *testing.T) {
-	g := &guarded{held: []string{"qits-system-runner-work-ws-2-r1"}}
+	g := &guarded{held: []string{"qits-system-runner-work-ws-2-r1"}, stays: []string{"rel-6"}}
 	f := newAreaFixture(nil, Options{WorkVolumes: g})
 	f.fake.answer("docker volume rm", "")
 	f.fake.answerWith("docker volume rm qits-system-runner-work-rel-8-r1", 1, "", "Error response from daemon: remove qits-system-runner-work-rel-8-r1: volume is in use")
 	f.fake.timeout("docker volume rm qits-system-runner-work-rel-7-r1")
-	e := protocol.Estate{Purges: []string{"qits-system-runner-work-ws-2-r1", "qits-system-runner-work-rel-9-r1",
+	e := protocol.Estate{Purges: []string{"qits-system-runner-work-ws-2-r1", "qits-system-runner-work-rel-6-r1", "qits-system-runner-work-rel-9-r1",
 		"qits-system-runner-work-rel-8-r1", "qits-system-runner-work-rel-7-r1"}}
 	equal(t, true, f.area.Purge(ctx, e) == nil)
 	equalSlices(t, []string{
@@ -51,7 +54,7 @@ func TestAPurgeTellsTheReleaseWorkAndSkipsAVolumeHeldAgain(t *testing.T) {
 		"docker volume rm qits-system-runner-work-rel-8-r1",
 		"docker volume rm qits-system-runner-work-rel-7-r1",
 	}, f.fake.lines())
-	equalSlices(t, []string{"purging rel-9", "purging rel-8", "kept rel-8", "purging rel-7"}, g.said)
+	equalSlices(t, []string{"purging rel-6", "purging rel-9", "purging rel-8", "kept rel-8", "purging rel-7"}, g.said)
 	equalSlices(t, []string{"rel-9"}, g.released)
 }
 

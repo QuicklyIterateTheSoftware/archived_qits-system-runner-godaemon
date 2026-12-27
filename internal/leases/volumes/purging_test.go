@@ -7,10 +7,11 @@ import (
 	"testing"
 )
 
-func (fx *fixture) removes() int {
+// ran is how often script ran in the keeper.
+func (fx *fixture) ran(script string) int {
 	n := 0
 	for _, r := range fx.execs() {
-		if slices.Contains(r, Remove) {
+		if slices.Contains(r, script) {
 			n++
 		}
 	}
@@ -23,11 +24,12 @@ func TestAPurgeBegunForgetsTheVolumeAndAsksDockerAgain(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.f.AnswerFor("volume-inspect", work, 0, work+"|"+mountpoint+"/"+key+"\n", "")
+	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
 	_ = fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
 	if !fx.w.Made(key) {
 		t.Fatal("made")
 	}
-	fx.w.Purging(key)
+	fx.w.Purging(ctx, key, always, deadline)
 	if fx.w.Made(key) {
 		t.Fatal("no preparer command enters a directory being purged")
 	}
@@ -46,22 +48,26 @@ func TestAPurgeBegunForgetsTheVolumeAndAsksDockerAgain(t *testing.T) {
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	if fx.removes() != 1 {
-		t.Fatal("the half removed directory is removed before it is made again", fx.execs())
+	// moved once, by the purge; the directory made since is the new hold's and stays (qits-5456)
+	if fx.ran(Move) != 1 || fx.ran(Remove) != 0 {
+		t.Fatal("the purged directory is moved away before it is made again", fx.execs())
 	}
 }
 
-// Docker refused the removal clearly: the volume and its directory are whole.
+// Docker refused the removal clearly: the volume stays and is not asked after
+// again. Its directory was moved before docker was asked (qits-5456), so the
+// next hold makes it again, once.
 func TestARefusedPurgeIsKept(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.f.AnswerFor("volume-inspect", work, 0, work+"|"+mountpoint+"/"+key+"\n", "")
-	fx.w.Purging(key)
+	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
+	fx.w.Purging(ctx, key, always, deadline)
 	fx.w.Kept(key)
 	_ = fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
 	n := len(fx.f.CallsOf("volume"))
 	_ = fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
-	if len(fx.f.CallsOf("volume")) != n || fx.removes() != 0 {
+	if len(fx.f.CallsOf("volume")) != n || fx.ran(Move) != 1 || fx.ran(Mkdir) != 1 || fx.ran(Remove) != 0 || !fx.w.Made(key) {
 		t.Fatal(fx.f.Joined())
 	}
 }
@@ -71,7 +77,7 @@ func TestAHoldAfterThePurgeBeganKeepsItsDirectoryAndGitVolume(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
-	fx.w.Purging(key)
+	fx.w.Purging(ctx, key, always, deadline)
 	fx.f.AnswerFor("volume-inspect", work, 0, work+"|"+mountpoint+"/"+key+"\n", "") // held again
 	_ = fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
 	fx.w.Remove(ctx, fx.d.Driver, key, deadline)
@@ -80,13 +86,15 @@ func TestAHoldAfterThePurgeBeganKeepsItsDirectoryAndGitVolume(t *testing.T) {
 			t.Fatal(c)
 		}
 	}
-	if fx.removes() != 0 || !fx.w.Made(key) {
+	if fx.ran(Move) != 1 || fx.ran(Remove) != 0 || !fx.w.Made(key) { // the purge's own move, from before the hold
 		t.Fatal(fx.f.Joined())
 	}
 	// not held again: all goes
-	fx.w.Purging(key)
+	fx.w.Purging(ctx, key, always, deadline)
 	fx.w.Remove(ctx, fx.d.Driver, key, deadline)
-	if fx.removes() != 1 || fx.w.Made(key) {
+	if fx.ran(Move) != 2 || fx.w.Made(key) || !slices.ContainsFunc(fx.f.Joined(), func(c string) bool {
+		return strings.HasPrefix(c, "volume rm") && strings.HasSuffix(c, gitVol)
+	}) {
 		t.Fatal(fx.f.Joined())
 	}
 }

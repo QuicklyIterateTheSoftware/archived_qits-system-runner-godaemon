@@ -63,6 +63,11 @@ type Leases interface {
 	// volume create never holds a lease. Converge must still ensure the work
 	// volume of the lease it converges (idempotently).
 	HoldWorkVolumes(ctx context.Context, e protocol.Estate) error
+	// SweepPurged deletes the release work directories that purges, also an
+	// earlier runner's, moved away (qits-5456). Called after every estate's
+	// purges on a lane of its own, since a deletion may be slow; it asks docker
+	// nothing when none is left. Never fails; a failure is the area's log line.
+	SweepPurged(ctx context.Context)
 	// Converge brings one lease to its entry: create, start, recreate on a new
 	// specHash, apply a memory change (memoryGeneration), stop when ENDED.
 	// images is the Ack's slot-image prefixes (blank already read as nil).

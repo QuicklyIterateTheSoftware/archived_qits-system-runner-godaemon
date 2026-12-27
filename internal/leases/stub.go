@@ -47,6 +47,8 @@ func (s *Stub) HoldWorkVolumes(_ context.Context, e protocol.Estate) error {
 	return s.warn("making work volumes")
 }
 
+func (s *Stub) SweepPurged(context.Context) {}
+
 func (s *Stub) Converge(_ context.Context, entry protocol.LeaseEntry, _ protocol.SlotImages) Outcome {
 	if entry.Desired == protocol.DesiredEnded {
 		return Outcome{State: protocol.LeaseEnded}

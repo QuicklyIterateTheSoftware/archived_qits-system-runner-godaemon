@@ -109,3 +109,40 @@ func TestPurgesDueTakeOnlyWhatTheNewestEstateAsksForAndKeepItsMounts(t *testing.
 		t.Fatalf("a purge the newest estate no longer asks for: %+v", jobs)
 	}
 }
+
+// sweepingLeases records each SweepPurged and holds it until end is closed.
+type sweepingLeases struct {
+	slowLeases
+	sweeps chan struct{}
+	end    chan struct{}
+}
+
+func (l *sweepingLeases) SweepPurged(context.Context) {
+	l.sweeps <- struct{}{}
+	<-l.end
+}
+
+// qits-5456: what purges moved away is swept after every estate, also one
+// without a purge, as the first after a start may be; and a slow deletion
+// holds back neither the next estate's purge nor the inventory.
+func TestEveryEstateIsSweptAndASlowDeletionHoldsBackNoPurge(t *testing.T) {
+	l := &sweepingLeases{sweeps: make(chan struct{}, 8), end: make(chan struct{})}
+	hk := &purgingHousekeeping{}
+	d, s := newDispatcherAreas(t, func(runner.Env) leases.Leases { return l }, func(a *Areas) {
+		hk.Stub = a.Housekeeping.(*housekeeping.Stub)
+		a.Housekeeping = hk
+	})
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, estateOf(nil), s)
+	waitFor(t, "the sweep of an estate without a purge", func() bool { return len(l.sweeps) == 1 })
+
+	d.OnFrame(ctx, estateOf([]string{"vol-1"}), s)
+	waitFor(t, "the purge beside a deletion", func() bool { return slices.Contains(hk.volumes(), "vol-1") })
+	if len(l.sweeps) != 1 {
+		t.Fatal("two sweeps at once")
+	}
+	close(l.end)
+	waitFor(t, "the second estate's sweep", func() bool { return len(l.sweeps) == 2 })
+}

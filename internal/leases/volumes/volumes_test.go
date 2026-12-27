@@ -186,7 +186,10 @@ const (
 	mountpoint = "/var/lib/docker/volumes/" + rootVol + "/_data"
 	deadline   = 2 * time.Second
 	keeper     = "qits-system-runner-release-work-keeper-r1"
+	entry      = key + ".0a1b2c"
 )
+
+func always() bool { return true }
 
 type fixture struct {
 	f     *fakedocker.Fake
@@ -205,6 +208,7 @@ func newFixture(t *testing.T) *fixture {
 		defer fx.mu.Unlock()
 		return fx.image
 	}, nil)
+	fx.w.suffix = func() string { return "0a1b2c" }
 	fx.w.now = func() time.Time { fx.mu.Lock(); defer fx.mu.Unlock(); return fx.at }
 	return fx
 }
@@ -413,8 +417,7 @@ func TestABoundVolumeThatIsThereAlreadyHasItsDirectory(t *testing.T) {
 	fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
 	eq(t, n, len(fx.f.CallsOf("volume")))
 	fx.absent(rootVol)
-	fx.w.RemoveDirectory(ctx, key, deadline)
-	if fx.w.Made(key) {
+	if !fx.w.Purging(ctx, key, always, deadline) || fx.w.Made(key) {
 		t.Fatal("a purge forgets it")
 	}
 }
@@ -474,30 +477,40 @@ func TestARootVolumeDockerCannotMakeFailsTheRequestVolume(t *testing.T) {
 	}
 }
 
-// qits-5028: the removal is an exec in the keeper, never a helper.
-func TestAPurgedRequestsDirectoryIsRemovedInTheKeeperWhenTheReleaseWorkVolumeExists(t *testing.T) {
+// qits-5456: before its volume goes, the directory is moved by an exec in the
+// keeper (qits-5028: never a helper); what cannot be moved keeps its volume.
+func TestAPurgedRequestsDirectoryIsMovedInTheKeeperWhenTheReleaseWorkVolumeExists(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.absent(rootVol)
-	fx.w.RemoveDirectory(ctx, key, deadline)
-	if len(fx.runs()) != 0 || len(fx.execs()) != 0 {
-		t.Fatal("no release work volume: nothing to remove")
+	if !fx.w.Purging(ctx, key, always, deadline) || len(fx.runs()) != 0 || len(fx.execs()) != 0 {
+		t.Fatal("no release work volume: nothing to move")
 	}
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
-	fx.w.RemoveDirectory(ctx, key, deadline)
-	eq(t, [][]string{inKeeper(Remove, key)}, fx.execs())
+	if !fx.w.Purging(ctx, key, always, deadline) {
+		t.Fatal("moved")
+	}
+	eq(t, [][]string{inKeeper(Move, key, entry)}, fx.execs())
 	eq(t, 1, len(fx.keepers()))
 	fx.noHelper(t)
 	before := len(fx.execs())
-	fx.w.RemoveDirectory(ctx, "Not_A_Key", deadline)
+	if fx.w.Purging(ctx, "Not_A_Key", always, deadline) {
+		t.Fatal("no name")
+	}
 	fx.setImage("")
-	fx.w.RemoveDirectory(ctx, key, deadline)
+	if fx.w.Purging(ctx, key, always, deadline) {
+		t.Fatal("no image of its own")
+	}
 	eq(t, before, len(fx.execs()))
 	fx.setImage(selfImage)
 	fx.f.Answer("exec", 1, "", "busy")
-	fx.w.RemoveDirectory(ctx, key, deadline)
+	if fx.w.Purging(ctx, key, always, deadline) {
+		t.Fatal("the move failed")
+	}
 	fx.f.AnswerFor("volume-inspect", rootVol, 1, "", "Cannot connect to the Docker daemon")
-	fx.w.RemoveDirectory(ctx, key, deadline)
+	if fx.w.Purging(ctx, key, always, deadline) {
+		t.Fatal("docker did not say")
+	}
 	eq(t, 1, len(fx.keepers()))
 }
 
@@ -514,6 +527,9 @@ func TestAnyOtherAnswerThanNoSuchVolumeIsNoNodeWithoutAPreparer(t *testing.T) {
 	}
 }
 
+// inPlace is the rm of a runner from before qits-5456.
+const inPlace = "rm -rf -- \"/work/$1\"\n"
+
 const listed = `{{.ID}}|{{.State}}|{{.Label "qits.system.runner.lease"}}|{{.Label "qits.system.runner.keeper"}}`
 
 func (fx *fixture) mounting(lines ...string) {
@@ -529,26 +545,28 @@ func (fx *fixture) requestVolumeAbsent() {
 	fx.absent(work)
 }
 
-// qits-4383 with the keeper (qits-5028): an rm that timed out is killed in the
-// keeper; while it still runs there, the directory is not made beside it; then
-// what it left goes first.
+// qits-4383 with the keeper (qits-5028): a move that timed out is killed in the
+// keeper; while an older runner's rm still runs there, the directory is not
+// made beside it; then what that left goes first, moved and not deleted (qits-5456).
 func TestADirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
 	killed := make(chan string, 1)
 	fx.w.killed = func(pattern string, _ runner.DockerResult) { killed <- pattern }
-	fx.f.Hang("exec+"+key, time.Second)
-	fx.w.RemoveDirectory(ctx, key, 30*time.Millisecond)
-	fx.f.Hang("exec+"+key, 0)
+	fx.f.Hang("exec+"+entry, time.Second)
+	if fx.w.Purging(ctx, key, always, 30*time.Millisecond) {
+		t.Fatal("it is not known whether it moved")
+	}
+	fx.f.Hang("exec+"+entry, 0)
 	select {
 	case p := <-killed:
-		eq(t, KillPattern(Remove, key), p)
+		eq(t, KillPattern(Move, key, entry), p)
 	case <-time.After(2 * time.Second):
 		t.Fatal("never killed")
 	}
 	execs := fx.execs()
-	eq(t, []string{"exec", keeper, "pkill", "-KILL", "-f", "--", KillPattern(Remove, key)}, execs[len(execs)-1])
+	eq(t, []string{"exec", keeper, "pkill", "-KILL", "-f", "--", KillPattern(Move, key, entry)}, execs[len(execs)-1])
 	if len(fx.f.CallsOf("rm")) != 0 {
 		t.Fatal("the keeper stays")
 	}
@@ -581,20 +599,20 @@ func TestADirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing(t *testing.
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	eq(t, [][]string{inKeeper(Remove, key), inKeeper(Mkdir, key)}, fx.execs()[n:])
+	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key)}, fx.execs()[n:])
 	eq(t, 1, len(fx.keepers()))
 	fx.noHelper(t)
 }
 
 // A helper an older runner left (before qits-5028) is still found by what it
 // mounts and its args: a running one holds the directory back, an exited one
-// is removed and what it purged is finished in the keeper.
+// is removed and what it left is moved away in the keeper.
 func TestAPurgeThatWasCutOffIsFinishedFirst(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.requestVolumeAbsent()
 	fx.mounting("p1|running||")
-	fx.args("p1", Remove, key)
+	fx.args("p1", inPlace, key)
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "the helper p1 still purges") ||
 		!runner.DockerUnsettled(why) {
 		t.Fatal(why)
@@ -611,7 +629,7 @@ func TestAPurgeThatWasCutOffIsFinishedFirst(t *testing.T) {
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	eq(t, [][]string{inKeeper(Remove, key), inKeeper(Mkdir, key)}, fx.execs())
+	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key)}, fx.execs())
 	fx.noHelper(t)
 }
 
@@ -619,10 +637,10 @@ func TestALeasesContainerOrAnotherRequestsHelperIsNeverTouched(t *testing.T) {
 	fx := newFixture(t)
 	fx.requestVolumeAbsent()
 	fx.mounting("lease1|exited|8273c743", "p2|exited|", "m1|running|", "k1|running||release-work")
-	fx.args("lease1", Remove, key)
-	fx.args("p2", Remove, "rel-other-rr-2")
+	fx.args("lease1", inPlace, key)
+	fx.args("p2", inPlace, "rel-other-rr-2")
 	fx.args("m1", Mkdir, key)
-	fx.args("k1", Remove, key) // never asked: the keeper is looked into, not at
+	fx.args("k1", inPlace, key) // never asked: the keeper is looked into, not at
 	if why := fx.w.Ensure(context.Background(), fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
@@ -635,7 +653,7 @@ func TestALeasesContainerOrAnotherRequestsHelperIsNeverTouched(t *testing.T) {
 		}
 	}
 	for _, e := range fx.execs() {
-		if slices.Contains(e, Remove) {
+		if slices.Contains(e, Move) || slices.Contains(e, Remove) {
 			t.Fatal(e)
 		}
 	}
@@ -806,30 +824,33 @@ func TestTheDirectoryHelperMakesADirectoryOpenToAllFromTheStart(t *testing.T) {
 	mode(git, 0o777)
 }
 
-func TestAPurgeRemovesTheGitVolumeBeforeTheDirectory(t *testing.T) {
+func TestAPurgeMovesTheDirectoryRemovesTheGitVolumeAndDeletesTheDirectoryLast(t *testing.T) {
 	fx := newFixture(t)
+	fx.node()
 	ctx := context.Background()
 	fx.f.Volume(gitVol, map[string]string{"qits.system.runner": target})
-	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
+	fx.f.Volume(rootVol, nil)
+	fx.f.AnswerFor("exec", "sh", 0, entry+"\n", "") // List
+	if !fx.w.Purging(ctx, key, always, deadline) {
+		t.Fatal("moved")
+	}
 	fx.w.Remove(ctx, fx.d.Driver, key, deadline)
 	if _, ok := fx.f.Volumes()[gitVol]; ok {
 		t.Fatal("the git volume is gone")
 	}
-	rm, removal := -1, -1
-	for i, c := range fx.f.Calls() {
-		if len(c) > 2 && c[0] == "volume" && c[1] == "rm" && slices.Contains(c, gitVol) {
-			rm = i
-		}
-		if slices.Equal(c, inKeeper(Remove, key)) {
-			removal = i
+	fx.w.Sweep(ctx, deadline)
+	var order []string
+	for _, c := range fx.f.Calls() {
+		switch {
+		case slices.Equal(c, inKeeper(Move, key, entry)):
+			order = append(order, "move")
+		case len(c) > 2 && c[0] == "volume" && c[1] == "rm" && slices.Contains(c, gitVol):
+			order = append(order, "git volume")
+		case slices.Equal(c, inKeeper(Remove, entry)):
+			order = append(order, "delete")
 		}
 	}
-	if rm < 0 || removal <= rm {
-		t.Fatal(fx.f.Calls())
-	}
-	before := len(fx.execs())
-	fx.w.Remove(ctx, fx.d.Driver, key, deadline)
-	eq(t, before+1, len(fx.execs()))
+	eq(t, []string{"move", "git volume", "delete"}, order)
 	fx.noHelper(t)
 }
 

@@ -16,7 +16,7 @@ import (
 
 // The release work keeper (qits-5028): one standing container per target,
 // from the runner's own image, with the release work volume at Root, in which
-// every mkdir and rm of a request's directory runs by `docker exec`. On a node
+// every mkdir, mv and rm of a request's directory runs by `docker exec`. On a node
 // whose docker sits on ZFS every container's exit unmounts its overlay and
 // syncs the upper filesystem, 0.4-53 s on ws-proof, and serialises dockerd's
 // other syncs; the short helpers that did this work were three such exits on
@@ -28,8 +28,8 @@ import (
 // a decommission removes it with the runner's other containers, and the
 // keeper label and no lease label, so the leftover sweep never takes it for a
 // stuck helper. It is made again when it is missing, does not run, or runs
-// another image than the runner's own; never while an rm of a purge runs in
-// it.
+// another image than the runner's own; never while an mv or rm of a purge
+// runs in it.
 
 // KeeperPurpose names the keeper: qits-system-runner-release-work-keeper-<id8>.
 const KeeperPurpose = ReleaseWorkPurpose + "-keeper"
@@ -132,7 +132,7 @@ func (w *ReleaseWork) ensureKeeper(ctx context.Context, image string, deadline t
 }
 
 // replaceKeeper removes a keeper that does not run, or runs another image;
-// never one an rm of a purge runs in (qits-4383).
+// never one a purge moves or deletes in (qits-4383).
 func (w *ReleaseWork) replaceKeeper(ctx context.Context, seen keeperSeen, deadline time.Duration) string {
 	if seen.status == "running" || seen.status == "restarting" || seen.status == "paused" {
 		key, why := w.purgeInKeeper(ctx, "")
@@ -204,13 +204,16 @@ func (w *ReleaseWork) inKeeper(ctx context.Context, image, script string, deadli
 }
 
 // KillPattern is pkill -f's pattern for one exec of script with args: its
-// shell, `... sh <args>`, and for Remove the rm the shell may have become.
-// The keeper runs nothing else of the key at once: its work is serialised by
-// the key's lock.
+// shell, `... sh <args>`, and for Remove and Move the rm or mv it runs or has
+// become. The keeper runs nothing else with those args at once: a key's work is
+// serialised by its lock, and an entry of Purged is deleted by Sweep alone.
 func KillPattern(script string, args ...string) string {
-	p := " sh " + regexp.QuoteMeta(strings.Join(args, " ")) + "[[:space:]]*$"
-	if script == Remove && len(args) > 0 {
-		p = "(" + p + "|^rm -rf -- " + regexp.QuoteMeta(Root+"/"+args[0]) + "[[:space:]]*$)"
+	p := regexp.QuoteMeta(strings.Join(append([]string{" sh"}, args...), " ")) + "[[:space:]]*$"
+	switch {
+	case script == Remove && len(args) == 1:
+		p = "(" + p + "|^rm -rf -- " + regexp.QuoteMeta(Purged+"/"+args[0]) + "[[:space:]]*$)"
+	case script == Move && len(args) == 2:
+		p = "(" + p + "|^mv -- " + regexp.QuoteMeta(Root+"/"+args[0]+" "+Purged+"/"+args[1]) + "[[:space:]]*$)"
 	}
 	return p
 }
@@ -243,8 +246,9 @@ func (w *ReleaseWork) killLater(pattern string) {
 // no procps) would fail every release lease of the target.
 var PsLook = []string{"ps", "-o", "pid,args"}
 
-// purgeInKeeper is the key an rm of a purge runs for in the keeper (workKey's
-// alone when given), "" when none; why not when docker cannot say. A keeper
+// purgeInKeeper is what a purge moves or deletes in the keeper (PurgeKey; at
+// workKey's own directory alone when given), "" when nothing; why not when
+// docker cannot say. A keeper
 // that is not there or does not run purges nothing. The look is itself an
 // exec, and no purge.
 func (w *ReleaseWork) purgeInKeeper(ctx context.Context, workKey string) (string, string) {
@@ -271,17 +275,34 @@ func (w *ReleaseWork) purgeInKeeper(ctx context.Context, workKey string) (string
 	return "", ""
 }
 
-// PurgeKey is the key an rm of Remove is for, given one process's command
-// line in words: the shell `/bin/sh -c rm -rf -- "<Root>/$1" sh <key>`, its
-// newline printed as '?' or a space, or the rm the shell became,
-// `rm -rf -- <Root>/<key>`. "" for any other process.
+// PurgeKey is what one process of the keeper purges, given its command line in
+// words, a script's newlines printed as '?' or a space:
+//
+//   - the key, for a Move (the shell `/bin/sh -c ... sh <key> <entry>`, its
+//     `mv -- <Root>/<key> <Purged>/<entry>`) and for the rm of a runner from
+//     before qits-5456, in place at <Root>/<key>;
+//   - the entry, for a Remove (the shell `/bin/sh -c ... sh <entry>`, its
+//     `rm -rf -- <Purged>/<entry>`). An entry is never a key, so the deletion
+//     of a moved directory does not hold back a new hold of its key.
+//
+// "" for any other process.
 func PurgeKey(words []string) string {
 	n := len(words)
 	if n == 4 && words[0] == "rm" && words[1] == "-rf" && words[2] == "--" && strings.HasPrefix(words[3], Root+"/") {
+		if entry, ok := strings.CutPrefix(words[3], Purged+"/"); ok {
+			return entry
+		}
 		return strings.TrimPrefix(words[3], Root+"/")
 	}
-	if n >= 5 && words[n-2] == "sh" && strings.Contains(strings.Join(words, " "), "rm -rf -- ") {
+	if n == 4 && words[0] == "mv" && words[1] == "--" && strings.HasPrefix(words[2], Root+"/") {
+		return strings.TrimPrefix(words[2], Root+"/")
+	}
+	line := strings.Join(words, " ")
+	if n >= 5 && words[n-2] == "sh" && strings.Contains(line, "rm -rf -- ") {
 		return words[n-1]
+	}
+	if n >= 6 && words[n-3] == "sh" && strings.Contains(line, "mv -- ") {
+		return words[n-2]
 	}
 	return ""
 }

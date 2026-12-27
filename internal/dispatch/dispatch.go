@@ -10,6 +10,7 @@
 //	node/converge     Ack handling and each estate's node-level part, in order
 //	node/work-volumes Leases.HoldWorkVolumes, coalesced
 //	node/purge        Housekeeping.Purge, after the estate's leases converged
+//	node/purged       Leases.SweepPurged, after each estate's purges, coalesced
 //	node/warm         Leases.Warm
 //	node/mirror       NodeMirror.Converge, coalesced
 //	node/buildplane   BuildPlane.OnAck, coalesced
@@ -79,6 +80,7 @@ const (
 	laneConverge    = "node/converge"
 	laneWorkVolumes = "node/work-volumes"
 	lanePurge       = "node/purge"
+	laneSweep       = "node/purged"
 	laneWarm        = "node/warm"
 	laneMirror      = "node/mirror"
 	laneBuildPlane  = "node/buildplane"
@@ -89,12 +91,14 @@ const (
 )
 
 // finishes reports whether a lane's running job is let finish when the
-// process ends (qits-4383): a lease's convergence, a work volume's making and
-// a purge. Cut between a container's stop and its removal, a lease would read
-// as exited to the next runner; between create and start, it waits a docker
-// deadline; in a purge, a checkout is left half removed.
+// process ends (qits-4383): a lease's convergence, a work volume's making, a
+// purge and the deletion of what it moved away. Cut between a container's stop
+// and its removal, a lease would read as exited to the next runner; between
+// create and start, it waits a docker deadline; in a purge, a volume is left
+// without its directory; in a deletion, the rm runs on in the release work
+// keeper, which the next runner does not replace before it ended.
 func finishes(key string) bool {
-	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge
+	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge || key == laneSweep
 }
 
 // LeaseLane is lease id's convergence lane.
@@ -442,13 +446,14 @@ var readsOnly = map[string]bool{laneReport: true, laneUsage: true, laneHealth: t
 
 // changesNode reports whether a lane's work changes the node, so that a
 // hand-over waits for it (Quiescent): a lease's convergence and its execs, the
-// estate's node part, the work volumes, a purge, an operator's docker request,
-// the node mirror, the build plane, and a sign-in. A lane key that is not
-// named in readsOnly counts: a lane added later is waited for until it is
-// known to read only. Waiting on one that does not change anything costs a
-// later hand-over at worst, and only one that is busy all the time keeps it
-// off for good, which its test shows at once; not waiting on one that does
-// would start the successor while the old runner changes what it converges.
+// estate's node part, the work volumes, a purge and the deletion of what it
+// moved away, an operator's docker request, the node mirror, the build plane,
+// and a sign-in. A lane key that is not named in readsOnly counts: a lane added
+// later is waited for until it is known to read only. Waiting on one that does
+// not change anything costs a later hand-over at worst, and only one that is
+// busy all the time keeps it off for good, which its test shows at once; not
+// waiting on one that does would start the successor while the old runner
+// changes what it converges.
 func changesNode(key string) bool { return !readsOnly[key] }
 
 // NetworkLeaver is what an area that put the node on the private network
@@ -476,7 +481,7 @@ func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
 }
 
 // Close stops the dispatcher's lanes and ticks (process exit). The work a
-// lease, work volume or purge lane is at is let finish, for one docker
+// lease, work volume, purge or sweep lane is at is let finish, for one docker
 // deadline at most or until ctx ends, and none begins another (qits-4383, Java:
 // SystemRunnerDomain.finish): a hand-over or a SIGTERM must not leave a lease's
 // container stopped and not made again. After a decommission everything goes
@@ -666,6 +671,9 @@ func (d *Dispatcher) purge(ctx context.Context) {
 		}
 	}
 	d.Report(true)
+	// Also without a purge: an earlier runner may have left a moved directory.
+	// On a lane of its own, so a slow deletion holds back no other purge (qits-5456).
+	d.lanes.Coalesce(laneSweep, "sweep", d.a.Leases.SweepPurged)
 }
 
 // purgesDue is the purges to make, as estates for Housekeeping.Purge, from the

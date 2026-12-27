@@ -14,7 +14,7 @@ import (
 func TestAHandOverWaitsForTheLanesThatChangeTheNode(t *testing.T) {
 	for key, counts := range map[string]bool{
 		LeaseLane("a"): true, ExecLane("a"): true, "docker/r1": true,
-		laneConverge: true, laneWorkVolumes: true, lanePurge: true,
+		laneConverge: true, laneWorkVolumes: true, lanePurge: true, laneSweep: true,
 		laneMirror: true, laneBuildPlane: true, laneSignIn: true,
 		laneReport: false, laneUsage: false, laneHealth: false, laneWarm: false,
 		"node/added-later": true, "added-later": true,

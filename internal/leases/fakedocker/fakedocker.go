@@ -34,6 +34,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -232,6 +233,29 @@ func (f *Fake) Func(fn Func) *Fake {
 	f.funcs = append([]Func{fn}, f.funcs...)
 	f.mu.Unlock()
 	return f
+}
+
+// Shell runs every `exec <container> /bin/sh -c <script> ...` in this machine's
+// own sh, with dir in the place of root in the script and chown 0:0 left out,
+// so a test sees what the script does to a real directory (qits-5456). It is
+// the one rule of the fake that forks a process.
+func (f *Fake) Shell(container, root, dir string) *Fake {
+	return f.Func(func(argv []string) (Answer, bool) {
+		if len(argv) < 5 || argv[0] != "exec" || argv[1] != container || argv[2] != "/bin/sh" || argv[3] != "-c" {
+			return Answer{}, false
+		}
+		script := strings.ReplaceAll(strings.ReplaceAll(argv[4], root, dir), "chown 0:0", ":")
+		cmd := exec.Command("sh", append([]string{"-c", script}, argv[5:]...)...)
+		var out, errs strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		err := cmd.Run()
+		a := Answer{Out: out.String(), Err: errs.String()}
+		if err != nil {
+			a.Code = 1
+			a.Err += err.Error()
+		}
+		return a, true
+	})
 }
 
 // Container seeds a container with labels.
