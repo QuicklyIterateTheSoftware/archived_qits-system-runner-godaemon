@@ -167,6 +167,8 @@ a new image or configuration, and for switching the mirror off. A reset is not t
     runs on the build network.
   - A container that docker says nothing about. The host's `ps` must know `-eo pid,ppid,stat,args`; on a host whose `ps` does
     not (busybox), each running release container counts.
+  - The same look is taken right before the runner replaces a running release container, as after a changed mount: the old one
+    runs on for its steps, 30 minutes at most (`StepWaitMax`, qits-5526, `internal/leases/stepwait.go`).
 - **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
   file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
   ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.

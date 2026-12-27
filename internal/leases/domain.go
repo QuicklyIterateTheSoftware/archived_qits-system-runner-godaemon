@@ -153,7 +153,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
 		found: map[string]foundContainer{}, replacing: map[string]string{}, interrupted: map[string]string{}, kept: map[string]keptPreparer{},
-		waitsSince: map[string]time.Time{}}
+		waitsSince: map[string]time.Time{}, runsIn: d.execs.Reads, stepWaits: map[string]stepWait{}}
 	d.launcher.heldKey = d.holdsWorkKey
 	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
 		if d.env.Kick != nil && !d.closed.Load() {
