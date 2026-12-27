@@ -285,7 +285,8 @@ func (a *Area) clears(ctx context.Context, seen Seen, t *resetTry, volumes ...st
 			return a.waitsForPerson(reads)
 		}
 		if a.beginsResetHold(now) {
-			continue // looked again: a start from here on is refused
+			a.tellWaits(ctx, false)
+			continue // looked again: a start from here on is refused, and a daemon starts no step
 		}
 		break
 	}

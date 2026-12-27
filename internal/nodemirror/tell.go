@@ -61,9 +61,12 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.holdingLocked() {
+	for _, since := range []time.Time{a.hold.since, a.hold.reset} { // a reset has its own hold (qits-5511)
+		if !a.within(since) {
+			continue
+		}
 		reason = HoldWaits
-		if end := a.hold.since.Add(HoldMax + HoldGrace); end.After(until) {
+		if end := since.Add(HoldMax + HoldGrace); end.After(until) {
 			until = end
 		}
 	}
