@@ -9,10 +9,13 @@ import (
 )
 
 // The hold (qits-5199): a healthy mirror is not stopped under a release
-// command that may read through it. While one runs, no new one starts, and
+// command that may read through it, nor under a step of a container's step
+// daemon (qits-5338). While one runs, no new command of the runner starts, and
 // the mirror goes once none runs, or after HoldMax: then the ones that still
 // run are marked first (Commands.Cut), so that one that fails is told as
-// ended without a result, which qits-release runs again.
+// ended without a result, which qits-release runs again. A daemon's steps are
+// not the runner's: a new one is not held back, and one that still runs at
+// HoldMax is not marked.
 //
 // A pass never waits: it looks once, and the next one goes on. What ends the
 // hold is the end of a pass that did not ask for it again, and, whatever the
@@ -88,7 +91,7 @@ func (a *Area) mayStop(ctx context.Context, seen Seen) string {
 		return ""
 	case waited >= HoldMax:
 		a.hold.overdue = true
-		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: a command that runs now and fails is told as ended without a result",
+		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: a command that runs now and fails is told as ended without a result, a step of a step daemon as failed",
 			waited.Round(time.Second), waits))
 		return ""
 	case began:

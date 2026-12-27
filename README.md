@@ -156,12 +156,22 @@ a new image or configuration, a reset, and switching the mirror off.
 - **The hold:** once the new image is on the node, no new release command starts (`REFUSED`, which qits-release reads as a
   wait), and no new build of the shared image builder. What runs keeps the old mirror. Workspaces, agents and release
   containers go on. The runner looks again every 15 seconds.
-- **What counts as running:** read in the release containers, the preparer among them, so it is right after a restart of the
-  runner too. A command that is starting, a running image build lease, and a container that docker says nothing about count.
-  So does a build begun by an `image-build` frame that has not ended, as long as its container runs on the build network.
+- **What counts as running:** read from outside with one `docker top` for each running release container, the preparer among
+  them, so it is right after a restart of the runner too (`internal/leases/execs/top.go`). This look enters no container.
+  - A command that the runner started, and one that is starting.
+  - A step of the container's step daemon (qits-5338): a child process of `qits-release-service step-daemon`. A container whose
+    daemon waits, as at a gate, does not count, nor do zombies and processes that an ended step left behind.
+  - Without a step daemon, any process but docker's init and `tail -f /dev/null`: nobody can tell a step from a leftover there.
+  - A running image build lease, and a build begun by an `image-build` frame that has not ended, as long as its container
+    runs on the build network.
+  - A container that docker says nothing about. The host's `ps` must know `-eo pid,ppid,stat,args`; on a host whose `ps` does
+    not (busybox), each running release container counts.
 - **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
   file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
   ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.
+- **Not covered: the steps of a step daemon.** qits-release gives them to the daemon without asking the runner, so new ones start
+  during the hold too, and one that starts just after the last look is not seen. One that still runs at the limit is not
+  marked: when it fails, qits-release reads its exit code as the step's own failure.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
 - **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
   the runner does. A restart of the runner begins it anew.
