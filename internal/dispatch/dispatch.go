@@ -625,8 +625,11 @@ func (d *Dispatcher) convergeEstate(ctx context.Context, seq uint64, gone []runn
 		keys = append(keys, LeaseLane(id))
 	}
 	for _, id := range listed {
-		d.kickOne(id)
-		keys = append(keys, LeaseLane(id))
+		// An unreadable lease is neither made nor torn down here, so the purge has nothing to
+		// wait for on its lane, and a marker there would make it read as busy (qits-5467).
+		if d.kickOne(id) {
+			keys = append(keys, LeaseLane(id))
+		}
 	}
 	d.a.Housekeeping.HostCleanup(ctx, e.HostCleanup)
 	if len(e.WarmImages) > 0 {
@@ -770,17 +773,18 @@ func (d *Dispatcher) Kick(ids ...runner.LeaseID) {
 	}
 }
 
-func (d *Dispatcher) kickOne(id runner.LeaseID) {
+// kickOne reports whether it enqueued a convergence.
+func (d *Dispatcher) kickOne(id runner.LeaseID) bool {
 	if d.decommissioning.Load() || d.closing.Load() {
-		return
+		return false
 	}
 	d.mu.Lock()
 	_, unread := d.unread[id]
 	d.mu.Unlock()
 	if unread {
-		return
+		return false
 	}
-	d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
+	return d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
 }
 
 // convergeLease runs on lease/<id>: the newest entry, or the removal when the
