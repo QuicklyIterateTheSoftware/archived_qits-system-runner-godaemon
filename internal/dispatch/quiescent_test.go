@@ -13,8 +13,8 @@ import (
 // classified counts: it is waited for until it is known to read only.
 func TestAHandOverWaitsForTheLanesThatChangeTheNode(t *testing.T) {
 	for key, counts := range map[string]bool{
-		LeaseLane("a"): true, "docker/r1": true,
-		laneConverge: true, laneWorkVolumes: true, lanePurge: true,
+		LeaseLane("a"): true, ImageBuildLane("a"): true, "docker/r1": true,
+		laneConverge: true, laneWorkVolumes: true, lanePurge: true, laneSweep: true,
 		laneMirror: true, laneBuildPlane: true, laneSignIn: true,
 		laneReport: false, laneUsage: false, laneHealth: false, laneWarm: false,
 		"node/added-later": true, "added-later": true,

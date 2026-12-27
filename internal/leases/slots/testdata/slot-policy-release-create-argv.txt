@@ -10,6 +10,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -26,6 +28,8 @@ qits.system.runner.spec-hash=h1
 800
 -v
 qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_RELEASE_STEP=echo step
 -e
@@ -55,6 +59,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -71,6 +77,8 @@ qits.system.runner.spec-hash=h1
 800
 -v
 qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_RELEASE_STEP=echo step
 -e
@@ -100,6 +108,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -116,6 +126,8 @@ qits.system.runner.spec-hash=h1
 800
 -v
 qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
 -e
@@ -147,6 +159,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -163,6 +177,8 @@ qits.system.runner.spec-hash=h1
 800
 -v
 qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
 -e
@@ -194,6 +210,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -214,6 +232,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
 -e
@@ -251,6 +271,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -271,6 +293,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
 -e
@@ -310,6 +334,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -330,6 +356,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
 -e
@@ -369,6 +397,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -389,6 +419,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
 -e
@@ -430,6 +462,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -450,6 +484,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
 -e
@@ -487,6 +523,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -507,6 +545,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
 -e
@@ -546,6 +586,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -566,6 +608,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
 -e
@@ -605,6 +649,8 @@ qits-system-runner-leases-1a2b3c4d
 1001
 --shm-size
 1g
+--tmpfs
+/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -625,6 +671,8 @@ qits-system-runner-work-x-1a2b3c4d:/workspace
 GONOSUMDB=qits.example.eu
 -e
 GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_GO_TMP=/go-tmp
 -e
 QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
 -e

@@ -115,7 +115,12 @@ func TestAReleaseLeaseRunsItsStepOnTheRequestsVolumeAloneAndMakesNoCiCache(t *te
 			vols = append(vols, run[i+1])
 		}
 	}
-	eq(t, []string{work(rr) + ":/workspace", work(rr) + ":/work/" + rr}, vols)
+	eq(t, []string{work(rr) + ":/workspace", work(rr) + ":/work/" + rr, "qits-system-runner-go-r1:/caches/go"}, vols)
+	if !strings.Contains(joined, "QITS_NODE_GO_CACHE=/caches/go") || !strings.Contains(joined, "QITS_GO_TMP=/go-tmp") ||
+		!strings.Contains(joined, "--tmpfs /go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g") {
+		t.Fatal(joined)
+	}
+	eq(t, map[string]string{"qits.system.runner": target}, fx.fake.Volumes()["qits-system-runner-go-r1"])
 	eq(t, []string{"--entrypoint", "/bin/sh", releaseImage, "-c", slots.StepWrapper}, run[len(run)-5:])
 	eq(t, map[string]string{"qits.system.runner": target, "qits.system.runner.work-key": rr}, fx.fake.Volumes()[work(rr)])
 	for v := range fx.fake.Volumes() {
@@ -177,8 +182,8 @@ func TestAPreparerRunsWithTheWholeReleaseWorkVolumeAndComesBackWhenItDies(t *tes
 	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{preparer(l1, h1)}})
 	run := fx.runsOf(lease(l1))[0]
 	eq(t, releaseWork+":/work", run[indexOfArg(run, "-v")+1])
-	if n := countArg(run, "-v"); n != 1 {
-		t.Fatal("the release work volume alone", run)
+	if n := countArg(run, "-v"); n != 2 || !slices.Contains(run, "qits-system-runner-go-r1:/caches/go") {
+		t.Fatal("the release work volume and the Go cache alone", run)
 	}
 	eq(t, "unless-stopped", run[indexOfArg(run, "--restart")+1])
 	eq(t, "1024m", run[indexOfArg(run, "--memory")+1])
@@ -404,7 +409,7 @@ func TestALeaseThatRequiresKvmOnANodeWithoutItFailsAndNoContainerIsMade(t *testi
 }
 
 // The brief's must: a 47 s volume create on one lease never delays another
-// lease's convergence, memory change, exec, report or teardown.
+// lease's convergence, memory change, report or teardown.
 func TestASlowVolumeCreateOfOneLeaseDelaysNoOtherLease(t *testing.T) {
 	fx := newFixture(t)
 	fx.node.image(wsImage, releaseImage)

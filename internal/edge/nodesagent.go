@@ -23,6 +23,9 @@ import (
 //   - What counts is the program's build, which a release that does not change the agent leaves as it was.
 //   - The systemd unit is swapped with the program, and so is the unit of its service for containers, nodes-agent-docker,
 //     which is installed where it is missing. When that service does not stay up, the new agent stays and the update counts.
+//   - An update counts only when systemd has not restarted the new agent for AgentProof (qits-5502): systemd's watchdog ends
+//     one that hangs after 30 s at the earliest. The control service lets the next node go on once this runner names the new
+//     build, so until then the runner does not ask at all.
 //   - An agent that stays up but does not reach the control service is put back too, if the one before it did, and only
 //     while this runner reaches the service itself all the time: an outage of the service puts nothing back.
 //
@@ -36,9 +39,17 @@ const (
 	AgentEvery = 5 * time.Minute
 	// AgentReadEvery is how long what was read of the host counts.
 	AgentReadEvery = 30 * time.Minute
+	// AgentProof is how long systemd must not have restarted a new agent, from its start.
+	AgentProof = 90 * time.Second
+	// AgentLookEvery is how often the runner looks meanwhile.
+	AgentLookEvery = 10 * time.Second
+	// agentUp is how long an installation has watched the new agent already, at the least.
+	agentUp = 10 * time.Second
+	// agentGap is the time between two looks from which on the machine slept, or docker did not answer.
+	agentGap = AgentLookEvery + time.Minute
 	// AgentReports is how long a new agent has to report, while the runner reaches the control service.
 	AgentReports = 2 * time.Minute
-	// AgentWatch bounds the wait for it in one round; the next round goes on with it.
+	// AgentWatch bounds each of the two waits in one round; the next round goes on with it.
 	AgentWatch = 5 * time.Minute
 	// AgentAskEvery is how often the runner asks meanwhile.
 	AgentAskEvery = 10 * time.Second
@@ -61,6 +72,14 @@ type agentOffer struct {
 	SHA256       string    `json:"sha256"`
 	ExpectReport bool      `json:"expectReport"`
 	Tries        int       `json:"tries"`
+	// Run is the new agent's run that a look is compared with; nil when not known.
+	Run *agentRun `json:"run,omitempty"`
+	// LookedAt is when Run was seen last: also the next round and the next runner tell by it that the machine slept.
+	LookedAt time.Time `json:"lookedAt,omitzero"`
+	// Proven is set once systemd has left it alone for AgentProof.
+	Proven bool `json:"proven,omitempty"`
+	// Back is why the old one is to be put back, from before that begins.
+	Back string `json:"back,omitempty"`
 }
 
 // NodesAgent keeps the node's nodes-agent current.
@@ -86,6 +105,7 @@ type NodesAgent struct {
 	installed InstalledAgent
 	readAt    time.Time
 	said      string
+	blind     bool // the last look did not work
 }
 
 // NewNodesAgent follows the agent of the target on this node.
@@ -153,11 +173,30 @@ func (a *NodesAgent) Round(ctx context.Context) {
 			a.say(slog.LevelWarn, "system-runner could not read the node's nodes-agent")
 			return
 		}
+		if installed.Why == agentHalf {
+			a.mend(ctx)
+			if installed, ok = a.host.ReadAgent(ctx); !ok || installed.Why == agentHalf {
+				return
+			}
+		}
 		a.installed, a.readAt = installed, a.now()
 	}
 	if a.installed.Why != "" {
 		a.say(slog.LevelInfo, "system-runner leaves nodes-agent alone on this node: it is "+a.installed.Why)
 		return
+	}
+	if offer := state.Installing; offer != nil { // before any question: an answer to it could let the next node go on
+		switch here := offer.SHA256 == a.installed.SHA256; {
+		case offer.Back != "" && here:
+			a.restore(ctx, *offer)
+			return
+		case offer.Back != "": // the runner was ended before it heard that the old one is back
+			a.failed(ctx, *offer, offer.Back+"; it is not installed any more")
+			return
+		case !offer.Proven && here:
+			a.settle(ctx, *offer, 0)
+			return
+		}
 	}
 	answer, err := a.ask(ctx, state)
 	switch {
@@ -224,6 +263,7 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 	}
 	defer func() { _ = os.Remove(staged) }()
 	a.log.Info(fmt.Sprintf("system-runner updates nodes-agent from %s to %s (%s)", briefDigest(a.installed.Build), briefDigest(offer.Build), offer.Version))
+	offer.LookedAt = a.now()
 	result := a.host.InstallAgent(context.WithoutCancel(ctx), offer.SHA256, a.installed.SHA256)
 	a.readAt = time.Time{}
 	switch {
@@ -234,12 +274,9 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 				offer.Version, clip(lastLine(result.Stdout))))
 		}
 		a.installed = InstalledAgent{SHA256: offer.SHA256, Build: offer.Build}
-		if offer.ExpectReport {
-			a.watch(ctx, agentState{Installing: &offer})
-			return
-		}
-		a.save(agentState{})
-		_, _ = a.ask(ctx, agentState{}) // so that the next node need not wait for the next round
+		offer.Run = startedRun(result.Stdout)
+		a.save(agentState{Installing: &offer})
+		a.settle(ctx, offer, agentUp)
 	case result.ExitCode == RolledBack:
 		a.failed(ctx, offer, "the new agent did not stay up; the old one was put back")
 	case result.ExitCode == agentBothFailed:
@@ -257,6 +294,106 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 		// Not known: the next round reads the host again.
 		a.say(slog.LevelWarn, fmt.Sprintf("system-runner could not update nodes-agent to %s: exit %d, %s", offer.Version, result.ExitCode, clip(result.Detail())))
 	}
+}
+
+// mend ends an update whose helper was ended in the middle. The offer stays, and is tried again.
+func (a *NodesAgent) mend(ctx context.Context) {
+	result := a.host.MendAgent(context.WithoutCancel(ctx))
+	if result.OK() {
+		a.log.Warn("system-runner put the old nodes-agent back whole: its update was cut off")
+		return
+	}
+	a.log.Warn(fmt.Sprintf("system-runner could not put the old nodes-agent back whole after an update that was cut off: exit %d, %s", result.ExitCode, clip(result.Detail())))
+}
+
+// settle ends the update to an agent that is installed and has stayed up for so long.
+func (a *NodesAgent) settle(ctx context.Context, offer agentOffer, stayed time.Duration) {
+	if !a.prove(ctx, &offer, stayed) {
+		return
+	}
+	offer.Proven = true
+	if offer.ExpectReport {
+		a.save(agentState{Installing: &offer})
+		a.watch(ctx, agentState{Installing: &offer})
+		return
+	}
+	a.save(agentState{})
+	a.log.Info("system-runner updated nodes-agent to " + offer.Version + ": it stays up")
+	_, _ = a.ask(ctx, agentState{}) // so that the next node need not wait for the next round
+}
+
+// prove reports whether systemd has left the new agent alone for AgentProof, and puts the old one back when it has not. Else
+// it is not known yet, and the next round goes on. It needs nothing but this machine.
+//
+// The time begins anew when a person restarts the agent, after a boot, and after agentGap without a look, in which the machine
+// may have slept: what systemd did about a watchdog then says nothing about the agent, and a bad one shows again.
+func (a *NodesAgent) prove(ctx context.Context, offer *agentOffer, stayed time.Duration) bool {
+	began := a.now()
+	last, down := began, 0
+	for a.now().Sub(began) < AgentWatch {
+		look, err := a.host.LookAgent(ctx)
+		now := a.now()
+		if ctx.Err() != nil {
+			return false
+		}
+		if err != nil && !a.blind { // once, and not by its text: docker's names a container
+			a.log.Warn("system-runner could not look at nodes-agent " + offer.Version + ", whose update waits for that: " + clip(err.Error()))
+		}
+		a.blind = err != nil
+		if err == nil {
+			if look.Why != "" || look.SHA256 != offer.SHA256 {
+				a.readAt = time.Time{} // a person has stopped or replaced it
+				return false
+			}
+			// The clock of the wall too: the other one may stand still while a machine sleeps.
+			gap := max(now.Sub(offer.LookedAt), now.Round(0).Sub(offer.LookedAt.Round(0)))
+			since := now.Sub(last)
+			last, offer.LookedAt = now, now
+			run := look.Run
+			if run.PID == 0 {
+				down++
+			} else {
+				down = 0
+			}
+			switch {
+			case gap >= agentGap:
+				offer.Run, stayed, down = nil, 0, 0
+			case offer.Run != nil && run.restartedSince(*offer.Run):
+				a.putBack(ctx, *offer, "systemd restarted the new agent within 90 seconds")
+				return false
+			case down > 1: // systemd starts it again after 2 s, or not at all
+				a.putBack(ctx, *offer, "the new agent ended within 90 seconds")
+				return false
+			}
+			switch {
+			case run.PID == 0: // between two runs: the next look tells
+			case offer.Run == nil || run.PID != offer.Run.PID || run.Boot != offer.Run.Boot:
+				offer.Run, stayed = &run, 0
+			default:
+				offer.Run = &run
+				if stayed += min(since, 2*AgentLookEvery); stayed >= AgentProof {
+					return true
+				}
+			}
+			a.save(agentState{Installing: offer})
+		}
+		if a.pause(ctx, min(AgentLookEvery, max(AgentProof-stayed, time.Second))) != nil {
+			return false
+		}
+	}
+	if a.blind {
+		return false // said already
+	}
+	a.say(slog.LevelWarn, "system-runner cannot tell yet whether nodes-agent "+offer.Version+" stays up; it goes on with it in the next round")
+	return false
+}
+
+// putBack decides that the old agent comes back, and keeps that: a runner that is ended meanwhile must not install the new
+// one again.
+func (a *NodesAgent) putBack(ctx context.Context, offer agentOffer, why string) {
+	offer.Back = why
+	a.save(agentState{Installing: &offer})
+	a.restore(ctx, offer)
 }
 
 // watch waits until the control service has heard of the new agent, and puts the old one back when it does not although this
@@ -280,7 +417,7 @@ func (a *NodesAgent) watch(ctx context.Context, state agentState) {
 		case reached.IsZero():
 			reached = a.now()
 		case a.now().Sub(reached) >= AgentReports:
-			a.restore(ctx, offer)
+			a.putBack(ctx, offer, "the new agent did not reach the control service, which this machine's runner did")
 			return
 		}
 		if a.pause(ctx, AgentAskEvery) != nil {
@@ -293,19 +430,18 @@ func (a *NodesAgent) watch(ctx context.Context, state agentState) {
 func (a *NodesAgent) restore(ctx context.Context, offer agentOffer) {
 	result := a.host.RestoreAgent(context.WithoutCancel(ctx), offer.SHA256)
 	a.readAt = time.Time{}
-	const ran = "the new agent ran, but did not reach the control service, which this machine's runner did"
-	const why = ran + "; the old one was put back"
+	why := offer.Back + "; the old one was put back"
 	switch {
 	case result.OK():
 		a.failed(ctx, offer, why)
 	case result.ExitCode == agentBothFailed:
 		a.failed(ctx, offer, why+" and does not stay up either")
 	case result.ExitCode == NotPutBack:
-		a.failed(ctx, offer, "it did not reach the control service: "+notBack(result, "the old program"))
-	case result.ExitCode == agentMoved:
-		a.save(agentState{})
+		a.failed(ctx, offer, offer.Back+": "+notBack(result, "the old program"))
+	case result.ExitCode == agentMoved: // a person stopped or replaced it: the next round reads which
+		a.say(slog.LevelInfo, "system-runner did not put nodes-agent back: "+clip(result.Detail()))
 	case result.ExitCode == agentNotStaged:
-		a.failed(ctx, offer, "the new agent runs, but does not reach the control service, which this machine's runner does; the old one is not kept")
+		a.failed(ctx, offer, offer.Back+"; the old one is not kept")
 	default:
 		a.say(slog.LevelWarn, fmt.Sprintf("system-runner could not put nodes-agent back: exit %d, %s", result.ExitCode, clip(result.Detail())))
 	}
@@ -394,7 +530,7 @@ type nodeHost interface {
 	FileHost
 }
 
-// tunnelTurn is a host whose changes of qits-node-tunnel wait until the agent's round ends: at most AgentWatch and an
+// tunnelTurn is a host whose changes of qits-node-tunnel wait until the agent's round ends: at most twice AgentWatch and an
 // installation, and no longer than an installation once the agent's schedule is closed. Reads and Leave do not wait.
 type tunnelTurn struct {
 	nodeHost

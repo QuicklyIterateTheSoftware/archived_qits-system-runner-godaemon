@@ -2,10 +2,12 @@ package buildplane
 
 import (
 	"context"
+	"runtime"
 	"sync"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
@@ -34,8 +36,9 @@ type BuilderResolvers interface {
 // lease's create (EnsureBuilder, on that lease's lane), never from here; the
 // checks read without Ensure's slot.
 type Area struct {
-	env  runner.Env
-	base *Plane
+	env    runner.Env
+	base   *Plane
+	keeper *Keeper
 
 	mu        sync.Mutex
 	plane     *Plane
@@ -50,12 +53,21 @@ var _ BuildPlane = (*Area)(nil)
 // nil (no --dns: the edge's BuilderResolvers in production, see ResolversOf).
 func New(env runner.Env, resolvers func(ctx context.Context) []string) (*Area, error) {
 	base, err := NewPlane(env.Settings.RunnerID, env.Docker, env.Logger(area), env.Runner.Buildkit,
-		env.Settings.Slots, resolvers)
+		steps(env.Settings.Slots), resolvers)
 	if err != nil {
 		return nil, err
 	}
-	return &Area{env: env, base: base, plane: base}, nil
+	a := &Area{env: env, base: base, plane: base}
+	a.keeper = NewKeeper(env.Docker, a.Plane, env.Settings.StateDir, pulls.DiskUnder(env.Settings.StateDir),
+		env.Runner.PullReserve.Bytes, env.Clock, env.Logger(area))
+	return a, nil
 }
+
+// steps is how many build steps the builder runs at once, over all its builds
+// (qits-5447): the slots, and at least one for each CPU. A release node reports
+// one slot, which would run its builds one step at a time. The builder's memory
+// cap holds either way, and BUILDKIT_MAX_PARALLELISM still wins.
+func steps(slots int) int { return max(slots, runtime.NumCPU()) }
 
 // ResolversOf is v's BuilderResolvers when it has them, else nil.
 func ResolversOf(v any) func(ctx context.Context) []string {
@@ -82,14 +94,14 @@ func (a *Area) OnAck(_ context.Context, ack protocol.Ack) {
 	defer a.mu.Unlock()
 	a.ack = ack
 	if ack.Slots > 0 {
-		a.planSlots = ack.Slots
+		a.planSlots = steps(ack.Slots)
 	}
 	a.plane = a.base.WithRegistryMirrors(ack.RegistryMirrors).WithSlots(a.planSlots).
 		WithReleaseMemory(ack.BuilderMemory).WithNodeCache(a.cacheLocked(ack.NodeMirror))
 }
 
 // Recache is the current plane with the node cache the mirror names now,
-// after each mirror convergence; the same plane when it did not change.
+// in each mirror convergence, before it routes; the same plane when it did not change.
 func (a *Area) Recache() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -151,6 +163,9 @@ func (a *Area) EnsureBuilder(ctx context.Context) string { return a.Plane().Ensu
 func (a *Area) ConnectBuilder(ctx context.Context, container string) string {
 	return a.Plane().Connect(ctx, container)
 }
+
+// SharedBuilds is the image builds of release requests on the builder (qits-5447).
+func (a *Area) SharedBuilds() *Keeper { return a.keeper }
 
 // RegistryToml is the builder's registry tables now (qits-3959).
 func (a *Area) RegistryToml() string { return a.Plane().RegistryToml() }

@@ -562,7 +562,7 @@ func TestItsNamesAreDerivedAndItsTeardownRemovesContainersBeforeVolumes(t *testi
 		{Kind: runner.TeardownContainer, Name: mirrorName},
 		{Kind: runner.TeardownContainer, Name: writerBase},
 		{Kind: runner.TeardownContainer, Name: proberBase},
-		{Kind: runner.TeardownVolume, Name: stateVol},
+		{Kind: runner.TeardownVolume, Name: stateVol}, {Kind: runner.TeardownVolume, Name: oldVol},
 		{Kind: runner.TeardownVolume, Name: artsVol},
 		{Kind: runner.TeardownVolume, Name: imagesVol},
 		{Kind: runner.TeardownVolume, Name: nodeGitVol},
@@ -673,7 +673,7 @@ func TestAnArtifactsOptionWithoutPlainHttpsBasesIsRefused(t *testing.T) {
 
 func TestAnArtifactsResetEmptiesTheRoutingRemovesOnlyTheArtifactsVolumeAndKeepsTheGitState(t *testing.T) {
 	f := newFixture(t)
-	f.fake.Volume(stateVol, map[string]string{"qits.system.runner.mirror": "state"})
+	f.fake.VolumeAt(stateVol, nodemirror.GitDirectory, map[string]string{"qits.system.runner.mirror": "state"})
 	f.fake.Volume(artsVol, map[string]string{"qits.system.runner.mirror": "artifacts"})
 	f.fake.Volume(nodeGitVol, map[string]string{"qits.system.runner": target})
 	f.mirrorIs(f.stamp(both(), gateway), "running", "healthy")
@@ -889,7 +889,7 @@ func TestABuildNetworkThatCannotBeMadeRunsNoMirror(t *testing.T) {
 
 func TestAnImagesResetRemovesOnlyTheImageCacheAndRecordsItsGeneration(t *testing.T) {
 	f := newFixture(t)
-	f.fake.Volume(stateVol, map[string]string{"qits.system.runner.mirror": "state"})
+	f.fake.VolumeAt(stateVol, nodemirror.GitDirectory, map[string]string{"qits.system.runner.mirror": "state"})
 	f.fake.Volume(artsVol, map[string]string{"qits.system.runner.mirror": "artifacts"})
 	f.fake.Volume(imagesVol, map[string]string{"qits.system.runner.mirror": "images"})
 	f.fake.Volume(nodeGitVol, map[string]string{"qits.system.runner": target})

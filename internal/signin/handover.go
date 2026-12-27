@@ -133,6 +133,9 @@ const (
 // $QITS_CLAUDE_CREDENTIAL there through a temp file, chmod 600 and a rename;
 // when $QITS_CLAUDE_CREDENTIAL_SHA256 is set, only while the file still has
 // that SHA-256 (checked right before the rename), else exit ChangedExit.
+// noFile, given as the expected SHA-256, writes only where there is no file.
+const noFile = "none"
+
 var CredentialScript = strings.Join([]string{
 	`set -u`,
 	`dir="${CLAUDE_CONFIG_DIR:?CLAUDE_CONFIG_DIR is not set}"`,
@@ -152,6 +155,7 @@ var CredentialScript = strings.Join([]string{
 	`      || { rm -f "$t"; echo "$0: could not write $t" >&2; exit 1; }`,
 	`    if [ -n "${` + ExpectEnv + `:-}" ]; then`,
 	`      h=$( [ -e "$f" ] && sha256sum < "$f" )`,
+	`      h="${h:-` + noFile + `}"`,
 	`      if [ "${h%% *}" != "$` + ExpectEnv + `" ]; then`,
 	`        rm -f "$t"; echo "$0: $f changed since it was read" >&2; exit ` + strconv.Itoa(ChangedExit),
 	`      fi`,
@@ -223,6 +227,8 @@ func (h *HandOver) HandOver(ctx context.Context, image string) Kind {
 	case KindPlaceholder:
 		h.heal(ctx, image, file)
 		return KindPlaceholder
+	case KindMissing:
+		return h.join(ctx, image, volume)
 	case KindReal:
 	default:
 		return file.Kind
@@ -506,6 +512,33 @@ func (h *HandOver) OnVolume(ctx context.Context, image string) Kind {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.read(ctx, image, h.volumes.Credential()).Kind
+}
+
+// join writes the placeholder on a volume without a login once qits-egress holds
+// a usable one: one sign-in is for all targets (qits-5491). What the placeholder
+// says of the login (scopes, subscription, tier) is qits-egress's answer, which
+// carries no token. A login that appeared on the volume meanwhile stays.
+func (h *HandOver) join(ctx context.Context, image, volume string) Kind {
+	answer, err := h.door.Get(ctx)
+	if err != nil {
+		h.log.Warn("system-runner could not ask qits-egress for the claude login: " + err.Error())
+		return KindMissing
+	}
+	if Presence(answer, h.log) != protocol.LoginPresent {
+		return KindMissing
+	}
+	var held map[string]json.RawMessage
+	if json.Unmarshal([]byte(answer.Body), &held) != nil || string(held["usable"]) != "true" {
+		return KindMissing
+	}
+	written := h.write(ctx, image, volume, placeholderFor(Credential{oauth: held}), noFile)
+	if !written.OK() {
+		h.log.Warn(fmt.Sprintf("qits-egress holds a claude login, but the placeholder could not be written to %s (exit %d): %s",
+			volume, written.ExitCode, names.Brief(written.Stderr)))
+		return KindMissing
+	}
+	h.log.Info("system-runner wrote the claude placeholder on " + volume + ": qits-egress holds the login")
+	return KindPlaceholder
 }
 
 // EgressPresence is Claude's login while the volume holds the placeholder:

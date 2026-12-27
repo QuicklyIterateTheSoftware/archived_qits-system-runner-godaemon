@@ -14,8 +14,9 @@
 > `wiring.ExecWatchers` are deleted. What leaned on the execs changed with it:
 > a smaller memory limit is applied as asked (qits-release orders resize
 > against steps), a preparer of a changed spec is replaced once its new image
-> is here (qits-release drains it first), and the node mirror's hold waits for
-> the release containers that run. Where this record names those parts it
+> is here (qits-release drains it first), and the node mirror's hold marks
+> nothing at its limit. What runs in a release container is told by `docker top`
+> (`internal/leases/steps.go`). Where this record names those parts it
 > describes the runner before qits-5338.
 
 This is the brief for the agents that port the remaining areas of
@@ -125,9 +126,11 @@ has work.
 | Lane                | Jobs (in order)                                                                 |
 |---------------------|---------------------------------------------------------------------------------|
 | `lease/<id>`        | `Leases.Converge(entry, ack.SlotImages)` or `Leases.Remove(id)`, coalesced: while one runs, any number of new estates leave one pending job, which converges to the *newest* entry |
+| `image-build/<id>`  | `Leases.ImageBuild(request)` per image-build frame, in arrival order (qits-5338)  |
 | `node/converge`     | `Leases.OnAck(ack)` per Ack; per estate: `Leases.Estate(e)`, `Housekeeping.Reconcile(listed)`, `Housekeeping.HostCleanup(e.HostCleanup)`, then it feeds the lanes below |
 | `node/work-volumes` | `Leases.HoldWorkVolumes(e)`, coalesced                                           |
 | `node/purge`        | `Housekeeping.Purge(e)`, once every `lease/<id>` of that estate (and work-volumes) has drained, and only if that estate is still the newest |
+| `node/purged`       | `Leases.LookForLeftovers(newest)`, then `Leases.SweepPurged()`, also when the look failed; after each estate's `node/purge` job, also without a purge, coalesced (qits-5456, qits-5464) |
 | `node/warm`         | `Leases.Warm(e.WarmImages)`, coalesced                                           |
 | `node/mirror`       | `NodeMirror.Converge(ack)`, coalesced                                            |
 | `node/buildplane`   | `BuildPlane.OnAck(ack)`, coalesced                                               |
@@ -193,7 +196,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | When                          | The dispatcher calls                                                      |
 |-------------------------------|---------------------------------------------------------------------------|
 | session start (every connect) | `Leases.Running()` -> `Session.Taken` for each not held                    |
-| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997; `projectSessions` unless docker is older than 26, qits-4739); the session sets `pullsBeforeDrain` to SELF_UPDATE |
+| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997; `sharedBuilder` when `Leases.SharesBuilder()`, qits-5338; `projectSessions` unless docker is older than 26, qits-4739); the session sets `pullsBeforeDrain` to SELF_UPDATE |
 | Ack (blank prefixes read nil) | `Facts.Start` (once), `node/converge: Leases.OnAck`, `node/mirror`, `node/buildplane`, `SignIns.OnAck`, `SignIns.ScheduleProbe(0)`, `Edge.Start`, a forced inventory, the 15 s / 5 s ticks; `Kick()` all when an estate already came this session |
 | dropped carried leases        | `Leases.Running()` -> re-hold the dropped ones still running              |
 | `estate`                      | the lanes above                                                           |
@@ -202,6 +205,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | `signIn`/`signInCode`/`signInCancel` | `SignIns` on the `signin` lane; a `signIn` with `renew` signs claude in although it is logged in (qits-4997) |
 | `docker`                      | `Housekeeping.Docker` -> one `docker-result`                              |
 | `exec` (qits-system before qits-5338) | nothing: logged at DEBUG and dropped, unanswered, as any frame the dispatcher does not handle |
+| `image-build`                 | `Leases.ImageBuild` -> one `image-build-result` (qits-5338)                |
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
 | `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): another version is pulled while the runner still serves; once the pull worked it sends `upgradeReady{version}` and drains the ledger. Its own version calls a pending rollover off and serves again (qits-4786) |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
@@ -246,6 +250,8 @@ constructor to replace is in `internal/wiring/wiring.go`.
         Remove(ctx, id runner.LeaseID) Outcome
         Warm(ctx, images []string)
         Look(ctx) (Look, error)
+        ImageBuild(ctx, request protocol.SharedImageBuild) protocol.ImageBuildResult
+        SharesBuilder() bool
         StopAll(ctx)
         Teardown() []runner.TeardownItem
         Passes() []runner.HousekeepingPass
@@ -278,7 +284,7 @@ TargetVolumes, UserNamespaceProfile, LegacyAdoption, EstateReconcile tests.
 | DockerOperations | docker.go |
 | RunnerImagesPass, DanglingImagesPass | passes.go |
 | OwnResources | own.go |
-| estate purges (SystemRunnerDomain.purge) | purge.go |
+| estate purges (SystemRunnerDomain.purge) | purge.go (what no estate names: `leases/leftovers.go`, qits-5464) |
 
     type Housekeeping interface {
         Start(ctx); Stop()
@@ -384,7 +390,8 @@ all-false mirror is off; resets by generation), `Checks()` ("nodeMirror"),
 `Teardown()` (containers first, then state and git routing volumes; the
 dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
 Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
-Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release container runs, or after 10 minutes (qits-5199, qits-5338, `hold.go`; README, "Replacing the node mirror").
+Diverges from the Java (qits-5510): `GitWaits` waits for the artifacts too, for every lease that gets the mirror's addresses in its environment (RELEASE, preparer, image builds), as they are fixed when the container is made. The end of a pass wakes a lease once nothing it needs is missing.
+Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release step and no image build runs, or after 10 minutes (qits-5199, qits-5338, `hold.go`; README, "Replacing the node mirror").
 
 ### facts — `internal/facts`
 
@@ -548,7 +555,7 @@ every request volume the estate holds is made bound, also before the node's
 first preparer; while the runner does not know its own image, none is made
 (`docker did not say yet which image system-runner runs from`). Go differs
 from Java here since qits-5028: no helper container makes or removes a
-directory. Every `mkdir` and `rm -rf` of a request's directory is a `docker
+directory. Every `mkdir`, `mv` and `rm -rf` of a request's directory is a `docker
 exec` in one standing keeper per target (`qits-system-runner-release-work-keeper-<id8>`,
 the runner's own image, the release work volume at `/work`, `--restart
 unless-stopped`, `--network none`, the owner label and
@@ -558,15 +565,88 @@ volume is `docker volume create --driver local --opt type=none --opt o=bind
 exit syncs the upper filesystem (0.4-53 s on ws-proof), and the helpers were
 three exits on the critical path of every release lease. The keeper is made
 again when it is missing, stopped or of another image than the runner's own,
-never while an rm runs in it. An exec that times out is killed in it with
-`pkill -KILL -f`. Purge (`purgeOver`): an rm of the key at work in the keeper
+never while an mv or rm of a purge runs in it. An exec that times out is killed
+in it with `pkill -KILL -f`. `purgeOver`, before `ensure` makes a directory: an
+mv of the key, or an older runner's rm of it in place, at work in the keeper
 (`docker exec <keeper> ps -o pid,args`, the image's busybox ps; never `docker
 top`, which runs the docker host's ps) is waited for (`... still purges the
 release work directory <key>`, unsettled words). So is a purge helper an older
-runner left, found by its mount and args; a stopped one is removed. A
-half-removed directory is removed again before `ensure` makes it. The leftover
-sweep never removes a container with the keeper label. Tests: the new
-`ReleaseWorkTest` cases, `volumes/keeper_test.go`.
+runner left, found by its mount and args; a stopped one is removed. What such
+an rm left is moved away, never deleted in place. The leftover sweep never
+removes a container with the keeper label. Tests: the new `ReleaseWorkTest`
+cases, `volumes/keeper_test.go`.
+
+**The purge of a request's directory** (qits-5456, Go only; `volumes/purged.go`).
+qits-system allows a new hold as soon as an inventory lacks the volume, and a
+step asks only whether `/work/<key>` is a directory. So the directory goes from
+its place before the volume does:
+
+1. `ReleaseWork.Purging`, all behind the key's lock: the newest estate still
+   purges the volume and the key was not held meanwhile; no container, also no
+   stopped one, mounts the volume (`ps -a --filter volume=<v>`); then `mv
+   /work/<key> /work/.purged/<key>.<6 hex>` in the keeper. No directory, or no
+   release work volume on the node, is done. If any of it fails or docker does
+   not answer, the volume stays, so the inventory lists it and qits-system goes
+   on answering "is being purged"; the next estate tries again. The WARN is
+   logged once per cause.
+2. `docker volume rm` of the volume, then of the git volume. A refusal leaves
+   the volume without its directory: the next `Ensure` of the key makes it again.
+3. `ReleaseWork.Sweep`, on the lane `node/purged`: the entries of
+   `/work/.purged` are deleted, also an earlier runner's. An entry goes only
+   when docker, asked just then, has no work volume of its key; no answer keeps
+   it. So one that could not be deleted before its key was held anew stays until
+   that hold is purged too. The entries are listed after the start and after each
+   move; one that is left costs one volume inspect per estate, an idle node
+   nothing. A failure is a WARN with the entry's name and is tried again.
+
+The sweep holds no key's lock, and an entry is not a key to `PurgeKey`, so
+`Ensure` never waits for a deletion. `.purged` is no work key, and belongs to
+root with mode 0755. Tests: `leases/purgemove_test.go`, `volumes/purged_test.go`
+(the scripts in a real shell), `dispatch/purge_test.go`.
+
+**The look for leftovers** (qits-5464, Go only; `leases/leftovers.go`,
+`volumes/leftovers.go`). A purge removes only what an estate names. qits-system
+deletes a purged row as soon as one inventory lacks the volume, so a volume that
+docker was still making then is named by no estate ever after; nor is a
+directory whose purge failed half way before qits-5456. The runner looks for
+them itself, on the lane `node/purged` before the sweep: at the first estate
+after its start that allows it, then every 30 minutes (`LeftoversEvery`).
+
+- *The estate must allow it* (`Dispatcher.leftoversEstate`, asked again right
+  before each removal, never a snapshot): it came on the live connection, the
+  codec refused no lease of it, and the runner is not decommissioned, closing or
+  on its way out (`Session.Draining`). The Ack's slots do not count: a target for
+  release leases alone has 0 for good. It must hold a work volume: one that
+  holds none is no look, and nothing is removed for it. A quiet node often holds
+  nothing for a while, so the names found before are kept (qits-system sends no
+  estate at all when it could not read the volumes, qits-5465).
+- *What a leftover is*: a volume with the owner label; a directory `/work/rel-*`
+  whose work volume docker says does not exist; a git volume with the owner label
+  whose work volume does not exist. Its key is a request's (`names.IsRequestKey`),
+  and the estate does not hold it, purge its volumes or have a lease with it,
+  whatever the lease's desired state. It is at least 24 hours old (`LeftoverAge`):
+  docker's `CreatedAt`, or the directory's modification time (the keeper script
+  `Folders`). An age that is not known, or lies in the future, keeps it.
+- *All questions come first.* If docker or the keeper leaves one open, the look
+  removes nothing, says so once per cause, and keeps the names it knew. A node
+  without the release work volume gets neither that nor a keeper for a look.
+- *Found twice*: the first look logs each name at INFO, with its age and from
+  when it may be removed. A look at least 30 minutes later removes it, when every
+  look since found it and its key was not held in between, and logs it again just
+  before. The names are in memory only; a restart begins anew.
+- *How it goes* (`ReleaseWork.RemoveLeftover`): a leftover has no row, so
+  qits-system does not refuse a hold of it as it does during a purge. Therefore
+  the questions to the estate and to docker, the move, `docker volume rm` and the
+  git volume's removal are all behind one holding of the key's lock. An `Ensure`
+  that comes meanwhile waits, and then makes everything anew; one that came
+  before the move wins. A volume goes as in a purge (the shared part is
+  `ReleaseWork.begin`), a directory by the move alone, a git volume alone by
+  `docker volume rm`, never forced. A container, also a stopped one, that mounts
+  the volume or the git volume keeps all of it. A failure is a WARN, once per
+  cause, and is tried again at the next look.
+
+Tests: `leases/leftovers_test.go` (both reproductions), `volumes/leftovers_test.go`
+(the script in a real shell), `dispatch/leftovers_test.go`.
 
 **TargetVolumes** (`cb3d718`, `e449e42`): `exists(name, deadline)`;
 `ensureWork`/`ensureNode` wrapped with `Worded(..., "volume create", ...)`.
@@ -618,8 +698,9 @@ this time: ...`). Test: `EstateReconcileTest.aContainerOfTheRunnersThatBelongsTo
 and the removal parts of `aContainerDockerDoesNotAnswerForNeitherHoldsTheReportUpNorIsTakenForGone`.
 
 **Purge** (`cb3d718`, `e449e42`): the release work directory's purge goes
-through ReleaseWork (leases); its rm runs in the release work keeper (qits-5028) and the
-directory is not made again before the purge is over (see leases). Where the
+through ReleaseWork (leases): `ReleaseWorkPurging` moves the directory away
+before the volume is removed, and a false keeps the volume (qits-5456, see
+leases). Where the
 Go purge calls into the release work, use the leases area's function for it
 rather than a second copy.
 
@@ -719,10 +800,10 @@ on its own lane, and memory changes and ends never wait for a making turn.
 | # | Fault | Fix | Tests |
 |---|---|---|---|
 | 1 | A look over a refresh read the stopped container as EXITED once `replacing` was cleared | `containers.Changing/Settled/Unchanged` (Java `changing/settled/unsettled`): a sequence per listing; a container being changed, or changed since the listing began, is answered as last read and not inspected, also when its change began during its inspect. The launcher marks every stop/rm, create/start and end | `TestRvALookOverAReplacementNeverSaysExited`; `containers/changing_test.go` |
-| 2 | Close and SIGTERM cut every job at once; the successor read a cut replacement as EXITED 143 | `lanes.WithFinishing` + `Lanes.Finish`: on `Dispatcher.Close` new jobs are refused, queued ones skipped, the running job of a `lease/`, `node/work-volumes` or `node/purge` lane finishes for one docker deadline (`wiring.Run` waits that long plus 10 s), the rest is cut at once; a SIGTERM no longer cuts those lanes; a decommission still cuts all. `Launcher.Replaces` (Java `replaces()`): an exited container of another spec, mounts or generation than the estate's RUNNING entry is STARTING. The dispatcher reports no exit before the first estate. Go-only: the replacements under way are kept in the state file `lease-replacements`, so the next Go runner reports the stopped container STARTING and finishes the replacement even when the entry is its own again | `TestRvCloseLetsALaneFinishItsWork`, `TestRvACutReplacementIsNotTheLeasesExit`; `lanes/finish_test.go`, `leases/replacing_test.go`, `dispatch/handover_test.go` |
+| 2 | Close and SIGTERM cut every job at once; the successor read a cut replacement as EXITED 143 | `lanes.WithFinishing` + `Lanes.Finish`: on `Dispatcher.Close` new jobs are refused, queued ones skipped, the running job of a `lease/`, `node/work-volumes`, `node/purge` or `node/purged` lane finishes for one docker deadline (`wiring.Run` waits that long plus 10 s), the rest is cut at once; a SIGTERM no longer cuts those lanes; a decommission still cuts all. `Launcher.Replaces` (Java `replaces()`): an exited container of another spec, mounts or generation than the estate's RUNNING entry is STARTING. The dispatcher reports no exit before the first estate. Go-only: the replacements under way are kept in the state file `lease-replacements`, so the next Go runner reports the stopped container STARTING and finishes the replacement even when the entry is its own again | `TestRvCloseLetsALaneFinishItsWork`, `TestRvACutReplacementIsNotTheLeasesExit`; `lanes/finish_test.go`, `leases/replacing_test.go`, `dispatch/handover_test.go` |
 | 3 | STARTING without a detail (first convergence under way, or an old listing) | `Dispatcher.startingWhy`: the lane's own STARTING reason, else "its container is being made" while its lane works or worked since the listing began (`listing.began`), else "its container is not started yet" / "it has no container yet". Never nil | `TestRvALeaseBeingMadeSaysWhyItWaits`, `TestRvAnOldListingOfALeaseJustMadeSaysWhyItWaits`; `dispatch/waits_test.go` |
 | 4 | No limit on makings | `leases.Turns` (Java `LeaseLanes` turns): 3 makings, one per work volume (with a request's git volume), one image build (the builder); taken in `Launcher.run` before the old container goes and before create touches a volume, and before a made container is started. Never blocking: STARTING "waits for its turn to be made", silent, SilentMax standing still (`waited`), the pull started all the same; given in the order asked and the lease kicked. A turn ends with its convergence (`Turns.Run`); one not asked for again, or whose lane does not run within `GivenFor` (2 min, a skipped convergence), is dropped. Purges stay one lane. Inspects capped at 16 (`containers.InspectsAtOnce`; one that gets none within its deadline did not answer) | `TestRvMakingsAtOnce`; `leases/turns_test.go`, `containers/inspects_test.go` |
-| 5 | A purge removed the directory of a new hold | `Purger` asks `StillPurged` (newest estate) before each volume, says `ReleaseWorkPurging` before docker is asked; `ReleaseWork` counts holds per key, and `Remove` keeps the directory and the git volume when the key was held since the purge began (git volume under its own lock, which `EnsureGit` takes too). Differs from the review's "hold the key's lock over the whole purge": that would keep the new hold waiting, and the review's own test wants it made meanwhile | `TestRvAPurgeNeverRemovesTheDirectoryOfANewHold`; `volumes/purging_test.go`, `housekeeping/purgeguard_test.go`, `leases/purges_test.go` |
+| 5 | A purge removed the directory of a new hold | `Purger` asks `StillPurged` (newest estate) before each volume, asks `ReleaseWorkPurging` before docker is asked; `ReleaseWork` counts holds per key, and `Remove` keeps the git volume when the key was held since the purge began (git volume under its own lock, which `EnsureGit` takes too). Differs from the review's "hold the key's lock over the whole purge": that would keep the new hold waiting, and the review's own test wants it made meanwhile | `TestRvAPurgeNeverRemovesTheDirectoryOfANewHold`; `volumes/purging_test.go`, `housekeeping/purgeguard_test.go`, `leases/purges_test.go`. Since qits-5456 the directory is moved away before the volume goes, so a purge has nothing of a new hold's to remove: `leases/purgemove_test.go` |
 | 6 | After a late volume rm the runner believed the volume there | `Purging` forgets made/plain and marks the directory half removed (Java `purging`); only docker's clear refusal undoes it (`Kept`). While half removed `Ensure` asks docker every time (Java `found`); `HoldWorkVolumes` forgets a request volume docker does not list (`NotListed`) | `TestRvAVolumeDockerRemovedLateIsMadeAgain`; `volumes/purging_test.go` |
 | 7 | A lease ended while being made was reported ENDED, or missing | while its lane works or worked since the listing began, an ENDED entry, and a lease no longer listed, is STARTING "its container is being made" | `TestRvALeaseEndedWhileItIsMadeIsNotReportedEnded`; `TestALeaseNoLongerListedIsStartingWhileItsContainerIsMade` |
 | 8 | A cancel before the first estate removed a running lease | `convergeLease` does nothing before an estate came on this connection | `TestRvACancelBeforeTheFirstEstateRemovesNothing` |
@@ -750,7 +831,7 @@ format of the file.
 | # | Fault | Fix | Tests |
 |---|---|---|---|
 | N1 | `lease-replacements` held lease ids alone, so a stale mark (Go cut off, Java finished the replacement, Go back; or a successor that read the file while its predecessor was replacing) stopped and removed the healthy container made in the marked one's place | `Launcher.replacing` maps a lease to the id of the container that goes; the file holds one `<lease id>@<container id>` a line. `loadReplacing` drops every line that names no container (the old ids-only format, read as "no mark", and the file is rewritten without them); `run` honours a mark only for the container it names (`honoursMark`, short and full ids compare by prefix, `sameContainer`) and drops it otherwise; `Domain.Look` reports a stopped container STARTING only for a mark of its own id (`Replacing(lease, container)`). So a successor's in-memory mark can never outlive the replacement its predecessor finished: the container made has another id. The `@` makes a runner of the old format drop these lines too, rather than read them as lease ids | `TestRv2AStaleMarkRemovesNoHealthyWorkspace`, `TestRv2AMarkReadDuringAReplacementRemovesNotTheNewContainer`; `leases/marks_test.go` (the format, an old-format file removes nothing and is dropped for a running and a stopped container, a mark of another container is dropped, one of its own is honoured, `sameContainer`) |
-| N2 | `Quiescent` was `Busy() == 0` over all lanes, so on a slow docker the next inventory look was always queued before the last ended, and the runner never handed over and stayed draining | `Lanes.Idle(counts)`; `Dispatcher.Quiescent` counts only the lanes that change the node (`changesNode`): `lease/`, `exec/`, `docker/`, `node/converge`, `node/work-volumes`, `node/purge`, `node/mirror`, `node/buildplane`, `signin`. `report`, `usage`, `health` and `node/warm` are not counted (`readsOnly`). A key added later counts until it is named in `readsOnly`: waiting on a lane that reads only costs a later hand-over, and only one busy all the time keeps it off; not waiting on one that changes the node would start the successor in the middle of that change | `TestRv2ASlowLookDoesNotKeepTheRunnerFromHandingOver`, `TestRv2ControlAQuickLook`; `dispatch/quiescent_test.go` (every lane key's side, a convergence under way is not quiescent), `lanes/idle_test.go` |
+| N2 | `Quiescent` was `Busy() == 0` over all lanes, so on a slow docker the next inventory look was always queued before the last ended, and the runner never handed over and stayed draining | `Lanes.Idle(counts)`; `Dispatcher.Quiescent` counts only the lanes that change the node (`changesNode`): `lease/`, `exec/`, `docker/`, `node/converge`, `node/work-volumes`, `node/purge`, `node/purged`, `node/mirror`, `node/buildplane`, `signin`. `report`, `usage`, `health` and `node/warm` are not counted (`readsOnly`). A key added later counts until it is named in `readsOnly`: waiting on a lane that reads only costs a later hand-over, and only one busy all the time keeps it off; not waiting on one that changes the node would start the successor in the middle of that change | `TestRv2ASlowLookDoesNotKeepTheRunnerFromHandingOver`, `TestRv2ControlAQuickLook`; `dispatch/quiescent_test.go` (every lane key's side, a convergence under way is not quiescent), `lanes/idle_test.go` |
 | N3 | An ENDED lease converged again (every estate converges every listed lease) was reported STARTING ("being made") | `inventoryOf`: an unlisted entry whose last outcome is ENDED and whose entry is still ENDED is ENDED; the "being made" guard still holds for one whose end is converged for the first time | `TestRv2AnEndedLeaseStaysEndedWhileItIsConvergedAgain`; `dispatch/ended_test.go` |
 | N4 | `noEstate` was read when the report was built, so an estate that came during the first look let an exit read without one go out as EXITED | `listing.noEstate`, read in `look()` before the listing | `TestRv2AnEstateDuringTheFirstLookMakesNoExit` |
 | N5 | The successor removed its predecessor after one minute, while the predecessor's grace is a docker deadline (2 min) and more | `selfupdate.PredecessorWaitFor`: the docker deadline plus 30 s, a minute at least (150 s by default), set by `New` (`WithTiming` still overrides). Not done: holding the successor's lease lanes while the predecessor runs; both runners still converge for that time, as the review traced without a lost lease | `selfupdate/predecessorwait_test.go` |

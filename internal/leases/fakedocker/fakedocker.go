@@ -34,6 +34,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -75,8 +76,12 @@ type Fake struct {
 	volumeOpts map[string]map[string]string
 	// volumeMade is, by volume, which create made it (VolumeMade).
 	volumeMade map[string]int
-	modelled   bool
-	seq        int
+	// created is, by volume, docker's CreatedAt (VolumeCreated), and now what a
+	// volume create gives it, when set (Clock).
+	created  map[string]string
+	now      func() time.Time
+	modelled bool
+	seq      int
 	// Started, when set, is called at the start of every call (after it is recorded).
 	started func(argv []string)
 }
@@ -94,6 +99,7 @@ func New() *Fake {
 		volumes:    map[string]map[string]string{},
 		volumeOpts: map[string]map[string]string{},
 		volumeMade: map[string]int{},
+		created:    map[string]string{},
 	}
 }
 
@@ -234,6 +240,29 @@ func (f *Fake) Func(fn Func) *Fake {
 	return f
 }
 
+// Shell runs every `exec <container> /bin/sh -c <script> ...` in this machine's
+// own sh, with dir in the place of root in the script and chown 0:0 left out,
+// so a test sees what the script does to a real directory (qits-5456). It is
+// the one rule of the fake that forks a process.
+func (f *Fake) Shell(container, root, dir string) *Fake {
+	return f.Func(func(argv []string) (Answer, bool) {
+		if len(argv) < 5 || argv[0] != "exec" || argv[1] != container || argv[2] != "/bin/sh" || argv[3] != "-c" {
+			return Answer{}, false
+		}
+		script := strings.ReplaceAll(strings.ReplaceAll(argv[4], root, dir), "chown 0:0", ":")
+		cmd := exec.Command("sh", append([]string{"-c", script}, argv[5:]...)...)
+		var out, errs strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		err := cmd.Run()
+		a := Answer{Out: out.String(), Err: errs.String()}
+		if err != nil {
+			a.Code = 1
+			a.Err += err.Error()
+		}
+		return a, true
+	})
+}
+
 // Container seeds a container with labels.
 func (f *Fake) Container(name string, labels map[string]string) *Fake {
 	f.mu.Lock()
@@ -260,13 +289,46 @@ func (f *Fake) Volume(name string, labels map[string]string) *Fake {
 	return f
 }
 
+// VolumeAt is Volume for one that names a directory of the host.
+func (f *Fake) VolumeAt(name, directory string, labels map[string]string) *Fake {
+	f.Volume(name, labels)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumeOpts[name] = map[string]string{"device": directory}
+	return f
+}
+
 // DropVolume removes a volume as docker does behind the runner's back.
 func (f *Fake) DropVolume(name string) *Fake {
 	f.mu.Lock()
 	delete(f.volumes, name)
 	delete(f.volumeOpts, name)
+	delete(f.created, name)
 	f.mu.Unlock()
 	return f
+}
+
+// Clock gives every volume created from now on now's time as its CreatedAt.
+func (f *Fake) Clock(now func() time.Time) *Fake {
+	f.mu.Lock()
+	f.now = now
+	f.mu.Unlock()
+	return f
+}
+
+// SetVolumeCreated makes at docker's CreatedAt of a volume, as docker prints it.
+func (f *Fake) SetVolumeCreated(name, at string) *Fake {
+	f.mu.Lock()
+	f.created[name] = at
+	f.mu.Unlock()
+	return f
+}
+
+// VolumeCreated is a volume's CreatedAt, "" when none was given.
+func (f *Fake) VolumeCreated(name string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.created[name]
 }
 
 // VolumeMade tells one volume from a later one of the same name, as docker's
@@ -530,10 +592,25 @@ func (f *Fake) model(args []string) Answer {
 				f.volumeOpts[last] = optionsOf(args[2:])
 				f.seq++
 				f.volumeMade[last] = f.seq
+				delete(f.created, last)
+				if f.now != nil {
+					f.created[last] = f.now().Format(time.RFC3339)
+				}
 			}
 			return Answer{Out: last + "\n"}
 		case "ls":
 			return Answer{Out: lines(list(f.volumes, args[2:]))}
+		case "inspect":
+			if _, ok := f.volumes[last]; !ok {
+				return Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}
+			}
+			if len(args) > 3 && strings.Contains(args[3], `"device"`) {
+				return Answer{Out: f.volumeOpts[last]["device"] + "\n"}
+			}
+			if len(args) > 3 && args[3] == "{{.CreatedAt}}" {
+				return Answer{Out: f.created[last] + "\n"}
+			}
+			return Answer{Out: last + "\n"}
 		case "rm":
 			code, errs := 0, ""
 			for _, a := range args[2:] {
@@ -542,6 +619,7 @@ func (f *Fake) model(args []string) Answer {
 				}
 				if _, ok := f.volumes[a]; ok {
 					delete(f.volumes, a)
+					delete(f.created, a)
 				} else {
 					errs += "Error response from daemon: get " + a + ": no such volume\n"
 					code = 1

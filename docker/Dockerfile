@@ -42,7 +42,8 @@ RUN --mount=type=secret,id=qits-client-id \
     rm -f /tmp/qits-netrc; \
     exit "$status"
 COPY . .
-RUN GOPROXY=off go build -trimpath \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    GOPROXY=off go build -trimpath \
     -ldflags "-s -w -X qits.wohlben.eu/qits-system-runner-godaemon/internal/buildinfo.Version=${QITS_VERSION}" \
     -o /out/qits-system-runner ./cmd/qits-system-runner
 

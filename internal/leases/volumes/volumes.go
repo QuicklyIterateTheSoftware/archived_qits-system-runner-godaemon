@@ -46,6 +46,7 @@ const (
 	M2        = "m2"
 	Pnpm      = "pnpm"
 	NodeGit   = "node-git"
+	GoCache   = "go"
 	// WorkKeyLabelSuffix is qits.system.runner.work-key's suffix.
 	WorkKeyLabelSuffix = "work-key"
 	// ProjectLabelSuffix is qits.system.runner.project's suffix.
@@ -115,6 +116,11 @@ func (v *Volumes) Pnpm() string {
 
 // NodeGit is qits-system-runner-node-git-<id8> (qits-3003), never in the mounts hash.
 func (v *Volumes) NodeGit() string { return v.node(NodeGit) }
+
+// GoCache is qits-system-runner-go-<id8> (qits-5474), the Go cache the release
+// containers of this node share; never in the mounts hash, so a container made
+// without it runs on.
+func (v *Volumes) GoCache() string { return v.node(GoCache) }
 
 // RetiredCICaches is the removed CI caches as this runner named them.
 func (v *Volumes) RetiredCICaches() []string {

@@ -214,7 +214,7 @@ func (l *Launcher) WorkVolumeOf(entry protocol.LeaseEntry) (string, error) {
 	return l.volumes.Work(deref(entry.WorkVolume))
 }
 
-// MirrorWaited reports whether a create waited for the node mirror's git
+// MirrorWaited reports whether a create waited for the node mirror
 // since the last ask, which clears it (qits-4030).
 func (l *Launcher) MirrorWaited() bool {
 	l.mu.Lock()
@@ -623,8 +623,8 @@ const (
 // has no turn and so did nothing. Every release request of the node needs it,
 // so it goes only once the new image is here (gigabytes, minutes on a slow
 // line). A pull that fails is tried again from a later estate, as the pulls
-// say. It does not wait for the steps that run in it: qits-release drains a
-// release container before it changes its spec (qits-5338). Never waits on the
+// say. It does not wait for the steps that run in it: qits-release drains the
+// preparers before it changes their spec (qits-5338). Never waits on the
 // pull, and holds nothing but this lease's lane.
 func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, replace func() bool) preparerFate {
 	leaseID := entry.LeaseID
@@ -985,7 +985,6 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	}
 	// qits-3959: a request lease that builds its images itself, with user namespaces of its own
 	var nested *docker.UserNamespaces
-	registries := ""
 	if policy.ImageBuilder(&spec) {
 		uid, _ := strconv.Atoi(deref(spec.User))
 		ns, err := l.userns.Get(uid)
@@ -993,11 +992,8 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			return l.failed(leaseID, "its image builder cannot be given user namespaces: "+err.Error())
 		}
 		nested = &ns
-		if l.deps.BuildPlane != nil {
-			registries = l.deps.BuildPlane.RegistryToml()
-		}
 	}
-	// qits-4030: never made while the mirror's git is on but not routed
+	// qits-4030, qits-5510: never made while a part of the mirror it is given at its create is on but not routed
 	var gitEnv map[string]string
 	var views []docker.VolumeView
 	if l.deps.Mirror != nil {
@@ -1018,13 +1014,18 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	delete(l.awaitingMirror, leaseID)
 	l.mu.Unlock()
 	m := slots.Mounts{WorkVolume: workVolume, Credential: l.volumes.Credential(), M2: l.volumes.M2(),
-		PNPM: l.volumes.Pnpm(), NodeGit: l.volumes.NodeGit()}
+		PNPM: l.volumes.Pnpm(), NodeGit: l.volumes.NodeGit(), GoCache: l.volumes.GoCache()}
 	if (policy.Step || policy.Type == protocol.SlotImageBuild) && !policy.Preparer() {
 		m = m.WithWorkKey(deref(entry.WorkVolume))
 	}
 	var artifacts map[string]string
 	if l.deps.Mirror != nil {
 		artifacts = l.deps.Mirror.Artifacts(policy.NodeArtifacts)
+	}
+	registries := ""
+	if nested != nil && l.deps.BuildPlane != nil {
+		// after the wait: the mirror's image cache is in them by then (qits-5510)
+		registries = l.deps.BuildPlane.RegistryToml()
 	}
 	var kvm *slots.KVMDevice
 	if len(spec.Requires) > 0 && l.deps.KVM != nil {
@@ -1089,7 +1090,11 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			}
 		}
 	case policy.WorkVolume && entry.Adopt == nil:
-		if work := l.volumes.EnsureWork(ctx, driver, deref(entry.WorkVolume), deadline); !work.OK {
+		ensure := l.volumes.EnsureWork
+		if strings.HasPrefix(deref(entry.WorkVolume), protocol.ReleaseWorkKeyPrefix) {
+			ensure = l.releaseWork.EnsurePlain
+		}
+		if work := ensure(ctx, driver, deref(entry.WorkVolume), deadline); !work.OK {
 			return l.unable(leaseID, "docker could not create the volume "+workVolume+": "+names.Brief(work.Detail), true)
 		}
 	}
@@ -1102,7 +1107,7 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if why := l.network.Ensure(ctx); why != "" {
 		return l.unable(leaseID, names.Brief(why), true)
 	}
-	// A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
+	// A RELEASE lease (qits-3372) mounts its work volume and the node's Go cache (qits-5474).
 	var nodeVolumes []string
 	if policy.AgentVolumes() {
 		nodeVolumes = append(nodeVolumes, l.volumes.Owned()...)
@@ -1110,6 +1115,9 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if policy.NodeGit {
 		// qits-3003: made here too, labelled, so the -v never makes it unlabelled
 		nodeVolumes = append(nodeVolumes, l.volumes.NodeGit())
+	}
+	if policy.Type == protocol.SlotRelease {
+		nodeVolumes = append(nodeVolumes, l.volumes.GoCache())
 	}
 	for _, node := range nodeVolumes {
 		if made := l.volumes.EnsureNode(ctx, driver, node, deadline); !made.OK {

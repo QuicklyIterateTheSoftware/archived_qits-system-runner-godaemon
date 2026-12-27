@@ -1,8 +1,8 @@
 // Package lanes runs work on ordered lanes: jobs on one key run one after
 // another in submission order, jobs on different keys run concurrently. It is
 // how the dispatcher converges each lease independently: one lane per lease id
-// (and per lease's execs), node-level work on lanes of its own, so a slow
-// docker call on one lease never delays another lease's memory change, exec,
+// (and one for its image builds), node-level work on lanes of its own, so a slow
+// docker call on one lease never delays another lease's memory change,
 // report or teardown, while two changes to one lease never overtake each other.
 //
 // A lane's goroutine exists only while it has work, so a lease that ended

@@ -550,6 +550,57 @@ func TestTheScriptReadsWithADigestAndRenamesOnlyWhileTheFileIsUnchanged(t *testi
 	}
 }
 
+// One sign-in is for every target: a volume without a login gets the placeholder.
+func TestATargetWithoutALoginGetsThePlaceholder(t *testing.T) {
+	const good = `{"held":true,"usable":true,"expiresAt":1,"scopes":["user:inference","user:profile"],` +
+		`"subscriptionType":"max","rateLimitTier":"tier","lastRefreshError":null}`
+	for name, c := range map[string]struct {
+		status, write int
+		body          string
+		want          Kind
+		writes        bool
+	}{
+		"held":          {200, 0, good, KindPlaceholder, true},
+		"not written":   {200, 1, good, KindMissing, true},
+		"a login came":  {200, ChangedExit, good, KindMissing, true},
+		"not held":      {200, 0, `{"held":false}`, KindMissing, false},
+		"not usable":    {200, 0, `{"held":true,"usable":false,"lastRefreshError":null}`, KindMissing, false},
+		"not refreshed": {200, 0, `{"held":true,"usable":true,"lastRefreshError":"invalid_grant"}`, KindMissing, false},
+		"no answer":     {503, 0, "", KindMissing, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHandOver(t)
+			f.door.getStatus, f.door.getBody = c.status, c.body
+			f.answerFor("run", "read", MissingExit, "", "")
+			f.answerFor("run", "write", c.write, "", "")
+			if got := f.handOver(); got != c.want {
+				t.Errorf("HandOver = %s, want %s", got, c.want)
+			}
+			args := strings.Join(f.fake.Joined(), "\n")
+			if wrote := strings.Contains(args, Placeholder); wrote != c.writes || len(f.door.puts) != 0 {
+				t.Errorf("wrote %v, puts %d", wrote, len(f.door.puts))
+			}
+			if c.writes && (!strings.Contains(args, `"scopes":["user:inference","user:profile"],"subscriptionType":"max","rateLimitTier":"tier"`) ||
+				!strings.Contains(args, noFile)) {
+				t.Error("the placeholder or its condition is wrong: " + args)
+			}
+		})
+	}
+}
+
+func TestThePlaceholderOfAJoinNeverReplacesAFile(t *testing.T) {
+	config := t.TempDir()
+	if code, _ := runCredentialScript(t, config, "write", placeholderLogin, noFile); code != 0 {
+		t.Fatal(code)
+	}
+	if code, _ := runCredentialScript(t, config, "write", "{}", noFile); code != ChangedExit {
+		t.Fatal(code)
+	}
+	if b, _ := os.ReadFile(filepath.Join(config, ".credentials.json")); string(b) != placeholderLogin+"\n" {
+		t.Fatal(string(b))
+	}
+}
+
 // --- nothing to hand over ----------------------------------------------------------------------
 
 func TestNoFileAPlaceholderOrAnUnreadableFileHandsNothingOver(t *testing.T) {

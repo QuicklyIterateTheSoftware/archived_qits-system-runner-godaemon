@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
@@ -241,25 +242,33 @@ func (a *Area) openState(ctx context.Context) {
 	if image == "" {
 		return
 	}
+	volume, err := a.servedVolume(ctx)
+	if err != nil || volume == "" {
+		return // asked again at the next look
+	}
 	spec := a.helpers.Removed(image, a.helpers.Name(a.writer)).Network("none").
-		Volume(a.stateVolume+":"+OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
+		Volume(volume+":"+OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
 	opened := a.help(ctx, spec, "")
 	if !opened.OK() {
 		a.log.Warn(fmt.Sprintf("system-runner could not make %s readable for its release leases, so their checkouts"+
-			" borrow no objects from it: %s", a.stateVolume, names.Brief(opened.Detail())))
+			" borrow no objects from it: %s", volume, names.Brief(opened.Detail())))
 		return
 	}
 	a.mu.Lock()
 	a.stateOpen = true
 	a.mu.Unlock()
-	a.log.Info(fmt.Sprintf("system-runner made %s readable for its release leases", a.stateVolume))
+	a.log.Info(fmt.Sprintf("system-runner made %s readable for its release leases", volume))
 }
 
 // help runs one helper (qits-4386 part 4): a unique name, the owner label, and
 // on a timeout its container removed in the background; file is what it
 // writes ("" none), written again at the next look.
 func (a *Area) help(ctx context.Context, spec docker.HostRunSpec, file string) runner.DockerResult {
-	r := a.helpers.Run(ctx, spec, a.docker.Deadline)
+	return a.helpFor(ctx, spec, file, a.docker.Deadline)
+}
+
+func (a *Area) helpFor(ctx context.Context, spec docker.HostRunSpec, file string, deadline time.Duration) runner.DockerResult {
+	r := a.helpers.Run(ctx, spec, deadline)
 	if r.TimedOut {
 		a.mu.Lock()
 		a.timedOutHelpers[spec.Name] = true
@@ -396,6 +405,32 @@ func (a *Area) publishRelease(values []KV) {
 
 // --- what leases read ------------------------------------------------------------------------
 
+// ReleaseWaitsFor is why a release lease's image build must not begin now under cfg
+// (qits-3986): the parts it runs that are not routed yet; "" when none.
+func (a *Area) ReleaseWaitsFor(cfg *protocol.NodeMirror) string {
+	if cfg == nil || !cfg.Any() || Refusal(*cfg) != "" {
+		return ""
+	}
+	a.mu.Lock()
+	arts, git := len(a.leaseArtifacts), a.leaseGit
+	a.mu.Unlock()
+	var parts []string
+	if cfg.Artifacts && arts == 0 {
+		parts = append(parts, "artifacts")
+	}
+	if cfg.Git && git == "" {
+		parts = append(parts, "git")
+	}
+	if cfg.Images && a.ImageCacheGateway(cfg) == "" {
+		parts = append(parts, "image cache")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "the node mirror does not serve its " + strings.Join(parts, ", ") +
+		" yet; an image build reads through it only, so it waits"
+}
+
 // GitWaitsFor is why a release container that sees the git mirror's objects
 // is not made now (qits-4030); "" while git is routed, off or refused.
 func (a *Area) GitWaitsFor(cfg *protocol.NodeMirror) string {
@@ -409,6 +444,15 @@ func (a *Area) gitWaitsLocked(cfg *protocol.NodeMirror) string {
 		return ""
 	}
 	return "the node mirror does not serve its git yet; a release container that reads its objects is made once it does"
+}
+
+// artifactsWaitsLocked is why a lease that gets the mirror's addresses in its
+// environment is not made now (qits-5510); "" while the artifacts are routed, off or refused.
+func (a *Area) artifactsWaitsLocked(cfg *protocol.NodeMirror) string {
+	if cfg == nil || !cfg.Artifacts || Refusal(*cfg) != "" || len(a.leaseArtifacts) > 0 {
+		return ""
+	}
+	return "the node mirror does not serve its artifacts yet; a container that reads them through it is made once it does"
 }
 
 // ImageCacheGateway is the build network's gateway the image part binds for
@@ -438,6 +482,14 @@ func (a *Area) Artifacts(kind names.NodeArtifacts) map[string]string {
 		values[names.NodeGitURL] = a.leaseGit
 	}
 	return values
+}
+
+// ReleaseWaits is the leases port: why a release lease's image build waits for the mirror now.
+func (a *Area) ReleaseWaits() string {
+	if a.holding() {
+		return HoldWaits
+	}
+	return a.ReleaseWaitsFor(a.current())
 }
 
 func (a *Area) current() *protocol.NodeMirror {

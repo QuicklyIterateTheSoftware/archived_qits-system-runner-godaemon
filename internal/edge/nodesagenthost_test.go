@@ -30,7 +30,14 @@ case "$1" in
     grep -q crash "$c" && { echo activating; exit 3; }
     echo active ;;
   show)
-    if grep -q crash "$c"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else echo 42; fi ;;
+    [ -f "$H/show-fails" ] && { cat "$H/show-fails"; [ ! -s "$H/show-fails" ]; exit; }
+    case "$*" in
+      *NRestarts*) [ ! -f "$H/count-fails" ] || exit 1 ;;
+    esac
+    case "$*" in
+      *NRestarts*) [ -f "$H/old-systemd" ] || cat "$H/restarts" 2>/dev/null || echo 0; exit 0 ;;
+    esac
+    if grep -q crash "$c"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else cat "$H/pid" 2>/dev/null || echo 42; fi ;;
   *) echo "$*" >> "$H/systemctl.log" ;;
 esac
 `
@@ -123,7 +130,14 @@ func (m agentMachine) run(t *testing.T, args ...string) scriptRun {
 
 func (m agentMachine) install(t *testing.T, program string) scriptRun {
 	write(t, filepath.Join(m.dir, "state", StagedAgent), program)
-	return m.run(t, "install", Sha256([]byte(program)), Sha256([]byte(readFile(t, m.program))))
+	r := m.run(t, "install", Sha256([]byte(program)), Sha256([]byte(readFile(t, m.program))))
+	if r.exit == 0 || r.exit == agentDockerDown {
+		run := startedRun(r.out)
+		check(t, run != nil && run.PID == 42 && run.Restarts == 0 && run.Boot != "", "it says which run it started", r.out)
+		_, r.out, _ = strings.Cut(r.out, "\n")
+	}
+	check(t, !exists(m.program+".swap"), "the update is settled")
+	return r
 }
 
 func (m agentMachine) log(t *testing.T) string {
@@ -243,6 +257,13 @@ func TestTheAgentsHelper(t *testing.T) {
 	fake.prefix("docker run", ok("no such thing"))
 	_, okay = h.ReadAgent(bg)
 	eq(t, false, okay)
+	fake.prefix("docker run", ok(sha+" 7 1 b1"))
+	look, err := h.LookAgent(bg)
+	check(t, err == nil)
+	eq(t, agentLook{SHA256: sha, Run: agentRun{PID: 7, Restarts: 1, Boot: "b1"}}, look)
+	fake.prefix("docker run", failed(13, "systemd does not say how nodes-agent runs"))
+	_, err = h.LookAgent(bg)
+	check(t, err != nil && err.Error() == "exit 13, systemd does not say how nodes-agent runs", err)
 	h.image = func(context.Context) string { return "" }
 	check(t, !h.InstallAgent(bg, sha, sha).OK())
 }
@@ -265,13 +286,14 @@ func TestTheAgentScriptSaysWhenTheOldOneIsNotBack(t *testing.T) {
 		"install, no space to keep the old unit":    {"cp", "*service.old", false, next, 11, "could not keep the old program", old, oldUnit, 0},
 		"install, the program is not swapped":       {"mv", "*nodes-agent.new*", false, next, 11, "could not swap", old, oldUnit, 0},
 		"install, the unit is not swapped":          {"mv", "*service.new*", false, next, 11, "could not swap", old, oldUnit, 0},
-		"install, the program does not come back":   {"mv", "*nodes-agent.old*", false, crash, 22, "the old program could not be put back", crash, "# of crash", 1},
-		"install, the unit does not come back":      {"mv", "*service.old*", false, crash, 22, "the old program could not be put back", old, "# of crash", 2},
+		"install, the program does not come back":   {"mv", "*nodes-agent.old*", false, crash, 22, "still installed, with the old unit", crash, oldUnit, 2},
+		"install, the unit does not come back":      {"mv", "*service.old*", false, crash, 22, "the old program could not be put back", crash, "# of crash", 1},
 		"install, neither swapped nor back":         {"mv", "*service.new*|*nodes-agent.old*", false, next, 22, "the old program could not be put back", next, oldUnit, 0},
 		"install, coming back needs no space":       {"cp", "*.old*.new", false, crash, 20, "rolled back", old, oldUnit, 2},
 		"restore, it needs no space":                {"cp", "*", true, next, 0, "restored", old, oldUnit, 2},
 		"restore, the program does not come back":   {"mv", "*", true, next, 22, "the old program could not be put back", next, "# of new", 1},
-		"restore, the unit does not come back":      {"mv", "*service*", true, next, 22, "the old program could not be put back", old, "# of new", 2},
+		"restore, only the unit comes back":         {"mv", "*nodes-agent.old*", true, next, 22, "still installed, with the old unit", next, oldUnit, 2},
+		"restore, the unit does not come back":      {"mv", "*service*", true, next, 22, "the old program could not be put back", next, "# of new", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := joinedAgent(t, old)
@@ -424,4 +446,122 @@ func TestTheAgentsRollbackLeavesTheServiceForContainers(t *testing.T) {
 	eq(t, old, readFile(t, m.program))
 	eq(t, handUnit, readFile(t, m.docker))
 	check(t, !strings.Contains(m.log(t), "nodes-agent-docker"), m.log(t))
+}
+
+func TestTheAgentScriptLooks(t *testing.T) {
+	old := anAgent(buildA, "old")
+	m := joinedAgent(t, old)
+	look := func() agentLook {
+		t.Helper()
+		r := m.run(t, "look")
+		eq(t, 0, r.exit)
+		got, err := parseLook(r.out)
+		check(t, err == nil, r.out)
+		return got
+	}
+	got := look()
+	eq(t, Sha256([]byte(old)), got.SHA256)
+	eq(t, agentRun{PID: 42, Restarts: 0, Boot: got.Run.Boot}, got.Run)
+	write(t, filepath.Join(m.dir, "host/restarts"), "3\n")
+	eq(t, 3, look().Run.Restarts)
+	write(t, filepath.Join(m.dir, "host/old-systemd"), "")
+	eq(t, -1, look().Run.Restarts, "a systemd without the counter")
+	write(t, filepath.Join(m.dir, "host/pid"), "0\n")
+	eq(t, 0, look().Run.PID, "a real 0")
+
+	// systemd that does not answer is no agent without a process.
+	for _, c := range [][2]string{{"show-fails", ""}, {"show-fails", "Failed to connect to bus"}, {"count-fails", ""}} {
+		file := filepath.Join(m.dir, "host", c[0])
+		write(t, file, c[1])
+		r := m.run(t, "look")
+		eq(t, 13, r.exit, c)
+		check(t, strings.Contains(r.out, "systemd does not say how nodes-agent runs"), r.out)
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(m.dir, "host/stopped"), "")
+	eq(t, agentLook{Why: "stopped"}, look())
+	eq(t, "", m.log(t), "a look changes nothing")
+	check(t, agentHelper.leftover(`running|["-c","x","sh","look"]`), "one that hangs may be removed")
+	check(t, !agentHelper.leftover(`running|["-c","x","sh","mend"]`))
+	for _, bad := range []string{"", "x", got.SHA256 + " 1 2", got.SHA256 + " a 2 b", got.SHA256 + " 1 b b"} {
+		_, err := parseLook(bad)
+		check(t, err != nil, bad)
+	}
+}
+
+// The helper is killed at each rename of an update and of the way back. What it leaves is never the old program with the new
+// unit, and mend makes the old pair of it, also when that is killed again.
+func TestAnUpdateThatIsCutOffLeavesAPairThatFits(t *testing.T) {
+	const oldUnit = "[Service]\n# the old unit\n"
+	old, next, crash := anAgent(buildA, "old"), anAgent(buildB, "new"), anAgent(buildB, "crash")
+	// killed ends the helper in the place of the renaming that matches.
+	killed := func(t *testing.T, m agentMachine, pattern string) {
+		if err := os.MkdirAll(filepath.Join(m.dir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stub(t, filepath.Join(m.dir, "bin/mv"), "#!/bin/sh\ncase \"$*\" in "+pattern+") kill -9 $PPID; exit 1;; esac\nexec /bin/mv \"$@\"\n")
+	}
+	fits := func(t *testing.T, m agentMachine) {
+		t.Helper()
+		check(t, readFile(t, m.program) != old || readFile(t, m.unit) == oldUnit, "the old program with the new unit")
+	}
+	for name, c := range map[string]struct {
+		pattern, program string
+		restore          bool
+	}{
+		"install, before the program":  {"*nodes-agent.new*", next, false},
+		"install, before the unit":     {"*service.new*", next, false},
+		"way back, before the unit":    {"*service.old*", crash, false},
+		"way back, before the program": {"*nodes-agent.old*", crash, false},
+		"restore, before the unit":     {"*service.old*", next, true},
+		"restore, before the program":  {"*nodes-agent.old*", next, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := joinedAgent(t, old)
+			sha := Sha256([]byte(c.program))
+			if c.restore {
+				eq(t, 0, m.install(t, c.program).exit)
+				killed(t, m, c.pattern)
+				eq(t, -1, m.run(t, "restore", sha).exit)
+			} else {
+				write(t, filepath.Join(m.dir, "state", StagedAgent), c.program)
+				killed(t, m, c.pattern)
+				eq(t, -1, m.run(t, "install", sha, Sha256([]byte(old))).exit)
+			}
+			fits(t, m)
+			write(t, filepath.Join(m.dir, "host/systemctl.log"), "")
+			eq(t, scriptRun{0, "half"}, m.run(t, "read"))
+			eq(t, scriptRun{10, "half"}, m.run(t, "install", sha, Sha256([]byte(readFile(t, m.program)))), "not over a half one")
+
+			killed(t, m, "*nodes-agent.old*")
+			if m.run(t, "mend").exit == -1 {
+				fits(t, m)
+				eq(t, scriptRun{0, "half"}, m.run(t, "read"))
+			}
+			if err := os.Remove(filepath.Join(m.dir, "bin/mv")); err != nil {
+				t.Fatal(err)
+			}
+			if m.run(t, "read").out == "half" {
+				eq(t, scriptRun{0, "mended"}, m.run(t, "mend"))
+			}
+			eq(t, old, readFile(t, m.program))
+			eq(t, oldUnit, readFile(t, m.unit))
+			eq(t, scriptRun{0, Sha256([]byte(old)) + " " + buildA}, m.run(t, "read"))
+			eq(t, 0, len(m.leftovers(t)))
+			check(t, strings.Contains(m.log(t), "restart nodes-agent\n"), "the old program runs, not only lies there")
+			eq(t, 10, m.run(t, "mend").exit, "once")
+		})
+	}
+}
+
+// A person has installed the agent anew after an update was cut off: that one is not touched.
+func TestAMarkOfAnotherAgentIsNone(t *testing.T) {
+	m := joinedAgent(t, anAgent(buildA, "by hand"))
+	write(t, m.program+".swap", buildA+" "+buildB+"\n")
+	write(t, m.program+".old", "older")
+	eq(t, 10, m.run(t, "mend").exit)
+	check(t, m.run(t, "read").out != "half")
+	eq(t, scriptRun{0, "updated"}, m.install(t, anAgent(buildB, "new")))
 }

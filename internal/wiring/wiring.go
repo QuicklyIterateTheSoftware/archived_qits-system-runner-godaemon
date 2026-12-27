@@ -57,6 +57,11 @@ func housekeepingOptions(l leases.Leases) housekeeping.Options {
 	if p, ok := l.(interface{ ProtectedImages() []string }); ok {
 		opts.ProtectedImages = p.ProtectedImages
 	}
+	if c, ok := l.(interface {
+		CleanBuilder(ctx context.Context, dryRun bool, pins []string) (int64, string, string)
+	}); ok {
+		opts.CleanBuilder = c.CleanBuilder
+	}
 	return opts
 }
 
@@ -85,11 +90,11 @@ func newNodeMirror(env runner.Env, bp buildplane.BuildPlane, registry nodemirror
 	return nm
 }
 
-// useCommands has the mirror's end wait for the leases' release containers (qits-5199, qits-5338).
-func useCommands(nm nodemirror.NodeMirror, l leases.Leases) {
+// useReaders has the mirror's end wait for the leases' release steps and image builds (qits-5199, qits-5338).
+func useReaders(nm nodemirror.NodeMirror, l leases.Leases) {
 	a, mirror := nm.(*nodemirror.Area)
-	if c, ok := l.(nodemirror.Commands); ok && mirror {
-		a.UseCommands(c)
+	if c, ok := l.(nodemirror.Readers); ok && mirror {
+		a.UseReaders(c)
 	}
 }
 
@@ -159,6 +164,7 @@ func (s *sessionRef) Held() []runner.LeaseID {
 	return s.rt.Held()
 }
 func (s *sessionRef) Quarantined() bool { return s.rt != nil && s.rt.Quarantined() }
+func (s *sessionRef) Draining() bool    { return s.rt != nil && s.rt.Draining() }
 func (s *sessionRef) Connected() bool   { return s.rt != nil && s.rt.Connected() }
 func (s *sessionRef) Bearer(ctx context.Context) (string, error) {
 	if s.rt == nil {
@@ -210,7 +216,7 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	// leases.DepsOf picks each port off the area that serves it: resolvers and networking from edge,
 	// KVM from facts, the registry pull, FirstRun from the sign-ins, the build plane and the mirror.
 	l := newLeases(env, e, f, registry, si, bp, nm)
-	useCommands(nm, l)
+	useReaders(nm, l)
 	areas := dispatch.Areas{
 		Leases:       l,
 		Housekeeping: newHousekeeping(env, l, l.Passes()),
@@ -314,6 +320,6 @@ var (
 	_ leases.Mirror       = (*nodemirror.Area)(nil)
 	_ nodemirror.Registry = (*selfupdate.RegistryLogin)(nil)
 	_ nodemirror.Plane    = (*buildplane.Area)(nil)
-	_ nodemirror.Commands = (*leases.Domain)(nil)
+	_ nodemirror.Readers  = (*leases.Domain)(nil)
 	_ signin.Registry     = (*selfupdate.RegistryLogin)(nil)
 )

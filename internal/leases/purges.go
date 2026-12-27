@@ -21,9 +21,8 @@ func (d *Domain) WorkVolumeOf(entry protocol.LeaseEntry) (string, bool) {
 	return v, true
 }
 
-// ReleaseWorkPurged removes a RELEASE request's bound git volume and its
-// directory in the release work volume once its volume was purged
-// (qits-3510, qits-3601). Any other work key is left alone.
+// ReleaseWorkPurged removes a RELEASE request's bound git volume once its
+// volume was purged (qits-3510). Any other work key is left alone.
 func (d *Domain) ReleaseWorkPurged(ctx context.Context, workKey string) {
 	if !strings.HasPrefix(workKey, protocol.ReleaseWorkKeyPrefix) {
 		return
@@ -46,11 +45,20 @@ func (d *Domain) StillPurged(volume string) bool {
 	return true
 }
 
-// ReleaseWorkPurging is said before a request's volume is removed (qits-4383).
-func (d *Domain) ReleaseWorkPurging(workKey string) {
-	if strings.HasPrefix(workKey, protocol.ReleaseWorkKeyPrefix) {
-		d.releaseWork.Purging(workKey)
-	}
+// ReleaseWorkPurging moves the directory of a request away before its volume
+// is removed (qits-5456); false when the volume must stay for now.
+func (d *Domain) ReleaseWorkPurging(ctx context.Context, volume, workKey string) bool {
+	return d.releaseWork.Purging(ctx, workKey, func() bool { return d.StillPurged(volume) }, d.env.Docker.Deadline)
+}
+
+// SweepPurged deletes the directories the purges moved away (qits-5456).
+func (d *Domain) SweepPurged(ctx context.Context) {
+	d.releaseWork.Sweep(ctx, d.env.Docker.Deadline)
+}
+
+// SweepGoCache deletes the node's Go caches of past days (qits-5474).
+func (d *Domain) SweepGoCache(ctx context.Context) {
+	d.releaseWork.SweepGo(ctx, d.env.Docker.Deadline)
 }
 
 // ReleaseWorkKept is said when docker refused to remove a request's volume.

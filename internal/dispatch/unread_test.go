@@ -165,3 +165,33 @@ func TestALeaseThatBecomesUnreadableWhileItIsMadeIsNotFailed(t *testing.T) {
 		}
 	}
 }
+
+// qits-5467: the estate's purge barrier waits on the leases the estate converges, never on the lane
+// of an unreadable one: a marker there would make it read as busy, and so as STARTING, not FAILED.
+// The lane of "bad" is held here, so a marker queued on it would keep the barrier, and with it the
+// estate's purge, shut for as long as the hold lasts.
+func TestAnUnreadableLeaseIsNotHeldByTheEstatesBarrier(t *testing.T) {
+	l := &slowLeases{}
+	hk := &purgingHousekeeping{}
+	d, s := newDispatcherAreas(t, func(runner.Env) leases.Leases { return l }, func(a *Areas) {
+		hk.Stub = a.Housekeeping.(*housekeeping.Stub)
+		a.Housekeeping = hk
+	})
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+
+	hold := make(chan struct{})
+	held := make(chan struct{})
+	d.lanes.Submit(LeaseLane("bad"), func(context.Context) { close(held); <-hold })
+	<-held
+	defer close(hold)
+
+	e := unreadEstate("bad", "new")
+	e.Purges = []string{"vol-1"}
+	d.OnFrame(ctx, e, s)
+	waitFor(t, "the readable lease started", func() bool { _, ok := l.seen("converge done", "new"); return ok })
+	waitFor(t, "the estate's purge, although the unreadable lease's lane is held", func() bool {
+		return slices.Contains(hk.volumes(), "vol-1")
+	})
+}

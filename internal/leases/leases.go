@@ -45,8 +45,8 @@ type Look struct {
 	Volumes []string
 }
 
-// Leases is the area's interface. Concurrency: Converge and Remove are called
-// on per-lease lanes (never twice at once for one lease id, never
+// Leases is the area's interface. Concurrency: Converge, Remove and ImageBuild
+// are called on per-lease lanes (never twice at once for one lease id, never
 // waiting on another lease); every other method is node-level and must return
 // quickly or do its slow part on its own goroutine.
 type Leases interface {
@@ -65,6 +65,19 @@ type Leases interface {
 	// volume create never holds a lease. Converge must still ensure the work
 	// volume of the lease it converges (idempotently).
 	HoldWorkVolumes(ctx context.Context, e protocol.Estate) error
+	// SweepPurged deletes the release work directories that purges, also an
+	// earlier runner's, moved away (qits-5456). Called after every estate's
+	// purges on a lane of its own, since a deletion may be slow; it asks docker
+	// nothing when none is left. Never fails; a failure is the area's log line.
+	SweepPurged(ctx context.Context)
+	// SweepGoCache deletes the node's Go caches of past days (qits-5474).
+	SweepGoCache(ctx context.Context)
+	// LookForLeftovers removes the request volumes and release work directories
+	// that no estate names (qits-5464, leftovers.go). Called before SweepPurged,
+	// on its lane; most calls return at once, as a look is due every half hour.
+	// newest is the newest estate, and whether it may be used for this now; it
+	// is asked again right before each removal. Never fails.
+	LookForLeftovers(ctx context.Context, newest func() (protocol.Estate, bool))
 	// Converge brings one lease to its entry: create, start, recreate on a new
 	// specHash, apply a memory change (memoryGeneration), stop when ENDED.
 	// images is the Ack's slot-image prefixes (blank already read as nil).
@@ -77,6 +90,13 @@ type Leases interface {
 	// Look lists the lease containers and work volumes for the inventory.
 	// An error means "do not send an inventory now".
 	Look(ctx context.Context) (Look, error)
+	// ImageBuild begins or ends an image build of a release lease on the
+	// node's shared builder (qits-5338, imagebuilds.go). Called on a lane of
+	// the lease's image builds.
+	ImageBuild(ctx context.Context, request protocol.SharedImageBuild) protocol.ImageBuildResult
+	// SharesBuilder is whether ImageBuild can have a builder to give: the
+	// hello's sharedBuilder.
+	SharesBuilder() bool
 	// StopAll stops every running lease container (decommission).
 	StopAll(ctx context.Context)
 	// Teardown is the area's named objects for the decommission (the lease network).

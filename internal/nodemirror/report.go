@@ -53,7 +53,7 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 		}
 	}
 	if hold, ok := data["hold"].(map[string]any); ok {
-		detail += fmt.Sprintf(", to be stopped since %s, no image build is made while %s", hold["since"], hold["waits"])
+		detail += fmt.Sprintf(", to be stopped since %s, no image build starts while %s", hold["since"], hold["waits"])
 	}
 	return runner.CheckResult{OK: true, Detail: detail, Data: data}
 }

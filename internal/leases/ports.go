@@ -66,14 +66,18 @@ type Networking interface {
 
 // Mirror is what a lease takes of the node mirror (nodemirror:
 // NodeMirrorPlane.artifactsFor, NodeGitObjectsView). Missing: every spec's
-// own artifacts values, no wait for the mirror's git, no objects.
+// own artifacts values, no wait for the mirror, no objects.
 type Mirror interface {
 	// Artifacts is the mirror's values a lease created now gets for its type's NodeArtifacts; nil for none.
 	Artifacts(kind names.NodeArtifacts) map[string]string
-	// GitWaits is why a lease's create waits for the mirror's git (qits-4030); "" when it need not.
+	// GitWaits is why a lease's create waits for the mirror; "" when it need not:
+	// for its artifacts where the lease gets their addresses in its environment
+	// (qits-5510), for its git where it sees the objects (qits-4030).
 	GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) string
 	// GitObjects is what of the mirror's git a release container sees (qits-3545): its env and views.
 	GitObjects(policy *slots.Policy, entry protocol.LeaseEntry) (env map[string]string, views []docker.VolumeView)
+	// ReleaseWaits is why a release lease's image build waits for the mirror now (qits-3986); "" when it need not.
+	ReleaseWaits() string
 }
 
 // FirstRun writes claude's first-run keys on the credential volume before an

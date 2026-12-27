@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ type fakeSession struct {
 	sent  []protocol.Frame
 	held  []runner.LeaseID
 	frame chan protocol.Frame
+
+	draining, lost atomic.Bool
 }
 
 func newFakeSession() *fakeSession { return &fakeSession{frame: make(chan protocol.Frame, 256)} }
@@ -59,7 +62,8 @@ func (s *fakeSession) Held() []runner.LeaseID {
 	return slices.Clone(s.held)
 }
 func (s *fakeSession) Quarantined() bool                      { return false }
-func (s *fakeSession) Connected() bool                        { return true }
+func (s *fakeSession) Draining() bool                         { return s.draining.Load() }
+func (s *fakeSession) Connected() bool                        { return !s.lost.Load() }
 func (s *fakeSession) Bearer(context.Context) (string, error) { return "b", nil }
 
 // event is one call the fake leases area saw, with its time.
@@ -321,6 +325,12 @@ func TestADecommissioningTargetRefusesDocker(t *testing.T) {
 	if r := <-s.frame; r.(protocol.DockerResult).Status != protocol.StatusRefused {
 		t.Fatal(r)
 	}
+	d.OnFrame(ctx, protocol.SharedImageBuild{RequestID: "b", Op: protocol.ImageBuildBegin, LeaseID: "x", BuildID: "s"}, s)
+	d.OnFrame(ctx, protocol.SharedImageBuild{RequestID: "e", Op: protocol.ImageBuildEnd, LeaseID: "x", BuildID: "s"}, s)
+	// The end is taken: its caller asks until it is, and the builder goes with the target.
+	if b, e := (<-s.frame).(protocol.ImageBuildResult), (<-s.frame).(protocol.ImageBuildResult); b.Status != protocol.StatusRefused || e.Status != protocol.StatusOK {
+		t.Fatal(b, e)
+	}
 }
 
 // qits-5338: release steps run in the step daemon of each release container,
@@ -378,7 +388,7 @@ func TestEveryDomainGoldenFrameIsDispatchedWithoutPanic(t *testing.T) {
 		d.OnFrame(ctx, f, s)
 	}
 	caps := d.Capabilities(ctx, session.HostFacts{Docker: true, Arch: "amd64", OS: "linux"})
-	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn {
+	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn || caps.SharedBuilder {
 		t.Fatalf("%+v", caps)
 	}
 }

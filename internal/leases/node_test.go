@@ -71,11 +71,28 @@ type node struct {
 	answers    map[string]fakedocker.Answer
 	seq        int
 	format     string
+	// tops is what docker top says of a container, by id; topIdle without one.
+	tops map[string]string
+}
+
+const topHead = "PID                 PPID                STAT                COMMAND\n"
+
+// topIdle is docker top of a release container whose step daemon waits, as
+// seen with qits-release's own daemon (qits-5338).
+const topIdle = topHead +
+	"5000                4980                Ss                  /sbin/docker-init -- /bin/sh -c cd /workspace || exit exec 2>&1\n" +
+	"5020                5000                S                   bash -c /usr/local/bin/qits-release-service step-daemon; exec tail -f /dev/null\n" +
+	"5021                5020                Sl                  /usr/local/bin/qits-release-service step-daemon\n"
+
+func (n *node) top(c *ctr, out string) {
+	n.mu.Lock()
+	n.tops[c.id] = out
+	n.mu.Unlock()
 }
 
 func newNode(t *testing.T) *node {
 	n := &node{t: t, fake: fakedocker.New(), containers: map[string]*ctr{}, images: map[string]bool{},
-		logs: map[string]string{}, answers: map[string]fakedocker.Answer{}}
+		logs: map[string]string{}, answers: map[string]fakedocker.Answer{}, tops: map[string]string{}}
 	n.fake.Func(n.answer)
 	return n
 }
@@ -151,7 +168,7 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 	last := plain[len(plain)-1]
 	// a container the fake's own model runs (the release work keeper's run -d, qits-5028)
 	ref := last
-	if key == "exec" && len(plain) > 1 {
+	if (key == "exec" || key == "top") && len(plain) > 1 {
 		ref = plain[1]
 	}
 	if n.find(ref) == nil && n.fake.Holds(ref) {
@@ -209,7 +226,17 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		if c == nil {
 			return noSuch(last), true
 		}
+		if slices.Contains(c.networks, plain[2]) {
+			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: endpoint with name " + c.name + " already exists in network " + plain[2] + "\n"}, true
+		}
 		c.networks = append(c.networks, plain[2])
+		return fakedocker.Answer{}, true
+	case "network-disconnect":
+		c := n.find(last)
+		if c == nil {
+			return noSuch(last), true
+		}
+		c.networks = slices.DeleteFunc(c.networks, func(on string) bool { return on == plain[len(plain)-2] })
 		return fakedocker.Answer{}, true
 	case "network-inspect":
 		return fakedocker.Answer{Out: "bridge\n"}, true
@@ -238,10 +265,18 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 			return noSuch(last), true
 		}
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
+	case "top":
+		if out, ok := n.tops[ref]; ok {
+			return fakedocker.Answer{Out: out}, true
+		}
+		return fakedocker.Answer{Out: topIdle}, true
 	case "volume-inspect":
 		vols := n.fake.Volumes()
 		if _, ok := vols[last]; !ok {
 			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}, true
+		}
+		if at := n.fake.VolumeCreated(last); at != "" && slices.Contains(plain, "{{.CreatedAt}}") {
+			return fakedocker.Answer{Out: at + "\n"}, true
 		}
 		if slices.Contains(plain, "{{.CreatedAt}}") {
 			return fakedocker.Answer{Out: "made-" + strconv.Itoa(n.fake.VolumeMade(last)) + "\n"}, true
@@ -357,6 +392,10 @@ func (n *node) ps(args []string) string {
 	for _, c := range all {
 		ok := true
 		for _, f := range filters {
+			if network, is := strings.CutPrefix(f, "network="); is {
+				ok = ok && c.status == "running" && slices.Contains(c.networks, network)
+				continue
+			}
 			if !strings.HasPrefix(f, "label=") {
 				ok = false
 				continue
@@ -417,6 +456,7 @@ func (s *session) Held() []runner.LeaseID {
 	return slices.Clone(s.held)
 }
 func (s *session) Quarantined() bool                      { return false }
+func (s *session) Draining() bool                         { return false }
 func (s *session) Connected() bool                        { return true }
 func (s *session) Bearer(context.Context) (string, error) { return "", nil }
 
@@ -648,10 +688,11 @@ func withDeadline(d time.Duration) option {
 
 // plane is the suite's build plane: up, its image on the node.
 type plane struct {
-	mu        sync.Mutex
-	up        string
-	present   bool
-	connected []string
+	mu         sync.Mutex
+	up         string
+	present    bool
+	connected  []string
+	registries string // under mu
 }
 
 func (p *plane) LeaseNetwork() (string, string) {
@@ -661,7 +702,7 @@ func (p *plane) BuilderImage() string                     { return "moby/buildki
 func (p *plane) BuilderImagePresent(context.Context) bool { return p.present }
 func (p *plane) PullBuilderImage(context.Context) string  { return "" }
 func (p *plane) EnsureBuilder(context.Context) string     { return p.up }
-func (p *plane) RegistryToml() string                     { return "" }
+func (p *plane) RegistryToml() string                     { p.mu.Lock(); defer p.mu.Unlock(); return p.registries }
 func (p *plane) ConnectBuilder(_ context.Context, c string) string {
 	p.mu.Lock()
 	p.connected = append(p.connected, c)

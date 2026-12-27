@@ -39,8 +39,8 @@ func TestHousekeepingProtectsTheLeasesAreasKeptImages(t *testing.T) {
 }
 
 // qits-5199, qits-5338: the mirror and the leases as wired: a new mirror waits
-// for the release container that runs, as a step in it may read through it.
-func TestTheMirrorsReplacementWaitsForTheReleaseContainers(t *testing.T) {
+// for the step that runs in a release container.
+func TestTheMirrorsReplacementWaitsForTheReleaseSteps(t *testing.T) {
 	const lease = "8273c743-e0bb-4d93-90d4-391aa10d9151"
 	fake := fakedocker.New()
 	fake.Func(func(args []string) (fakedocker.Answer, bool) {
@@ -52,6 +52,8 @@ func TestTheMirrorsReplacementWaitsForTheReleaseContainers(t *testing.T) {
 			out = "0123456789abcdef|running|healthy\n"
 		case args[0] == "inspect":
 			out = "c1|running|0|" + lease + "|RELEASE|h|m|false|null|0|net |1073741824\n"
+		case args[0] == "top":
+			out = "PID PPID STAT COMMAND\n7 1 Sl /usr/local/bin/qits-release-service step-daemon\n9 7 Ss bash -c make\n"
 		case fakedocker.Key(args) == "network-inspect":
 			out = "127.0.0.1\n"
 		default:
@@ -65,13 +67,16 @@ func TestTheMirrorsReplacementWaitsForTheReleaseContainers(t *testing.T) {
 	defer nm.Stop()
 	l := newLeases(env, nm)
 	defer l.Close()
-	useCommands(nm, l)
+	useReaders(nm, l)
 
 	word := func(s string) *string { return &s }
 	nm.Converge(t.Context(), protocol.Ack{NodeMirror: &protocol.NodeMirror{Git: true, Image: word("r.example/mirror:2"),
 		ClientID: word("c"), ClientSecret: word("s"), TokenURL: word("https://idp.example"), GithostURL: word("https://githost.example/git"),
 		EventsURL: word("https://events.example"), ProjectsURL: word("https://projects.example")}})
+	if len(fake.CallsOf("top")) == 0 {
+		t.Fatalf("nobody asked what runs: %v", fake.Calls())
+	}
 	if n := len(fake.CallsOf("stop")); n != 0 {
-		t.Fatalf("the mirror was stopped under a release container: %v", fake.Calls())
+		t.Fatalf("the mirror was stopped under a release step: %v", fake.Calls())
 	}
 }

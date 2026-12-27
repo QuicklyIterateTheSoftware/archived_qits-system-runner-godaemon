@@ -16,13 +16,13 @@ import (
 
 // WorkVolumes is what the purges need of the leases area: which work volume a
 // lease mounts (SlotPolicy, adoption and the release preparer decide it), and
-// the release work directory's cleanup after its volume went (ReleaseWork).
+// the release work's part of a request's purge (ReleaseWork).
 type WorkVolumes interface {
 	// WorkVolumeOf is the work volume a lease of entry mounts; false when none.
 	WorkVolumeOf(entry protocol.LeaseEntry) (string, bool)
 	// ReleaseWorkPurged removes what is left of a RELEASE request's work key
-	// (its bound git volume, its directory in the release work volume) once its
-	// volume was purged. Never fails; a failure is the leases area's log line.
+	// (its bound git volume) once its volume was purged. Never fails; a failure
+	// is the leases area's log line.
 	ReleaseWorkPurged(ctx context.Context, workKey string)
 }
 
@@ -33,10 +33,13 @@ type PurgeGuard interface {
 	// holds its work key no more: a purge list is the estate's of when the
 	// purge was ready, and a later one may hold the key again.
 	StillPurged(volume string) bool
-	// ReleaseWorkPurging is said before a RELEASE request's volume is removed:
-	// nothing of it is taken as there from now on, and a hold after this
-	// moment wins over the purge.
-	ReleaseWorkPurging(workKey string)
+	// ReleaseWorkPurging is asked before a RELEASE request's volume is removed
+	// (qits-5456): it moves the request's directory away, so that no inventory
+	// lacks the volume while the old directory is still at its place. False
+	// when the volume must stay, which the next estate tries again: a container
+	// mounts it, docker does not say, the move failed, or it is held again. A
+	// hold after a true wins over the purge. A false is the leases area's log line.
+	ReleaseWorkPurging(ctx context.Context, volume, workKey string) bool
 	// ReleaseWorkKept is said when docker refused that removal clearly.
 	ReleaseWorkKept(workKey string)
 }
@@ -50,7 +53,9 @@ var ErrNoWorkVolumes = errors.New("the purges are not wired to the leases area's
 // (LegacyAdoption.purgeable); anything else is refused and logged; and never
 // one a RUNNING lease of the estate mounts. Already gone counts as gone;
 // docker's own refusal to remove a volume a container mounts is the last belt.
-// It runs on the purge lane, after every lease of the estate converged.
+// The directory a request's purge moved away is deleted last, by the leases
+// area's SweepPurged. It runs on the purge lane, after every lease of the
+// estate converged.
 type Purger struct {
 	runnerID string
 	docker   *runner.Docker
@@ -132,8 +137,8 @@ func (p *Purger) Purge(ctx context.Context, e protocol.Estate) error {
 			continue
 		}
 		request := work && strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix)
-		if request && guard != nil {
-			guard.ReleaseWorkPurging(key) // before docker is asked: it may remove it after its deadline
+		if request && guard != nil && !guard.ReleaseWorkPurging(ctx, volume, key) {
+			continue
 		}
 		gone := p.docker.Run(ctx, argv)
 		if gone.OK() {
@@ -145,8 +150,6 @@ func (p *Purger) Purge(ctx context.Context, e protocol.Estate) error {
 			}
 			continue
 		}
-		// qits-3601, qits-3510: a release request's data is its directory in
-		// the release work volume, and its bound git volume goes first.
 		if request {
 			p.volumes.ReleaseWorkPurged(ctx, key)
 		}

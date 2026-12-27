@@ -47,6 +47,13 @@ func (s *Stub) HoldWorkVolumes(_ context.Context, e protocol.Estate) error {
 	return s.warn("making work volumes")
 }
 
+func (s *Stub) SweepPurged(context.Context) {}
+
+// SweepGoCache does nothing.
+func (s *Stub) SweepGoCache(context.Context) {}
+
+func (s *Stub) LookForLeftovers(context.Context, func() (protocol.Estate, bool)) {}
+
 func (s *Stub) Converge(_ context.Context, entry protocol.LeaseEntry, _ protocol.SlotImages) Outcome {
 	if entry.Desired == protocol.DesiredEnded {
 		return Outcome{State: protocol.LeaseEnded}
@@ -67,6 +74,13 @@ func (s *Stub) Warm(_ context.Context, images []string) {
 }
 
 func (s *Stub) Look(context.Context) (Look, error) { return Look{}, nil }
+
+func (s *Stub) ImageBuild(_ context.Context, r protocol.SharedImageBuild) protocol.ImageBuildResult {
+	detail := s.warn("image builds").Error()
+	return protocol.ImageBuildResult{RequestID: r.RequestID, Status: protocol.StatusFailed, Detail: &detail}
+}
+
+func (s *Stub) SharesBuilder() bool { return false }
 
 func (s *Stub) StopAll(context.Context)           { _ = s.warn("stopping the leases") }
 func (s *Stub) Teardown() []runner.TeardownItem   { return nil }

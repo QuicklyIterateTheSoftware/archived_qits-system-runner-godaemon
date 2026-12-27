@@ -130,7 +130,7 @@ func (f *fixture) untouched(n *node) {
 	}
 	eq(f.t, routing, written(f.t, f.a.Written()))
 	eq(f.t, nodemirror.NodeGitURL(gateway), f.a.LeaseGit())
-	eq(f.t, "", f.a.HoldWaitsNow(), "image builds go on")
+	eq(f.t, "", f.a.ReleaseWaits(), "image builds go on")
 }
 
 func TestAReplacementPullsThenUnroutesThenRemovesThenCreates(t *testing.T) {

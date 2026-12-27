@@ -31,7 +31,7 @@ var _ leases.Mirror = (*nodemirror.Area)(nil)
 const (
 	target     = "r1"
 	mirrorName = "qits-system-runner-mirror-r1"
-	stateVol   = "qits-system-runner-mirror-state-r1"
+	stateVol   = "qits-system-runner-mirror-git-r1"
 	nodeGitVol = "qits-system-runner-node-git-r1"
 	artsVol    = "qits-system-runner-mirror-artifacts-r1"
 	imagesVol  = "qits-system-runner-mirror-images-r1"
@@ -161,6 +161,8 @@ type fakePlane struct {
 	mu      sync.Mutex
 	ensures int
 	answer  string
+	// recached is called at each Recache, when set.
+	recached func()
 }
 
 func (f *fakePlane) BuildNetwork() string { return buildNet }
@@ -170,7 +172,11 @@ func (f *fakePlane) EnsureNetwork(context.Context) string {
 	f.ensures++
 	return f.answer
 }
-func (f *fakePlane) Recache() {}
+func (f *fakePlane) Recache() {
+	if f.recached != nil {
+		f.recached()
+	}
+}
 
 // fakeRegistry is the runner's registry pull: the images it was asked for and its answer.
 type fakeRegistry struct {
@@ -273,7 +279,7 @@ func (f *fixture) area() *nodemirror.Area {
 	}
 	a, err := nodemirror.New(env, nodemirror.Options{Plane: f.plane, Registry: registry,
 		HelperImage: func(context.Context) string { return f.helper }, Probe: f.probe.probe, Helpers: helpers,
-		LookEvery: -1, AskAgain: f.askAgain})
+		LookEvery: -1, AskAgain: f.askAgain, CopyWithin: 50 * time.Millisecond})
 	if err != nil {
 		f.t.Fatal(err)
 	}

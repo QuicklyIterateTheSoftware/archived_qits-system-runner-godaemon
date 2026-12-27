@@ -8,19 +8,18 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 )
 
-// The hold (qits-5199): a healthy mirror is not stopped under a release
-// step that may read through it. The runner does not see the steps, which
-// the step daemon of each release container runs for qits-release
-// (qits-5338), so it waits for the release containers that run (Commands.Busy):
-// the mirror goes once none runs, or after HoldMax. Meanwhile no new image
-// build is made (GitWaits), as the shared builder pulls through the mirror.
+// The hold (qits-5199): a healthy mirror is not stopped under a release step
+// that may read through it, nor under an image build. While one runs, no new
+// image build starts, and the mirror goes once none runs, or after HoldMax.
+// The steps are the step daemons', not the runner's (qits-5338): a new one is
+// not held back, and one that still runs at HoldMax fails as its own failure.
 //
 // A pass never waits: it looks once, and the next one goes on. What ends the
 // hold is the end of a pass that did not ask for it again, and, whatever the
 // passes do, the clock (holdingLocked).
 
 const (
-	// HoldMax is how long release containers that run may keep a mirror that is to go.
+	// HoldMax is how long release steps and image builds that run may keep a mirror that is to go.
 	HoldMax = 10 * time.Minute
 	// HoldGrace is how much longer than HoldMax new image builds wait at most:
 	// time for the pass that then stops the mirror.
@@ -29,9 +28,10 @@ const (
 	HoldWaits = "the node mirror is about to be replaced; an image build waits for that"
 )
 
-// Commands is what may read through the mirror in the node's leases (leases.Domain).
-type Commands interface {
-	// Busy is what runs, or may run as docker does not say; "" when nothing does.
+// Readers is what may read through the mirror in the node's leases (leases.Domain).
+type Readers interface {
+	// Busy is what runs, or starts, or may run as docker does not say; "" when
+	// nothing does. A build's start it does not see has not yet asked ReleaseWaits.
 	Busy(ctx context.Context) string
 }
 
@@ -43,10 +43,10 @@ type hold struct {
 	asked bool
 }
 
-// UseCommands is what the mirror's end waits for; without it, it waits for nothing.
-func (a *Area) UseCommands(c Commands) {
+// UseReaders is what the mirror's end waits for; without it, it waits for nothing.
+func (a *Area) UseReaders(r Readers) {
 	a.mu.Lock()
-	a.commands = c
+	a.readers = r
 	a.mu.Unlock()
 }
 
@@ -54,8 +54,8 @@ func (a *Area) UseCommands(c Commands) {
 // begins the hold, and must be followed by remove when it says "".
 func (a *Area) mayStop(ctx context.Context, seen Seen) string {
 	a.mu.Lock()
-	commands := a.commands
-	if commands == nil || !seen.Healthy() {
+	readers := a.readers
+	if readers == nil || !seen.Healthy() {
 		a.mu.Unlock()
 		return ""
 	}
@@ -67,7 +67,7 @@ func (a *Area) mayStop(ctx context.Context, seen Seen) string {
 	since := a.hold.since
 	a.mu.Unlock()
 
-	waits := names.Brief(commands.Busy(ctx))
+	waits := names.Brief(readers.Busy(ctx))
 	a.mu.Lock()
 	a.hold.waits = waits
 	a.mu.Unlock()
@@ -76,15 +76,15 @@ func (a *Area) mayStop(ctx context.Context, seen Seen) string {
 	switch {
 	case waits == "":
 		if !began {
-			a.log.Info(fmt.Sprintf("system-runner stops its node mirror after %s: no release container runs any more", waited.Round(time.Second)))
+			a.log.Info(fmt.Sprintf("system-runner stops its node mirror after %s: no release step and no image build runs any more", waited.Round(time.Second)))
 		}
 		return ""
 	case waited >= HoldMax:
-		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: a release step that reads through it now may fail",
+		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: what reads through it now may fail",
 			waited.Round(time.Second), waits))
 		return ""
 	case began:
-		a.log.Info(fmt.Sprintf("system-runner's node mirror is to be replaced once no release container runs, in %d min at most; now %s",
+		a.log.Info(fmt.Sprintf("system-runner's node mirror is to be replaced; no image build starts for %d min at most, while %s",
 			int(HoldMax/time.Minute), waits))
 	}
 	return "it waits, as " + waits

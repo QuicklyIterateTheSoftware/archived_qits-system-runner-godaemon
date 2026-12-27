@@ -14,6 +14,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
@@ -47,6 +48,9 @@ type Domain struct {
 	launcher    *Launcher
 	deps        Deps
 	own         *ownImage
+	leftovers   leftovers
+	// beginning is how many image builds are being begun (imagebuilds.go).
+	beginning atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -70,6 +74,8 @@ type Domain struct {
 	staleWarned  map[string]bool
 	offWarned    map[string]bool
 	ciCachesGone bool
+
+	stepLook time.Duration
 }
 
 var _ Leases = (*Domain)(nil)
@@ -82,6 +88,8 @@ type Seams struct {
 	Pulls pulls.Config
 	// UserNamespaces is the image builders' profile; nil is the one under the state directory.
 	UserNamespaces *slots.UserNamespaceProfile
+	// StepLook is how long docker may take over one look at what runs in a container (steps.go); 0 is stepLook.
+	StepLook time.Duration
 }
 
 // New is the leases area over env, with the other areas' ports in deps.
@@ -98,6 +106,9 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	d := &Domain{env: env, log: log, targetID: targetID, names: names.New(targetID), deps: deps, network: network,
 		unnameable: map[string]bool{}, digests: map[string]*string{}, undigested: map[string]time.Time{},
 		staleWarned: map[string]bool{}, offWarned: map[string]bool{}}
+	if d.stepLook = seams.StepLook; d.stepLook == 0 {
+		d.stepLook = stepLook
+	}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.own = &ownImage{docker: env.Docker, self: selfContainer}
 	d.volumes = volumes.New(targetID, env.Runner.Volumes)
@@ -119,6 +130,9 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	userns := seams.UserNamespaces
 	if userns == nil {
 		userns = slots.NewUserNamespaceProfile(env.Settings.StateDir)
+	}
+	if k := d.sharedBuilds(); k != nil {
+		k.UseRequests(func(request string) (open, known bool) { return d.holdsWorkKey(request), d.latest() != nil })
 	}
 	d.launcher = &Launcher{targetID: targetID, docker: env.Docker, names: d.names, volumes: d.volumes,
 		containers: d.containers, pulls: d.pulls, network: network, releaseWork: d.releaseWork, userns: userns,
@@ -155,6 +169,50 @@ func (d *Domain) ReleaseWork() *volumes.ReleaseWork { return d.releaseWork }
 
 // Volumes is the target's volume names (housekeeping: which volumes a purge may remove).
 func (d *Domain) Volumes() *volumes.Volumes { return d.volumes }
+
+func policyOf(entry protocol.LeaseEntry) (names.NodeArtifacts, bool) {
+	p := slots.For(entry)
+	if p == nil {
+		return names.ArtifactsSpec, false
+	}
+	return p.NodeArtifacts, p.ImageBuilder(entry.Spec)
+}
+
+func (d *Domain) mirrorWaits() *string {
+	if d.deps.Mirror == nil {
+		return nil
+	}
+	if why := d.deps.Mirror.ReleaseWaits(); why != "" {
+		return &why
+	}
+	return nil
+}
+
+// sharedBuilds is the release requests' image builds on the node's builder (qits-5447); nil: none.
+func (d *Domain) sharedBuilds() *buildplane.Keeper {
+	if p, ok := d.deps.BuildPlane.(interface{ SharedBuilds() *buildplane.Keeper }); ok {
+		return p.SharedBuilds()
+	}
+	return nil
+}
+
+// CleanBuilder deletes from the node's builder what no pin and no build needs
+// (housekeeping: GC_BUILD_CACHE). pins replace the ones it has, unless empty.
+func (d *Domain) CleanBuilder(ctx context.Context, dryRun bool, pins []string) (reclaimed int64, detail, failure string) {
+	k := d.sharedBuilds()
+	if k == nil {
+		return 0, "", "this runner has no builder"
+	}
+	k.Pin(pins)
+	c := k.Clean(ctx, dryRun)
+	if c.Err != "" {
+		return 0, "", c.Err
+	}
+	if !dryRun {
+		reclaimed = c.Bytes
+	}
+	return reclaimed, c.String(), ""
+}
 
 func (d *Domain) probeImage() string {
 	d.mu.Lock()
@@ -471,13 +529,14 @@ func warmImages(images []string) []string {
 	return out
 }
 
-// Busy is why the node mirror may still be read through (qits-5199): a
-// release container that runs, as its step daemon may run a step that reads
-// through it now (qits-5338), or a build of the shared builder; "" when there
-// is none. The runner does not see the steps themselves, so a release
-// container counts while it runs, whether a step runs in it or not. What
-// docker does not say counts as running.
+// Busy is why the node mirror may still be read through (qits-5199): a step
+// of a release container's step daemon (qits-5338, steps.go) or a build on the
+// shared builder; "" when there is none. What docker does not say counts as
+// running. One docker top per running release container at most.
 func (d *Domain) Busy(ctx context.Context) string {
+	if why := d.imageBuilds(ctx); why != "" {
+		return why
+	}
 	seen, err := d.containers.List(ctx)
 	if err != nil {
 		return err.Error()
@@ -490,7 +549,13 @@ func (d *Domain) Busy(ctx context.Context) string {
 		case protocol.SlotImageBuild:
 			return "image build " + s.LeaseID + " runs"
 		case protocol.SlotRelease, "":
-			return "release lease " + s.LeaseID + " runs"
+			what, err := runsIn(ctx, d.env.Docker, s.ID, d.stepLook)
+			if err != nil {
+				return "it is not known what runs in lease " + s.LeaseID + ": " + err.Error()
+			}
+			if what != "" {
+				return what + " runs in lease " + s.LeaseID
+			}
 		}
 	}
 	return ""

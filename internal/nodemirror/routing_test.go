@@ -19,7 +19,7 @@ import (
 )
 
 // Ported from NodeMirrorPlaneTest: the routing files, the reachability probe,
-// what RELEASE leases get, and when release commands wait.
+// what RELEASE leases get, and when their image builds wait.
 //
 // qits-4386 deviations, deliberate and not bugs:
 //   - the probe is Options.Probe (HTTP from the runner's own process), not a
@@ -70,6 +70,7 @@ func TestAHealthyMirrorRoutesTheLeasesGitReadsThroughItAndPushesToGithost(t *tes
 // once per mirror container and process.
 func TestTheGitStateVolumeIsMadeReadableBeforeTheGitRoutingOncePerMirrorContainer(t *testing.T) {
 	f := newFixture(t)
+	f.fake.Volume(stateVol, nil)
 	stamp := f.stamp(on(), gateway)
 	f.mirrorIs(stamp, "running", "healthy")
 
@@ -101,6 +102,7 @@ func TestTheGitStateVolumeIsMadeReadableBeforeTheGitRoutingOncePerMirrorContaine
 
 func TestAStateVolumeThatCannotBeOpenedStillRoutesAndIsTriedAgain(t *testing.T) {
 	f := newFixture(t)
+	f.fake.Volume(stateVol, nil)
 	f.mirrorIs(f.stamp(on(), gateway), "running", "healthy")
 	f.fake.AnswerFor("run", nodemirror.OpenerArg0, 125, "", "docker: no space left on device")
 
@@ -112,6 +114,35 @@ func TestAStateVolumeThatCannotBeOpenedStillRoutesAndIsTriedAgain(t *testing.T) 
 	eq(t, 2, len(f.opens()), "tried again at the next look")
 	f.on(on())
 	eq(t, 2, len(f.opens()))
+}
+
+// qits-3986: a release lease's image build waits while a part the mirror runs is not routed yet, never while
+// the mirror is off or refused.
+func TestAReleaseLeasesImageBuildWaitsExactlyWhileAPartTheMirrorRunsIsNotRouted(t *testing.T) {
+	f := newFixture(t)
+	o, g, b := off(), on(), both()
+	eq(t, "", f.a.ReleaseWaitsFor(nil), "no Ack yet: nothing to wait for")
+	eq(t, "", f.a.ReleaseWaitsFor(&o), "off: the platform's")
+	gitWaits := f.a.ReleaseWaitsFor(&g)
+	truth(t, strings.Contains(gitWaits, "node mirror") && strings.Contains(gitWaits, "git"), gitWaits)
+	bw := f.a.ReleaseWaitsFor(&b)
+	truth(t, strings.Contains(bw, "artifacts, git"), bw)
+
+	stamp := f.stamp(both(), gateway)
+	f.mirrorIs(stamp, "running", "healthy")
+	f.probe.answer(readyArtifacts, answered503)
+	f.on(both())
+	arts := f.a.ReleaseWaitsFor(&b)
+	truth(t, strings.Contains(arts, "artifacts") && !strings.Contains(arts, "git"), arts)
+	eq(t, arts, f.a.ReleaseWaits(), "the port reads the configuration of the last convergence")
+
+	f.probe.answer(readyArtifacts, nodemirror.ProbeAnswer{OK: true})
+	f.on(both())
+	eq(t, "", f.a.ReleaseWaitsFor(&b), "every part routed")
+
+	f.mirrorIs(stamp, "running", "unhealthy")
+	f.on(both())
+	truth(t, f.a.ReleaseWaitsFor(&b) != "", "unhealthy: it waits again")
 }
 
 // qits-4030: a release container that would see the git mirror's objects is made only while git
@@ -234,6 +265,7 @@ func TestAProbeThatTimesOutIsUnknownAndNotDown(t *testing.T) {
 
 	eq(t, routing, written(t, f.a.Written()), "healthy and never refused: taken as reached")
 	eq(t, nodemirror.NodeGitURL(gateway), f.a.LeaseGit())
+	eq(t, "", f.a.ReleaseWaitsFor(&g))
 	eq(t, "", f.a.GitWaitsFor(&g))
 	check := f.check(&g)
 	truth(t, check.Data["routing"] != "unreachable", "and not reported as unreachable either")

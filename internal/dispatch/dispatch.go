@@ -6,9 +6,14 @@
 //
 //	lease/<id>        one lease's convergence and removal, in order, coalesced
 //	                  to the newest estate entry: Leases.Converge / Leases.Remove
+//	image-build/<id>  one lease's image-build frames, in arrival order, so that
+//	                  no end overtakes its begin; a lane of its own, as a
+//	                  begin may start the builder: Leases.ImageBuild
 //	node/converge     Ack handling and each estate's node-level part, in order
 //	node/work-volumes Leases.HoldWorkVolumes, coalesced
 //	node/purge        Housekeeping.Purge, after the estate's leases converged
+//	node/purged       Leases.LookForLeftovers, then Leases.SweepPurged, after
+//	                  each estate's purges, coalesced
 //	node/warm         Leases.Warm
 //	node/mirror       NodeMirror.Converge, coalesced
 //	node/buildplane   BuildPlane.OnAck, coalesced
@@ -78,6 +83,7 @@ const (
 	laneConverge    = "node/converge"
 	laneWorkVolumes = "node/work-volumes"
 	lanePurge       = "node/purge"
+	laneSweep       = "node/purged"
 	laneWarm        = "node/warm"
 	laneMirror      = "node/mirror"
 	laneBuildPlane  = "node/buildplane"
@@ -88,16 +94,22 @@ const (
 )
 
 // finishes reports whether a lane's running job is let finish when the
-// process ends (qits-4383): a lease's convergence, a work volume's making and
-// a purge. Cut between a container's stop and its removal, a lease would read
-// as exited to the next runner; between create and start, it waits a docker
-// deadline; in a purge, a checkout is left half removed.
+// process ends (qits-4383): a lease's convergence, a work volume's making, a
+// purge, the removal of a leftover and the deletion of what they moved away.
+// Cut between a container's stop and its removal, a lease would read as exited
+// to the next runner; between create and start, it waits a docker deadline; in
+// a purge, a volume is left without its directory; in a deletion, the rm runs
+// on in the release work keeper, which the next runner does not replace before
+// it ended.
 func finishes(key string) bool {
-	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge
+	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge || key == laneSweep
 }
 
 // LeaseLane is lease id's convergence lane.
 func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
+
+// ImageBuildLane is the lane of lease id's image builds on the shared builder.
+func ImageBuildLane(id runner.LeaseID) string { return "image-build/" + string(id) }
 
 // Dispatcher implements session.Domain.
 type Dispatcher struct {
@@ -120,7 +132,9 @@ type Dispatcher struct {
 	entries           map[runner.LeaseID]protocol.LeaseEntry
 	// unread is why the newest estate's leases that the codec refuses are
 	// unreadable (qits-4809): each has a stand-in in entries and is not converged.
-	unread   map[runner.LeaseID]string
+	unread map[runner.LeaseID]string
+	// partial: the codec refused a lease of the newest estate, also one that is to end.
+	partial  bool
 	outcomes map[runner.LeaseID]leases.Outcome
 	known    map[runner.LeaseID]bool
 	// settled is, per lease, the value of convergences when its last
@@ -228,6 +242,8 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
 		// A signIn with renew signs in although claude is logged in (qits-4997).
 		RenewsSignIn: true,
+		// It answers image-build frames with a builder of its own (qits-5338).
+		SharedBuilder: d.a.Leases.SharesBuilder(),
 		// qits-4739: only an engine too old says no. One whose version is not
 		// known counts as able: the launch asks again, and never shows a
 		// project's lease the shared session files.
@@ -355,7 +371,11 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 	case protocol.Estate:
 		d.onEstate(m, nil)
 	case runner.PartialEstate:
-		d.onEstate(m.Estate, m.Unread)
+		unread := m.Unread
+		if unread == nil {
+			unread = map[runner.LeaseID]string{}
+		}
+		d.onEstate(m.Estate, unread)
 	case protocol.ProbeLogin:
 		d.a.SignIns.ScheduleProbe(0)
 	case protocol.HealthCheck:
@@ -370,6 +390,8 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Cancel(ctx, m) })
 	case protocol.Docker:
 		d.onDocker(ctx, m, s)
+	case protocol.SharedImageBuild:
+		d.onImageBuild(ctx, m, s)
 	default:
 		d.log.Debug("system-runner ignored a " + f.FrameType())
 	}
@@ -399,6 +421,34 @@ func (d *Dispatcher) onDocker(ctx context.Context, r protocol.Docker, s runner.S
 	}
 }
 
+func (d *Dispatcher) onImageBuild(ctx context.Context, r protocol.SharedImageBuild, s runner.Session) {
+	answer := func(status protocol.DockerStatus, msg string) {
+		_ = s.Send(ctx, protocol.ImageBuildResult{RequestID: r.RequestID, Status: status, Detail: &msg})
+	}
+	if d.decommissioning.Load() {
+		if r.Op == protocol.ImageBuildEnd { // the builder goes with the target; asked again, nobody could end it
+			answer(protocol.StatusOK, refusedDecommissioning)
+			return
+		}
+		answer(protocol.StatusRefused, refusedDecommissioning)
+		return
+	}
+	if !d.lanes.Submit(ImageBuildLane(runner.LeaseID(r.LeaseID)), func(ctx context.Context) {
+		if d.closing.Load() {
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		result := d.a.Leases.ImageBuild(ctx, r)
+		if ctx.Err() != nil { // cut short: what it says is of the runner's end, not of the build
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		_ = s.Send(ctx, result)
+	}) {
+		answer(protocol.StatusFailed, failedStopping)
+	}
+}
+
 // Quiescent reports no work queued or running on a lane that changes the
 // node (changesNode): the rollover waits for it before it starts the
 // successor. Java: SystemRunnerDomain.inFlight, which counts only estates
@@ -415,13 +465,15 @@ func (d *Dispatcher) Quiescent() bool { return d.lanes.Idle(changesNode) }
 var readsOnly = map[string]bool{laneReport: true, laneUsage: true, laneHealth: true, laneWarm: true}
 
 // changesNode reports whether a lane's work changes the node, so that a
-// hand-over waits for it (Quiescent): a lease's convergence, the estate's node part, the work volumes, a purge, an operator's docker request,
-// the node mirror, the build plane, and a sign-in. A lane key that is not
-// named in readsOnly counts: a lane added later is waited for until it is
-// known to read only. Waiting on one that does not change anything costs a
-// later hand-over at worst, and only one that is busy all the time keeps it
-// off for good, which its test shows at once; not waiting on one that does
-// would start the successor while the old runner changes what it converges.
+// hand-over waits for it (Quiescent): a lease's convergence and its image builds, the
+// estate's node part, the work volumes, a purge and the deletion of what it
+// moved away, an operator's docker request, the node mirror, the build plane,
+// and a sign-in. A lane key that is not named in readsOnly counts: a lane added
+// later is waited for until it is known to read only. Waiting on one that does
+// not change anything costs a later hand-over at worst, and only one that is
+// busy all the time keeps it off for good, which its test shows at once; not
+// waiting on one that does would start the successor while the old runner
+// changes what it converges.
 func changesNode(key string) bool { return !readsOnly[key] }
 
 // NetworkLeaver is what an area that put the node on the private network
@@ -449,7 +501,7 @@ func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
 }
 
 // Close stops the dispatcher's lanes and ticks (process exit). The work a
-// lease, work volume or purge lane is at is let finish, for one docker
+// lease, work volume, purge or sweep lane is at is let finish, for one docker
 // deadline at most or until ctx ends, and none begins another (qits-4383, Java:
 // SystemRunnerDomain.finish): a hand-over or a SIGTERM must not leave a lease's
 // container stopped and not made again. After a decommission everything goes
@@ -514,6 +566,7 @@ func (d *Dispatcher) onEstate(e protocol.Estate, unread map[runner.LeaseID]strin
 		}
 	}
 	d.unread = unread
+	d.partial = unread != nil
 	d.estateSeq++
 	seq := d.estateSeq
 	d.estate = &e
@@ -584,8 +637,11 @@ func (d *Dispatcher) convergeEstate(ctx context.Context, seq uint64, gone []runn
 		keys = append(keys, LeaseLane(id))
 	}
 	for _, id := range listed {
-		d.kickOne(id)
-		keys = append(keys, LeaseLane(id))
+		// An unreadable lease is neither made nor torn down here, so the purge has nothing to
+		// wait for on its lane, and a marker there would make it read as busy (qits-5467).
+		if d.kickOne(id) {
+			keys = append(keys, LeaseLane(id))
+		}
 	}
 	d.a.Housekeeping.HostCleanup(ctx, e.HostCleanup)
 	if len(e.WarmImages) > 0 {
@@ -639,6 +695,36 @@ func (d *Dispatcher) purge(ctx context.Context) {
 		}
 	}
 	d.Report(true)
+	// Also without a purge: an earlier runner may have left a moved directory.
+	// On a lane of its own, so a slow deletion holds back no other purge (qits-5456).
+	d.lanes.Coalesce(laneSweep, "sweep", func(ctx context.Context) {
+		defer d.a.Leases.SweepGoCache(ctx)
+		defer d.a.Leases.SweepPurged(ctx) // whatever becomes of the look; it deletes what the look moved
+		d.a.Leases.LookForLeftovers(ctx, d.leftoversEstate)
+	})
+}
+
+// leftoversEstate is the newest estate, and whether what it does not name may
+// be removed from the node now (qits-5464). False when none came on this
+// connection, a lease of it could not be read, or the runner is on its way
+// out: the session knows of a rollover, a retirement and revoked credentials.
+// The Ack's slots say nothing here: a target for release leases alone has 0 for
+// good, and it is where requests leave most.
+func (d *Dispatcher) leftoversEstate() (protocol.Estate, bool) {
+	if d.decommissioning.Load() || d.closing.Load() {
+		return protocol.Estate{}, false
+	}
+	d.mu.Lock()
+	if d.estate == nil || !d.live || !d.estateThisSession || d.partial || d.sess == nil {
+		d.mu.Unlock()
+		return protocol.Estate{}, false
+	}
+	e, s := *d.estate, d.sess
+	d.mu.Unlock()
+	if !s.Connected() || s.Draining() {
+		return protocol.Estate{}, false
+	}
+	return e, true
 }
 
 // purgesDue is the purges to make, as estates for Housekeeping.Purge, from the
@@ -700,17 +786,18 @@ func (d *Dispatcher) Kick(ids ...runner.LeaseID) {
 	}
 }
 
-func (d *Dispatcher) kickOne(id runner.LeaseID) {
+// kickOne reports whether it enqueued a convergence.
+func (d *Dispatcher) kickOne(id runner.LeaseID) bool {
 	if d.decommissioning.Load() || d.closing.Load() {
-		return
+		return false
 	}
 	d.mu.Lock()
 	_, unread := d.unread[id]
 	d.mu.Unlock()
 	if unread {
-		return
+		return false
 	}
-	d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
+	return d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
 }
 
 // convergeLease runs on lease/<id>: the newest entry, or the removal when the

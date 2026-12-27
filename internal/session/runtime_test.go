@@ -165,14 +165,14 @@ func TestASelfUpdatingRunnerServesWhileItPullsAndDrainsAfterUpgradeReady(t *test
 		defer h.life.mu.Unlock()
 		return len(h.life.upgrades) == 1
 	})
-	if h.rt.Ledger().Draining() || h.life.upgrades[0].SHA256 != nil {
+	if h.rt.Draining() || h.rt.Ledger().Draining() || h.life.upgrades[0].SHA256 != nil {
 		t.Fatalf("draining %v sha %v", h.rt.Ledger().Draining(), h.life.upgrades[0].SHA256)
 	}
 	c.send(t, protocol.Backlog{Queued: 1})
 	next[protocol.Reserve](t, c)
 	h.life.pulled(t, h.rt, "2027.1.1")
 	ready := next[protocol.UpgradeReady](t, c)
-	if str(ready.Version) != "2027.1.1" || !h.rt.Ledger().Draining() {
+	if str(ready.Version) != "2027.1.1" || !h.rt.Ledger().Draining() || !h.rt.Draining() {
 		t.Fatalf("ready %s draining %v", str(ready.Version), h.rt.Ledger().Draining())
 	}
 }

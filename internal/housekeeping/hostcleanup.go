@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +31,9 @@ import (
 //     only a DANGLING one goes; an UNPINNED one is kept OUT_OF_SCOPE.
 //   - volumes: an anonymous volume no container mounts, older than minAge; on
 //     OWN nothing goes.
-//   - build cache: docker's builder cache and the runner's own buildkitd's down
-//     to keepStorageBytes, on NODE each buildx_buildkit_* builder's too.
+//   - build cache: docker's builder cache down to keepStorageBytes, on NODE
+//     each buildx_buildkit_* builder's too; the runner's own buildkitd's by the
+//     pins (qits-5447).
 //
 // A missing value is never the destructive one: no request or dryRun is a dry
 // run, no minAge is the default age.
@@ -42,6 +44,10 @@ import (
 // whether docker still answers, and when it does not the rest are kept
 // NOT_ATTEMPTED and the report's stopped says why. A dry run decides BUSY the
 // same way and neither pauses nor probes.
+//
+// A request with "digests": true gets each IN_USE image's registry digests with
+// it (qits-5448): qits-system asks so in a dry run, and the registry then keeps
+// an image that a container was started from by digest, or whose tag has moved.
 //
 // Nothing here holds a lock across a docker call: the cleanup runs on a docker
 // frame's own lane or on the housekeeping goroutine, never on a lease's.
@@ -54,6 +60,8 @@ type HostCleanup struct {
 	Protected func(ctx context.Context) []string
 	// OwnBuilder is the runner's own buildkitd container while it runs.
 	OwnBuilder func(ctx context.Context) (string, bool)
+	// CleanBuilder deletes from it by the pins (Options.CleanBuilder); nil leaves it alone.
+	CleanBuilder func(ctx context.Context, dryRun bool, pins []string) (reclaimed int64, detail, failure string)
 	// Now is the clock minAge is measured on.
 	Now func() time.Time
 	// BuildRunning is whether an image build lease runs on the node now; asked in process.
@@ -83,13 +91,15 @@ func ScopeOf(value *string) Scope {
 
 // The cleanup's constants, as the Java's.
 const (
-	GCDeadline            = 600 * time.Second
-	DefaultImageMinAge    = 6 * time.Hour
-	DefaultVolumeMinAge   = time.Hour
-	DefaultKeepStorage    = int64(10) * 1024 * 1024 * 1024
-	LivenessDeadline      = 10 * time.Second
-	InspectBatch          = 100
-	ContainerImageFormat  = "{{.Image}}"
+	GCDeadline          = 600 * time.Second
+	DefaultImageMinAge  = 6 * time.Hour
+	DefaultVolumeMinAge = time.Hour
+	DefaultKeepStorage  = int64(10) * 1024 * 1024 * 1024
+	LivenessDeadline    = 10 * time.Second
+	InspectBatch        = 100
+	// ImageInspectBatch is smaller: a whole image inspect is up to some 30 KB, and docker.StdoutCap is 1 MiB.
+	ImageInspectBatch     = 10
+	ContainerImageFormat  = "{{.Image}} {{.Config.Image}}"
 	AnonymousVolumeLabel  = "com.docker.volume.anonymous"
 	reasonInUse           = "IN_USE"
 	reasonOutOfScope      = "OUT_OF_SCOPE"
@@ -105,6 +115,9 @@ const (
 var (
 	containerID   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	anonymousName = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// imageID is how docker prints an image id where a name could stand, short or whole.
+	imageID        = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+	registryDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // NewHostCleanup is a cleanup that protects nothing of its own, has no builder
@@ -189,6 +202,8 @@ type ImageOutcome struct {
 	Tags      []string `json:"tags"`
 	SizeBytes int64    `json:"sizeBytes"`
 	Reason    string   `json:"reason"`
+	// Digests are the registry digests of an IN_USE image, "<name>@sha256:<hex>" each; only when asked for.
+	Digests []string `json:"digests,omitempty"`
 }
 
 // ImageFailure is one image docker refused to remove.
@@ -303,7 +318,8 @@ func (c *HostCleanup) ImagesRequest(ctx context.Context, gc *string) Report {
 	if err != nil {
 		return refusedReport(err.Error())
 	}
-	return c.Images(ctx, dryRunOf(body), minAge, stringsOf(body["keep"]), stringsOf(body["keepPrefixes"]))
+	digests, _ := body["digests"].(bool)
+	return c.images(ctx, dryRunOf(body), minAge, stringsOf(body["keep"]), stringsOf(body["keepPrefixes"]), digests)
 }
 
 // VolumesRequest is GC_VOLUMES for a request body.
@@ -333,7 +349,7 @@ func (c *HostCleanup) BuildCacheRequest(ctx context.Context, gc *string) Report 
 	if err != nil {
 		return refusedReport(err.Error())
 	}
-	return c.BuildCache(ctx, dryRunOf(body), keep, builderKeep)
+	return c.BuildCache(ctx, dryRunOf(body), keep, builderKeep, stringsOf(body["keepImages"])...)
 }
 
 // requestBody: nil or blank is an empty object, anything else must be one.
@@ -462,6 +478,11 @@ func javaDuration(text string) (time.Duration, bool) {
 
 // Images is GC_IMAGES. A minAge of zero or less protects nothing by age.
 func (c *HostCleanup) Images(ctx context.Context, dryRun bool, minAge time.Duration, keep, keepPrefixes []string) Report {
+	return c.images(ctx, dryRun, minAge, keep, keepPrefixes, false)
+}
+
+// images is Images; withDigests names the registry digests of every IN_USE image too.
+func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Duration, keep, keepPrefixes []string, withDigests bool) Report {
 	applied := c.ScopeNow()
 	pacing := c.Settings()
 	argv := c.Docker.Argv
@@ -473,11 +494,13 @@ func (c *HostCleanup) Images(ctx context.Context, dryRun bool, minAge time.Durat
 	inUse := lines(users.Stdout)
 	// qits-4367: and the image id every container runs on: once a tag has
 	// moved on, the old image a container runs looks unused by reference.
-	ids, why := c.containerImageIDs(ctx)
+	configured, why := c.containerImages(ctx)
 	if why != "" {
 		return failedReport(why)
 	}
-	inUse = append(inUse, ids...)
+	for id := range configured {
+		inUse = append(inUse, id)
+	}
 	listed := c.run(ctx, argv.ImageLs(), GCDeadline)
 	if why := unread(listed, "docker image ls"); why != "" {
 		return failedReport(why)
@@ -536,17 +559,22 @@ func (c *HostCleanup) Images(ctx context.Context, dryRun bool, minAge time.Durat
 		report.Kept = append(report.Kept, imageOutcome(image, reason))
 	}
 	report.Stopped = stopped
+	if withDigests {
+		if why := c.addDigests(ctx, report.Kept, configured); why != "" {
+			return failedReport(why)
+		}
+	}
 	return Report{Images: report}
 }
 
 func (c *HostCleanup) buildRunning() bool { return c.BuildRunning != nil && c.BuildRunning() }
 
-// containerImageIDs is the image id of every container, running or not
-// (qits-4367): `docker ps -a -q --no-trunc`, then `docker inspect --type
-// container --format {{.Image}}` of InspectBatch ids at a time. "" when every
-// id was read; else why not. A container removed between the two reads is
-// docker's "No such container" and protects nothing.
-func (c *HostCleanup) containerImageIDs(ctx context.Context) ([]string, string) {
+// containerImages is the image id of every container, running or not
+// (qits-4367), with the references its containers were created with:
+// `docker ps -a -q --no-trunc`, then InspectContainerImages of InspectBatch ids
+// at a time. "" when every id was read; else why not. A container removed
+// between the two reads is docker's "No such container" and protects nothing.
+func (c *HostCleanup) containerImages(ctx context.Context) (map[string][]string, string) {
 	argv, err := c.Docker.Argv.PsAllQuietSeparate(true, nil)
 	if err != nil {
 		return nil, err.Error()
@@ -561,30 +589,108 @@ func (c *HostCleanup) containerImageIDs(ctx context.Context) ([]string, string) 
 			return nil, "docker ps -a -q answered " + brief(id) + ", which is no container id"
 		}
 	}
-	var out []string
-	for from := 0; from < len(containers); from += InspectBatch {
-		batch := containers[from:min(len(containers), from+InspectBatch)]
-		inspected := c.run(ctx, InspectImageIDs(c.Docker.Binary, batch), GCDeadline)
-		gone := !inspected.OK() && !inspected.TimedOut && onlyGone(inspected)
-		if !gone || inspected.StdoutTruncated {
-			if why := unread(inspected, "docker inspect of the containers' images"); why != "" {
-				return nil, why
-			}
+	out := map[string][]string{}
+	for batch := range slices.Chunk(containers, InspectBatch) {
+		inspected := c.run(ctx, InspectContainerImages(c.Docker.Binary, batch), GCDeadline)
+		if why := unreadButGone(inspected, "docker inspect of the containers' images"); why != "" {
+			return nil, why
 		}
-		out = append(out, lines(inspected.Stdout)...)
+		for _, line := range lines(inspected.Stdout) {
+			id, reference, _ := strings.Cut(line, " ")
+			out[id] = append(out[id], strings.TrimSpace(reference))
+		}
 	}
 	return out, ""
 }
 
-// InspectImageIDs is `docker inspect --type container --format {{.Image}}
-// <id>...`, spelled here (qits-4367): the library's builder takes one
-// reference. Every id is a full 64-hex container id (the caller checked).
-func InspectImageIDs(binary string, ids []string) []string {
+// addDigests names the registry digests of every IN_USE image (qits-5448): its
+// RepoDigests, and the digest in a reference one of its containers was created
+// with. "" when every image was read; else why not. An image removed since it
+// was listed has none.
+//
+// The id itself is a digest of the registry only in docker's containerd store,
+// where an inspect has a Descriptor; elsewhere it is the digest of the image's
+// config. That store drops the RepoDigests of an image whose tag has moved, so
+// there the name comes from the container.
+func (c *HostCleanup) addDigests(ctx context.Context, kept []ImageOutcome, configured map[string][]string) string {
+	rows := map[string]*ImageOutcome{}
+	var ids []string
+	for i := range kept {
+		if kept[i].Reason == reasonInUse {
+			rows[kept[i].ID] = &kept[i]
+			ids = append(ids, kept[i].ID)
+		}
+	}
+	for batch := range slices.Chunk(ids, ImageInspectBatch) {
+		inspected := c.run(ctx, append([]string{c.Docker.Binary, "image", "inspect"}, batch...), GCDeadline)
+		if why := unreadButGone(inspected, "docker image inspect"); why != "" {
+			return why
+		}
+		var images []struct {
+			ID          string `json:"Id"`
+			RepoDigests []string
+			Descriptor  *struct{ Digest string }
+		}
+		if strings.TrimSpace(inspected.Stdout) != "" {
+			if err := json.Unmarshal([]byte(inspected.Stdout), &images); err != nil {
+				return "docker image inspect answered no list of images"
+			}
+		}
+		for _, image := range images {
+			row := rows[image.ID]
+			if row == nil {
+				continue
+			}
+			for _, reference := range image.RepoDigests {
+				row.addDigest(reference, "")
+			}
+			for _, reference := range configured[image.ID] {
+				row.addDigest(reference, "")
+				if image.Descriptor != nil && len(image.RepoDigests) == 0 {
+					row.addDigest(reference, image.Descriptor.Digest)
+				}
+			}
+			slices.Sort(row.Digests)
+			row.Digests = slices.Compact(row.Digests)
+		}
+	}
+	return ""
+}
+
+// addDigest adds "<name>@<digest>" of an image reference, without its tag.
+// digest is used when the reference has none. Anything else adds nothing.
+func (o *ImageOutcome) addDigest(reference, digest string) {
+	name, own, _ := strings.Cut(reference, "@")
+	if own != "" {
+		digest = own
+	}
+	if colon := strings.LastIndexByte(name, ':'); colon > strings.LastIndexByte(name, '/') {
+		name = name[:colon]
+	}
+	// A container may name its image by id: that is no name in a registry.
+	if name == "" || name == "sha256" || imageID.MatchString(name) || !registryDigest.MatchString(digest) {
+		return
+	}
+	o.Digests = append(o.Digests, name+"@"+digest)
+}
+
+// InspectContainerImages is `docker inspect --type container --format
+// ContainerImageFormat <id>...`, spelled here (qits-4367): the library's builder
+// takes one reference. Every id is a full 64-hex container id (the caller checked).
+func InspectContainerImages(binary string, ids []string) []string {
 	argv := []string{binary, "inspect", "--type", "container", "--format", ContainerImageFormat}
 	return append(argv, ids...)
 }
 
-// onlyGone reports whether every line docker complained with is a container that went away.
+// unreadButGone is unread, but for an inspect that only missed what went away since it was listed.
+func unreadButGone(r runner.DockerResult, what string) string {
+	if !r.OK() && !r.TimedOut && !r.StdoutTruncated && onlyGone(r) {
+		return ""
+	}
+	return unread(r, what)
+}
+
+// onlyGone reports whether every line docker complained with is a container or an image that went away.
 func onlyGone(r runner.DockerResult) bool {
 	complaints := lines(r.Stderr)
 	if len(complaints) == 0 {
@@ -777,8 +883,10 @@ func volumeCreatedAt(ls []string) (time.Time, bool) {
 
 // --- build cache -------------------------------------------------------------------------------
 
-// BuildCache is GC_BUILD_CACHE.
-func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBytes, builderKeepStorageBytes int64) Report {
+// BuildCache is GC_BUILD_CACHE. The runner's own builder is cleaned by the
+// pins, never by size (qits-5447): keepImages are the pins of now, and with
+// none the ones it was given last.
+func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBytes, builderKeepStorageBytes int64, keepImages ...string) Report {
 	applied := c.ScopeNow()
 	argv := c.Docker.Argv
 	hostArgv := argv.BuildxDu()
@@ -790,17 +898,15 @@ func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBy
 	}
 	report := &CacheReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun,
 		Host: c.cache(ctx, hostArgv, dryRun), Builders: []CacheRow{}}
-	if c.OwnBuilder != nil {
+	if c.OwnBuilder != nil && c.CleanBuilder != nil {
+		// Asked also when the builder is down: the pins are kept for its next build.
+		reclaimed, detail, failure := c.CleanBuilder(ctx, dryRun, keepImages)
 		if own, ok := c.OwnBuilder(ctx); ok {
-			command := []string{"buildctl", "du"}
-			if !dryRun {
-				command = []string{"buildctl", "prune", "--keep-storage", strconv.FormatInt(Megabytes(keepStorageBytes), 10)}
+			row := CacheRow{Container: own, ReclaimedBytes: reclaimed, Detail: ptr(brief(detail))}
+			if failure != "" {
+				row = CacheRow{Container: own, Error: ptr(brief(failure))}
 			}
-			if execArgv, err := argv.Exec(own, command); err == nil {
-				row := c.cache(ctx, execArgv, dryRun)
-				row.Container = own
-				report.Builders = append(report.Builders, row)
-			}
+			report.Builders = append(report.Builders, row)
 		}
 	}
 	if applied == ScopeNode {

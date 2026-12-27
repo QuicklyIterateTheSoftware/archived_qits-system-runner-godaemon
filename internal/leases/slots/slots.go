@@ -66,6 +66,22 @@ const (
 	ClaudeConfigDirValue = ClaudeHome + "/.claude"
 	// NodeGitTarget is where the node's git routing volume lands (qits-3003).
 	NodeGitTarget = "/run/qits-node"
+	// GoCacheTarget is where a RELEASE container finds the node's Go cache
+	// (qits-5474). The release images have the directory, owned by their user,
+	// and docker gives an empty volume that owner.
+	GoCacheTarget = "/caches/go"
+	// GoCacheEnv tells a release step that the volume is there: a step keeps
+	// the modules and compiled results of a day in its <yyyymmdd> directory
+	// (UTC), which the runner deletes when the day is over (volumes/gocache.go).
+	GoCacheEnv = "QITS_NODE_GO_CACHE"
+	// GoTmpTarget is a RELEASE container's directory in memory for what go
+	// builds and runs once (qits-5474); GoTmpEnv tells a step that it is there.
+	// On disk these were most of what a build still wrote.
+	GoTmpTarget = "/go-tmp"
+	GoTmpEnv    = "QITS_GO_TMP"
+	// goTmpSize bounds it; the largest build measured used 0.85 GB. Only what
+	// is used counts, towards the container's memory limit.
+	goTmpSize = "2g"
 
 	BuildkitHost    = "BUILDKIT_HOST"
 	Home            = "HOME"
@@ -119,6 +135,7 @@ type Mounts struct {
 	M2         string
 	PNPM       string
 	NodeGit    string
+	GoCache    string
 	WorkKey    string
 }
 
@@ -545,6 +562,14 @@ func (p *Policy) ContainerSpec(o Options) (docker.ContainerSpec, error) {
 	}
 	if p.NodeGit && o.Mounts.NodeGit != "" {
 		c.SharedMounts = append(c.SharedMounts, docker.SharedMount{SharedName: o.Mounts.NodeGit, ContainerPath: NodeGitTarget})
+	}
+	if p.Type == protocol.SlotRelease && o.Mounts.GoCache != "" {
+		c.SharedMounts = append(c.SharedMounts, docker.SharedMount{SharedName: o.Mounts.GoCache, ContainerPath: GoCacheTarget})
+		c.Env[GoCacheEnv] = GoCacheTarget
+	}
+	if p.Step {
+		c.Tmpfs = []docker.Tmpfs{{ContainerPath: GoTmpTarget, Size: goTmpSize}}
+		c.Env[GoTmpEnv] = GoTmpTarget
 	}
 	if wantsKVM {
 		c.Devices = []string{o.KVM.Path}
