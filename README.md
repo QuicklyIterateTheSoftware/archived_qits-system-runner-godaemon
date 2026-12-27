@@ -170,9 +170,16 @@ a new image or configuration, and for switching the mirror off. A reset is not t
 - **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
   file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
   ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.
-- **Not covered: the steps of a step daemon.** qits-release gives them to the daemon without asking the runner, so new ones start
-  during the hold too, and one that starts just after the last look is not seen. One that still runs at the limit is not
-  marked: when it fails, qits-release reads its exit code as the step's own failure.
+- **The steps of a step daemon** start without asking the runner. So the runner writes two files to the node's git routing
+  volume, which each release container and preparer mounts read-only at `/run/qits-node-mirror` (qits-5518,
+  `internal/nodemirror/tell.go`). The step daemon of qits-release-service has to read them.
+  - `release-waits`: empty, or `{"reason":"<text>","until":"<RFC 3339, UTC>"}` while new release commands are refused: during
+    the hold, and until the new mirror is routed. It is written before the runner looks what runs, and before the mirror is
+    stopped. `until` is the end of the hold by the clock, or 5 minutes ahead while no mirror serves. So a runner that died
+    stops no step for good.
+  - `mirror-stopped`: the time just before the mirror was last stopped (RFC 3339 with nanoseconds, UTC).
+  - A write that fails is logged and delays the replacement by its own docker calls only, each 30 seconds at most.
+  - A container that was made before the mount came runs on without it.
 - **At once:** the first start of a mirror, and the replacement of one that is not healthy.
 - **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
   the runner does. A restart of the runner begins it anew.

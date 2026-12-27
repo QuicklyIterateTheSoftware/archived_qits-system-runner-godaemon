@@ -386,6 +386,7 @@ dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
 Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
 Diverges from the Java (qits-5510): `GitWaits` waits for the artifacts too, for every lease that gets the mirror's addresses in its environment (RELEASE, preparer, image builds), as they are fixed when the container is made. The end of a pass wakes a lease once nothing it needs is missing.
 Diverges from the Java (qits-5049): a replacement's image is on the node before the old mirror is touched: pull, routing withdrawn, old container removed, new one created. The pull runs beside the passes (`replacementHere`), one at a time, begun again by the first look after it failed; meanwhile the old mirror is looked at and routed as before, and the check's `stamp` is the old one beside the wanted `configuredStamp`. The newest Ack decides at every pass: an image that is here is taken at once, and off or a rollback ends the pull. A first start, with no old mirror, pulls within the pass. A healthy old mirror is stopped only once no release command runs, or after 10 minutes (qits-5199, `hold.go`; README, "Replacing the node mirror").
+Diverges from the Java (qits-5518): the routing volume has two more files, `release-waits` and `mirror-stopped` (`tell.go`), which release containers read at `/run/qits-node-mirror`.
 
 ### facts — `internal/facts`
 

@@ -121,11 +121,18 @@ func (f *fixture) logged(part string) int {
 	return n
 }
 
-// untouched is the old mirror running, routed and told to the leases as before.
+// untouched is the old mirror running, routed and told to the leases as before, and no helper run.
 func (f *fixture) untouched(n *node) {
 	f.t.Helper()
+	eq(f.t, 0, len(f.fake.CallsOf("run")), f.fake.Calls())
+	f.goesOn(n)
+}
+
+// goesOn is untouched but for the helpers that ran.
+func (f *fixture) goesOn(n *node) {
+	f.t.Helper()
 	eq(f.t, f.stamp(on(), gateway), n.runs(), "the old mirror runs")
-	for _, verb := range []string{"stop", "rm", "create", "run"} {
+	for _, verb := range []string{"stop", "rm", "create"} {
 		eq(f.t, 0, len(f.fake.CallsOf(verb)), verb, f.fake.Calls())
 	}
 	eq(f.t, routing, written(f.t, f.a.Written()))

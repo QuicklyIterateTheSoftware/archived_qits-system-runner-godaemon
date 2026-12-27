@@ -195,7 +195,8 @@ func TestAWantedImageThatChangesBackEndsTheHold(t *testing.T) {
 
 	f.on(on())
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 	eq(t, 1, f.logged("no longer wait for the end of its node mirror"), f.logs.all())
 
 	// and a later replacement has its whole time
@@ -215,7 +216,8 @@ func TestAWantedImageThatIsNotHereHoldsNothing(t *testing.T) {
 	f.on(third)
 	f.ended(1)
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 }
 
 func TestARestartedRunnerHoldsAnew(t *testing.T) {
@@ -279,7 +281,8 @@ func TestAPanicLeavesNoHoldOn(t *testing.T) {
 
 	f.on(bumped())
 
-	f.untouched(n)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
 }
 
 func TestAMirrorWhoseRoutingCannotBeWithdrawnIsNotMarkedForAndHoldsForItsTimeOnly(t *testing.T) {

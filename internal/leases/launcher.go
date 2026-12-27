@@ -1372,7 +1372,8 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 		// a plain volume would stay plain: the preparer never sees it (qits-3956)
 		return l.silent(leaseID, unsure, true)
 	}
-	views = append([]docker.VolumeView(nil), views...)
+	// qits-5518: never hashed either, so no running container is replaced for it
+	views = append(policy.NodeMirrorView(l.volumes.NodeGit()), views...)
 	if gitReadOnly {
 		if entry.Adopt != nil || !bound {
 			return l.failed(leaseID, "mount policy "+string(protocol.MountGitReadOnly)+
@@ -1432,12 +1433,13 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	if why := l.network.Ensure(ctx); why != "" {
 		return l.unable(leaseID, names.Brief(why), true)
 	}
-	// A RELEASE lease (qits-3372) mounts its work volume and the node's Go cache (qits-5474).
+	// A RELEASE lease (qits-3372) mounts its work volume, the node's Go cache
+	// (qits-5474) and the git routing volume read-only (qits-5518).
 	var nodeVolumes []string
 	if policy.AgentVolumes() {
 		nodeVolumes = append(nodeVolumes, l.volumes.Owned()...)
 	}
-	if policy.NodeGit {
+	if policy.NodeGit || policy.Type == protocol.SlotRelease {
 		// qits-3003: made here too, labelled, so the -v never makes it unlabelled
 		nodeVolumes = append(nodeVolumes, l.volumes.NodeGit())
 	}
