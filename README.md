@@ -169,6 +169,16 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
 - **How:** a privileged helper of the runner's own image checks the program against its SHA-256, swaps it with its systemd
   unit and restarts it. When it does not stay up for 10 seconds, the old ones are put back. When that is not possible,
   the reason that the control service shows says so.
+- **The proof (qits-5502):** the update counts only when systemd has not restarted the new agent within 90 seconds of its
+  start (`NRestarts`; by its process ID where systemd does not count). The runner looks every 10 seconds, and puts the old
+  program and unit back together otherwise. It tells the control service of the new build only after that, so the next node
+  waits. This needs no network. A good update takes about 100 seconds.
+  - The 90 seconds begin anew when a person restarts the agent, after a boot, and when more than 70 seconds lie between two
+    looks, as when a laptop slept. The next runner goes on with a proof that this one began.
+  - Changes of qits-node-tunnel wait meanwhile; no other work of the runner does.
+- **Cut off in the middle:** a crash of the runner does not end the helper. When the helper itself is ended, `nodes-agent.swap`
+  beside the program tells the next round, which puts the old pair back and tries again. Until then the new program may be
+  there with the old unit, never the old program with the new unit, whose watchdog would end it.
 - **Not reported:** when the new agent stays up but does not reach the control service, the old one is put back after 2
   minutes, but only if the one before did reach it, and only if this runner reached it all that time. An outage of the
   service puts nothing back.
