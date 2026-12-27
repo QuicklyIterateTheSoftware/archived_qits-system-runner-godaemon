@@ -128,6 +128,9 @@ image is unpacked once for the node (qits-5447).
 - **What stays:** what is in use, plus the latest. That is the base images a pin names, the newest release of each image, all
   layers of the builds of open release requests, and all layers of the latest build of each image, its earlier stages too.
   No size and no age decides; BuildKit's own clean-up is off.
+- **Cache mounts** (`RUN --mount=type=cache`, such as Go's build and module caches) are the exception: every build of the
+  node writes into the same one, and nothing says which files are still used. Each goes once it is a day old, unless a step
+  holds it right now. The next build starts a new one (qits-5469).
 - **When the rest goes:** after every build, and when `GC_BUILD_CACHE` brings the pins (`keepImages`). `GC_BUILD_CACHE`
   without pins uses the last ones.
 - **When nothing goes:** the runner has no pins or no estate yet, the builder does not list its store, or a container the

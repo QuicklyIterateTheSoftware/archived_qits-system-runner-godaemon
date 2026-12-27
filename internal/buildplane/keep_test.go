@@ -16,7 +16,7 @@ func rec(id, description string, minute int, parents ...string) Record {
 func pull(image, digest string) string { return "pulled from " + image + "@sha256:" + digest }
 
 func kept(records []Record, pins []string, builds []Build) []string {
-	keep := Keep(records, pins, builds)
+	keep := Keep(records, pins, builds, t0)
 	out := []string{}
 	for _, r := range records {
 		if keep[r.ID] {
@@ -136,11 +136,38 @@ func TestARunningBuildKeepsWhatItMayUse(t *testing.T) {
 	}
 }
 
+// Every build uses the node's one Go cache, so its age decides, not its use.
+func TestACacheMountGoesOnceItIsADayOld(t *testing.T) {
+	du := `[{"id":"gocache1","recordType":"exec.cachemount","createdAt":"2026-12-26T20:00:00Z","lastUsedAt":"2026-12-27T19:59:00Z","size":516136960,
+		"description":"cached mount /root/.cache/go-build from exec /bin/sh -c go build"},
+		{"id":"compile1","recordType":"regular","createdAt":"2026-12-26T20:00:00Z","lastUsedAt":"2026-12-27T19:59:00Z","description":"[build 5/5] RUN go build"}]`
+	records, err := ParseRecords(du)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the latest build of its image, of an open request too
+	builds := []Build{{Exec: "1", Request: "rel-1", Image: "svc", Started: t0, Ended: true, EndedAt: t0.Add(time.Minute), Layers: []string{"gocache1", "compile1"}}}
+	if keep := Keep(records, nil, builds, t0.Add(24*time.Hour-time.Second)); !keep["gocache1"] || !keep["compile1"] {
+		t.Errorf("a cache of less than a day: keeps %v", keep)
+	}
+	if keep := Keep(records, nil, builds, t0.Add(24*time.Hour)); keep["gocache1"] || !keep["compile1"] {
+		t.Errorf("a cache of a day: keeps %v", keep)
+	}
+	if got := Doomed(records, Keep(records, nil, builds, t0.Add(24*time.Hour))); !slices.Equal(got, []string{"gocache1"}) {
+		t.Errorf("a cache of a day: deletes %v", got)
+	}
+	// a step compiles with it right now
+	records[0].InUse = true
+	if keep := Keep(records, nil, builds, t0.Add(48*time.Hour)); !keep["gocache1"] {
+		t.Error("a cache in use goes")
+	}
+}
+
 func TestDoomedNamesALayerBeforeTheOnesBelowIt(t *testing.T) {
 	inUse := rec("inuse001", "x", 0)
 	inUse.InUse = true
 	records := []Record{rec("bottom01", "a", 0), rec("top00001", "c", 0, "middle01"), rec("middle01", "b", 0, "bottom01"), inUse}
-	if got := Doomed(records, Keep(records, nil, nil)); !slices.Equal(got, []string{"top00001", "middle01", "bottom01"}) {
+	if got := Doomed(records, Keep(records, nil, nil, t0)); !slices.Equal(got, []string{"top00001", "middle01", "bottom01"}) {
 		t.Fatalf("deletes %v", got)
 	}
 }
@@ -182,11 +209,11 @@ func TestTheStepsTheLatestBuildReusedStay(t *testing.T) {
 	}
 	third := Build{Image: "svc", Started: at(20), Ended: true, Layers: []string{}}
 	third.Reused = Reused(records, second, third)
-	keep := Keep(records, []string{"golang:1.27", "node:24"}, []Build{third})
+	keep := Keep(records, []string{"golang:1.27", "node:24"}, []Build{third}, t0)
 	if len(keep) != 5 || keep["compile1"] {
 		t.Fatalf("a wholly cached build keeps %v", keep)
 	}
-	keep = Keep(records, []string{"golang:1.27"}, []Build{third})
+	keep = Keep(records, []string{"golang:1.27"}, []Build{third}, t0)
 	if keep["npmci001"] || keep["nodebase"] || !keep["compile2"] {
 		t.Fatalf("a base no Dockerfile names keeps %v", keep)
 	}

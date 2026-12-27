@@ -21,16 +21,33 @@ import (
 //   - a build that is running now may use it;
 //
 // and with it every layer below it. The rest is deleted.
+//
+// A cache mount (RUN --mount=type=cache) is no layer: every build of the node
+// writes into the same one, and nothing says which of its files are still used.
+// So it goes once it is cacheMountAge old, whoever uses it, and the next build
+// starts a new one. Nothing unused outlives that.
+
+// cacheMountAge is how old a cache mount gets (owner ruling).
+const cacheMountAge = 24 * time.Hour
+
+const cacheMountType = "exec.cachemount"
 
 // Record is one record of `buildctl du --verbose --format '{{json .}}'`.
 type Record struct {
 	ID          string     `json:"id"`
+	Type        string     `json:"recordType"`
 	InUse       bool       `json:"inUse"`
 	Size        int64      `json:"size"`
 	CreatedAt   time.Time  `json:"createdAt"`
 	LastUsedAt  *time.Time `json:"lastUsedAt"`
 	Parents     []string   `json:"parents"`
 	Description string     `json:"description"`
+}
+
+// expired says whether r is a cache mount that has to go. One a step holds
+// right now stays until the next clean-up.
+func (r Record) expired(now time.Time) bool {
+	return r.Type == cacheMountType && !r.InUse && now.Sub(r.CreatedAt) >= cacheMountAge
 }
 
 func (r Record) used() time.Time {
@@ -151,8 +168,8 @@ func CurrentBuilds(builds []Build, open func(request string) bool) []Build {
 	return out
 }
 
-// Keep is the ids of the records that stay.
-func Keep(records []Record, pins []string, builds []Build) map[string]bool {
+// Keep is the ids of the records that stay at now.
+func Keep(records []Record, pins []string, builds []Build, now time.Time) map[string]bool {
 	byID := make(map[string]Record, len(records))
 	for _, r := range records {
 		byID[r.ID] = r
@@ -161,7 +178,7 @@ func Keep(records []Record, pins []string, builds []Build) map[string]bool {
 	var add func(id string)
 	add = func(id string) {
 		r, ok := byID[id]
-		if !ok || keep[id] {
+		if !ok || keep[id] || r.expired(now) {
 			return
 		}
 		keep[id] = true

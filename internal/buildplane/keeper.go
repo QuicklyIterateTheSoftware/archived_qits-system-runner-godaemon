@@ -370,7 +370,7 @@ func (k *Keeper) keep(records []Record) (map[string]bool, string) {
 		})
 		k.save()
 	}
-	return Keep(records, k.state.Pins, current), ""
+	return Keep(records, k.state.Pins, current, k.now()), ""
 }
 
 // lostAfter is how long a build may be on record without its container on the
