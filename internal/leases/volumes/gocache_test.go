@@ -39,21 +39,25 @@ func TestTheGoCachesOfPastDaysAreDeleted(t *testing.T) {
 }
 
 // A day's directory stays until GoGrace after midnight, for the steps that
-// began before it; docker is asked once an hour.
-func TestTheGoCacheIsSweptOnceAnHourAndADayOutlivesItsMidnight(t *testing.T) {
+// began before it; it is deleted once, where nothing but the cache is mounted.
+func TestADaysGoCacheIsDeletedOnceAndAwayFromTheReleaseWork(t *testing.T) {
 	fx := newFixture(t)
 	fx.node()
 	ctx := context.Background()
+	fx.w.suffix = func() string { return "0a1b2c" }
 	fx.w.SweepGo(ctx, deadline)
-	eq(t, 0, len(fx.keepers())) // no volume: neither it nor a keeper is made
+	eq(t, 0, len(fx.runs())) // no volume: none is made, and nothing runs
 	if made := fx.w.volumes.EnsureNode(ctx, fx.d.Driver, fx.w.volumes.GoCache(), deadline); !made.OK {
 		t.Fatal(made.Detail)
 	}
-	fx.w.SweepGo(ctx, deadline)
-	eq(t, 0, len(fx.execs()))                 // within the hour
 	fx.advance(16*time.Hour + 59*time.Minute) // 02:59 on the 24th
 	fx.w.SweepGo(ctx, deadline)
-	fx.advance(time.Hour)
+	eq(t, 0, len(fx.runs()))
+	fx.advance(time.Minute)
 	fx.w.SweepGo(ctx, deadline)
-	eq(t, [][]string{inKeeper(RemoveGoDays, "20261223"), inKeeper(RemoveGoDays, "20261224")}, fx.execs())
+	fx.w.SweepGo(ctx, deadline)
+	eq(t, [][]string{{"run", "--rm", "--name", "qits-system-runner-go-sweep-r1-0a1b2c", "--label", "qits.system.runner=r1",
+		"--network", "none", "-v", "qits-system-runner-go-r1:/go-cache", "--entrypoint", "/bin/sh", selfImage,
+		"-c", RemoveGoDays, "sh", "20261224"}}, fx.runs())
+	eq(t, 0, len(fx.execs()))
 }

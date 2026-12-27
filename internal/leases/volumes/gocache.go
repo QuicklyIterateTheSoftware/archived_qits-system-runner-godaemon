@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 )
 
@@ -13,7 +14,7 @@ import (
 // share them, and a day's directory goes as a whole once the day is over:
 // nothing in it is ever older than a day and GoGrace.
 
-// GoRoot is where the keeper mounts the Go cache volume.
+// GoRoot is where the deleting container mounts the Go cache volume.
 const GoRoot = "/go-cache"
 
 // GoGrace is how long a day's directory outlives its day: longer than any
@@ -21,10 +22,10 @@ const GoRoot = "/go-cache"
 // cache while it compiles.
 const GoGrace = 3 * time.Hour
 
-// goSweepEvery is how often SweepGo looks.
-const goSweepEvery = time.Hour
+// goSweepDeadline bounds the deletion of a day: gigabytes of small files.
+const goSweepDeadline = 10 * time.Minute
 
-// RemoveGoDays is `sh -c RemoveGoDays sh <yyyymmdd>` in the keeper: every day's
+// RemoveGoDays is `sh -c RemoveGoDays sh <yyyymmdd>`: every day's
 // directory before that day, gone, each named. Go makes modules read-only,
 // which root's rm does not mind. Whatever else is there is left alone.
 const RemoveGoDays = "cd " + GoRoot + " || exit\n" +
@@ -33,10 +34,14 @@ const RemoveGoDays = "cd " + GoRoot + " || exit\n" +
 	"done\n"
 
 // SweepGo deletes the Go caches of the days that are over. Called at every
-// estate, on Sweep's lane; it asks docker once per goSweepEvery.
+// estate, on Sweep's lane; it asks docker once per day and start of the runner.
+//
+// It runs in a short container of its own that mounts nothing else, never in
+// the keeper: the steps own the cache's directories, and root's rm there must
+// not be able to follow a link into a request's work.
 func (w *ReleaseWork) SweepGo(ctx context.Context, deadline time.Duration) {
-	image, now := w.ownImage(), w.now()
-	if image == "" || (!w.goSweptAt.IsZero() && now.Sub(w.goSweptAt) < goSweepEvery) {
+	image, before := w.ownImage(), w.now().Add(-GoGrace).UTC().Format("20060102")
+	if image == "" || w.goSwept == before {
 		return
 	}
 	volume := w.volumes.GoCache()
@@ -49,7 +54,11 @@ func (w *ReleaseWork) SweepGo(ctx context.Context, deadline time.Duration) {
 		return
 	}
 	if there {
-		r := w.inKeeper(ctx, image, RemoveGoDays, deadline, now.Add(-GoGrace).UTC().Format("20060102"))
+		h := NewHelpers(w.targetID, w.docker, w.log)
+		h.Suffix = w.suffix
+		r := h.Run(ctx, h.Removed(image, h.Name(identity.MustNodeName(w.targetID, "go-sweep"))).
+			Network("none").Volume(volume+":"+GoRoot).
+			Entrypoint("/bin/sh").Args("-c", RemoveGoDays, "sh", before).Build(), goSweepDeadline)
 		if !r.OK() {
 			fail(names.Brief(r.Detail()))
 			return
@@ -59,5 +68,5 @@ func (w *ReleaseWork) SweepGo(ctx context.Context, deadline time.Duration) {
 		}
 	}
 	w.settled(volume)
-	w.goSweptAt = now
+	w.goSwept = before
 }
