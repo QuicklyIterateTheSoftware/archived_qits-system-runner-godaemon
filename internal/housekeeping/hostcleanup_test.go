@@ -403,11 +403,11 @@ func TestADryRunNamesTheRegistryDigestsOfTheImagesInUseWhenAsked(t *testing.T) {
 		equalSlices(t, want, got[id])
 	}
 
-	// Without the question nothing is inspected and the report is the one of before.
+	// Without the question only the protected image's id is asked for and the report is the one of before.
 	f.fake.clear()
 	f.node()
 	report := f.cleanup.ImagesRequest(context.Background(), ptr(`{"dryRun":true}`))
-	equal(t, 0, len(f.fake.starting("docker image inspect")))
+	equalSlices(t, []string{"docker image inspect --format {{.Id}} registry.qits.example/qits/workspace:1"}, f.fake.starting("docker image inspect"))
 	equal(t, false, strings.Contains(report.Encode(), "digests"))
 }
 

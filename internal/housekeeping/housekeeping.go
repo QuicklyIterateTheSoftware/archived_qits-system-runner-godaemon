@@ -53,10 +53,12 @@ type Housekeeping interface {
 type Options struct {
 	// WorkVolumes is the leases area's (purges); nil purges nothing.
 	WorkVolumes WorkVolumes
-	// ProtectedImages adds image references the host image cleanup keeps
-	// PROTECTED beyond what this area knows (the estate's images, the builder's,
-	// its own): the node mirror's and the probe image, from the Ack.
-	ProtectedImages func() []string
+	// ProtectedImages adds image references the image cleanups keep PROTECTED
+	// beyond what this area knows (the estate's images, the builder's, its own):
+	// the node mirror's and the probe image, from the Ack. known is whether they
+	// are all the node is told to use: false before the first estate. nil is
+	// known once this area saw an estate.
+	ProtectedImages func() (images []string, known bool)
 	// CleanBuilder deletes from the runner's own builder what no pin and no
 	// build needs (qits-5447), and answers the bytes, a summary, or why it
 	// failed; nil leaves the builder's store alone.
@@ -141,9 +143,7 @@ func New(env runner.Env, passes []runner.HousekeepingPass, o Options) *Area {
 	a.own = NewOwnResources(id, d, log)
 	a.purger = &Purger{runnerID: id, docker: d, volumes: o.WorkVolumes, log: log}
 	a.left = newLeftovers(a.own, d, log, env.Clock, env.Kick, a.stopped.Load)
-	c := Context{RunnerID: id, Docker: d, Own: a.own, Deadline: d.Deadline, StateDir: env.Settings.StateDir,
-		Now: env.Clock, Log: log}
-	all := []runner.HousekeepingPass{RunnerImagesPass{Images: a.images}, DanglingImagesPass{C: c}}
+	all := []runner.HousekeepingPass{RunnerImagesPass{Images: a.images}, DanglingImagesPass{Cleanup: a.cleanup, Told: a.told, Log: log}}
 	all = append(all, passes...)
 	all = append(all, HostCleanupPass{Cleanup: a.cleanup, Log: log})
 	a.schedule = NewSchedule(all, o.Interval, log)
@@ -258,9 +258,39 @@ func (a *Area) protectedImages(ctx context.Context) []string {
 		out = append(out, own)
 	}
 	if a.opts.ProtectedImages != nil {
-		out = append(out, a.opts.ProtectedImages()...)
+		more, _ := a.opts.ProtectedImages()
+		out = append(out, more...)
 	}
 	return out
+}
+
+// How long a pass waits for the node's first estate, and how often it looks.
+// qits-system sends one after every Ack and every 30 s.
+const (
+	toldWait = 5 * time.Minute
+	toldPoll = 5 * time.Second
+)
+
+// told waits until the runner knows every image its node is told to use
+// (qits-5538): the first pass starts with the first Ack, before the estate. It
+// runs on the passes' own goroutine and holds no lane.
+func (a *Area) told(ctx context.Context) bool {
+	sleep := a.opts.Sleep
+	if sleep == nil {
+		sleep = sleepCtx
+	}
+	for waited := time.Duration(0); ; waited += toldPoll {
+		known := a.estate.Load() != nil
+		if a.opts.ProtectedImages != nil {
+			_, known = a.opts.ProtectedImages()
+		}
+		if known {
+			return true
+		}
+		if waited >= toldWait || a.stopped.Load() || sleep(ctx, toldPoll) != nil {
+			return false
+		}
+	}
 }
 
 // runningBuilder is the runner's own buildkitd while it runs: a listing of

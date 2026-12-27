@@ -21,9 +21,9 @@ import (
 // The host cleanups (qits-4261): the GC_IMAGES, GC_VOLUMES and GC_BUILD_CACHE
 // docker ops and the scheduled HostCleanupPass. Java: HostCleanup.
 //
-// These are the only node-wide removals the runner makes beside the dangling
-// image prune, so each is bounded twice: by its own rule and by the target's
-// Scope.
+// These, and DanglingImages of the scheduled DanglingImagesPass, are the only
+// node-wide removals the runner makes, so each is bounded twice: by its own
+// rule and by the target's Scope.
 //
 //   - images: every image no container names or runs on by id (qits-4367), not
 //     PROTECTED, not pinned, older than minAge (integrations-golib's
@@ -56,7 +56,7 @@ type HostCleanup struct {
 	Docker   *runner.Docker
 	// Scope is the target's setting now; nil or unknown is OWN.
 	Scope func() Scope
-	// Protected is the image references the runner uses itself (PROTECTED).
+	// Protected is the image references the runner uses itself (PROTECTED); see protected.
 	Protected func(ctx context.Context) []string
 	// OwnBuilder is the runner's own buildkitd container while it runs.
 	OwnBuilder func(ctx context.Context) (string, bool)
@@ -202,7 +202,8 @@ type ImageOutcome struct {
 	Tags      []string `json:"tags"`
 	SizeBytes int64    `json:"sizeBytes"`
 	Reason    string   `json:"reason"`
-	// Digests are the registry digests of an IN_USE image, "<name>@sha256:<hex>" each; only when asked for.
+	// Digests are the registry digests of an IN_USE image, "<name>@sha256:<hex>" each, only when asked
+	// for; and of one DanglingImages removed.
 	Digests []string `json:"digests,omitempty"`
 }
 
@@ -319,7 +320,8 @@ func (c *HostCleanup) ImagesRequest(ctx context.Context, gc *string) Report {
 		return refusedReport(err.Error())
 	}
 	digests, _ := body["digests"].(bool)
-	return c.images(ctx, dryRunOf(body), minAge, stringsOf(body["keep"]), stringsOf(body["keepPrefixes"]), digests)
+	return c.images(ctx, imageRun{scope: c.ScopeNow(), dryRun: dryRunOf(body), minAge: minAge,
+		keep: stringsOf(body["keep"]), keepPrefixes: stringsOf(body["keepPrefixes"]), digests: digests})
 }
 
 // VolumesRequest is GC_VOLUMES for a request body.
@@ -478,12 +480,30 @@ func javaDuration(text string) (time.Duration, bool) {
 
 // Images is GC_IMAGES. A minAge of zero or less protects nothing by age.
 func (c *HostCleanup) Images(ctx context.Context, dryRun bool, minAge time.Duration, keep, keepPrefixes []string) Report {
-	return c.images(ctx, dryRun, minAge, keep, keepPrefixes, false)
+	return c.images(ctx, imageRun{scope: c.ScopeNow(), dryRun: dryRun, minAge: minAge, keep: keep, keepPrefixes: keepPrefixes})
 }
 
-// images is Images; withDigests names the registry digests of every IN_USE image too.
-func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Duration, keep, keepPrefixes []string, withDigests bool) Report {
-	applied := c.ScopeNow()
+// DanglingImages removes what `docker image prune -f` would, of any age, but
+// nothing PROTECTED (qits-5538): the prune takes an image pulled by digest,
+// which has no tag, as soon as no container uses it.
+func (c *HostCleanup) DanglingImages(ctx context.Context) Report {
+	return c.images(ctx, imageRun{scope: ScopeOwn, dangling: true})
+}
+
+// imageRun is what one run of the image cleanup looks at and may remove.
+type imageRun struct {
+	scope  Scope
+	dryRun bool
+	// dangling looks at the prune's candidates only, and names the registry digests of each removed one.
+	dangling           bool
+	minAge             time.Duration
+	keep, keepPrefixes []string
+	// digests names the registry digests of every IN_USE image too.
+	digests bool
+}
+
+func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
+	applied, dryRun := run.scope, run.dryRun
 	pacing := c.Settings()
 	argv := c.Docker.Argv
 	// The protecting listing first: without it whole there is no safe candidate set.
@@ -501,21 +521,26 @@ func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Durat
 	for id := range configured {
 		inUse = append(inUse, id)
 	}
-	listed := c.run(ctx, argv.ImageLs(), GCDeadline)
+	list := argv.ImageLs()
+	if run.dangling {
+		list = ListDanglingImages(c.Docker.Binary)
+	}
+	listed := c.run(ctx, list, GCDeadline)
 	if why := unread(listed, "docker image ls"); why != "" {
 		return failedReport(why)
 	}
 	images := docker.ReadImages(listed.Stdout)
-	var protected []string
-	if c.Protected != nil {
-		protected = c.Protected(ctx)
+	// After the listing: an image listed while its pull ended has its name by now.
+	protected, why := c.protected(ctx)
+	if why != "" {
+		return failedReport(why)
 	}
 	inputs := docker.ImageKeepInputs{
 		InUse:         inUse,
 		ProtectedRefs: protected,
-		Pins:          docker.CleanReferences(keep),
-		PinPrefixes:   docker.CleanReferences(keepPrefixes),
-		Youngest:      c.youngest(minAge),
+		Pins:          docker.CleanReferences(run.keep),
+		PinPrefixes:   docker.CleanReferences(run.keepPrefixes),
+		Youngest:      c.youngest(run.minAge),
 	}
 	report := &ImageReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun, Examined: len(images),
 		Removed: []ImageOutcome{}, Kept: []ImageOutcome{}, Failed: []ImageFailure{}}
@@ -547,8 +572,23 @@ func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Durat
 					break
 				}
 				attempted++
-				if refused := c.removeImage(ctx, image); refused == "" {
-					report.Removed = append(report.Removed, imageOutcome(image, removal.String()))
+				// The pauses are long: what the runner was told to use meanwhile stays too.
+				now, why := c.protected(ctx)
+				if why != "" {
+					stopped = &why
+					reason = ReasonNotAttempted
+					break
+				}
+				if _, named := docker.WhyKeep(image, docker.ImageKeepInputs{ProtectedRefs: now}); named {
+					reason = docker.KeepProtected.String()
+					break
+				}
+				removed := imageOutcome(image, removal.String())
+				if run.dangling {
+					removed.Digests = c.repoDigests(ctx, image.ID)
+				}
+				if refused := c.removeImage(ctx, image, removed.Digests); refused == "" {
+					report.Removed = append(report.Removed, removed)
 					report.BytesReclaimed += image.SizeBytes
 				} else {
 					report.Failed = append(report.Failed, ImageFailure{ID: image.ID, Tags: tagsOf(image), Error: brief(refused)})
@@ -559,7 +599,7 @@ func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Durat
 		report.Kept = append(report.Kept, imageOutcome(image, reason))
 	}
 	report.Stopped = stopped
-	if withDigests {
+	if run.digests {
 		if why := c.addDigests(ctx, report.Kept, configured); why != "" {
 			return failedReport(why)
 		}
@@ -568,6 +608,55 @@ func (c *HostCleanup) images(ctx context.Context, dryRun bool, minAge time.Durat
 }
 
 func (c *HostCleanup) buildRunning() bool { return c.BuildRunning != nil && c.BuildRunning() }
+
+// protected is Protected, and the id each of them has on this node (qits-5538):
+// an image pulled by digest has no tag to know it by, and in docker's classic
+// store its id is not that digest. A reference no image here has adds nothing;
+// "" when docker answered for every one, else why not.
+func (c *HostCleanup) protected(ctx context.Context) ([]string, string) {
+	if c.Protected == nil {
+		return nil, ""
+	}
+	named := docker.CleanReferences(c.Protected(ctx))
+	slices.Sort(named)
+	named = slices.Compact(named)
+	out := slices.Clone(named)
+	for _, reference := range named {
+		argv, err := c.Docker.Argv.ImageInspectFormat(reference, "{{.Id}}")
+		if err != nil {
+			continue // docker never sees it, so no image has it
+		}
+		r := c.run(ctx, argv, GCDeadline)
+		if !r.OK() && !r.TimedOut && (runner.Absent(r.Detail()) || strings.Contains(r.Detail(), "invalid reference")) {
+			continue
+		}
+		if why := unread(r, "docker image inspect "+reference); why != "" {
+			return nil, why
+		}
+		out = append(out, strings.TrimSpace(r.Stdout))
+	}
+	return out, ""
+}
+
+// repoDigests is the registry digests an image has here, "<name>@sha256:<hex>" each; none when docker does not say.
+func (c *HostCleanup) repoDigests(ctx context.Context, id string) []string {
+	argv, err := c.Docker.Argv.ImageInspectFormat(id, `{{range .RepoDigests}}{{println .}}{{end}}`)
+	if err != nil {
+		return nil
+	}
+	r := c.run(ctx, argv, GCDeadline)
+	if unread(r, "docker image inspect") != "" {
+		return nil
+	}
+	return lines(r.Stdout)
+}
+
+// ListDanglingImages is `docker image ls` of exactly what `docker image prune
+// -f` looks at, spelled here: the library's builder takes no filter. --all as
+// in ImageLs; with the filter it lists no intermediate layer of a tagged image.
+func ListDanglingImages(binary string) []string {
+	return []string{binary, "image", "ls", "--all", "--no-trunc", "--filter", "dangling=true", "--format", docker.ImageFormat}
+}
 
 // containerImages is the image id of every container, running or not
 // (qits-4367), with the references its containers were created with:
@@ -737,14 +826,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// removeImage is "" when gone, docker's words when it refused. Dangling by id, tagged by every tag.
-func (c *HostCleanup) removeImage(ctx context.Context, image docker.ImageSummary) string {
+// removeImage is "" when gone, docker's words when it refused. Tagged by every
+// tag; dangling by id, or by its digests when it has several: docker refuses
+// the id of an image that two repositories name.
+func (c *HostCleanup) removeImage(ctx context.Context, image docker.ImageSummary, digests []string) string {
 	var argv []string
 	var err error
-	if len(image.Tags) == 0 {
-		argv, err = c.Docker.Argv.ImageRm(image.ID)
-	} else {
+	switch {
+	case len(image.Tags) > 0:
 		argv, err = c.Docker.Argv.ImageRmRefs(image.Tags)
+	case len(digests) > 1:
+		argv, err = c.Docker.Argv.ImageRmRefs(digests)
+	default:
+		argv, err = c.Docker.Argv.ImageRm(image.ID)
 	}
 	if err != nil {
 		return err.Error()
