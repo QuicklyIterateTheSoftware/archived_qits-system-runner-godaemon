@@ -156,10 +156,15 @@ steps and talks to qits-release itself.
   off, a running container keeps the old ones until it is made again. This matters for the preparer, which runs for a long time.
 - **The work volume** in the preparer is the folder `/work/<work key>`. The step daemon refuses a step while it is missing.
 - **While the mirror is not routed** or is about to be replaced, only image builds wait. Other steps start.
-- **Memory:** a larger limit is set at once. Before a smaller one, the runner looks how much memory the container uses that the
-  kernel cannot take back (`internal/leases/shrink.go`, qits-4348). The limit goes down only when 32 MiB stay free above that.
+- **Memory:** a larger limit is set at once. Before a smaller one, the runner asks the docker engine, on its socket, how much memory
+  the container uses that the kernel cannot take back (`internal/leases/shrink.go`, qits-4348). It does not enter the container:
+  nothing runs `docker exec` in a release container except an operator's docker op. The look is the same for every kind of lease.
+  The limit goes down only when 32 MiB stay free above that.
   Otherwise the container keeps its larger limit, and the inventory reports that size to qits-system. The runner tries again
   three times within seconds, then every 15 seconds, and warns once when it goes on.
+  Pages that are not yet on disk count as used. The kernel writes them within about half a minute, so waiting for them alone
+  is warned of only after 10 minutes. When the engine does not give the figures, as on a host with cgroup v1, the larger limit
+  stays.
   A limit that was kept, and the first smaller one after a start of the runner, also wait until no step runs: a step may have
   started under the larger limit.
 - **A new spec:** the runner replaces the old container as soon as the new image is on the node, also under a step.

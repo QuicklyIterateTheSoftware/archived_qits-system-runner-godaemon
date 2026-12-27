@@ -1,6 +1,7 @@
 package leases
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
+
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 )
 
 // EstateReconcileTest's memory cases: a running lease's memory changed in
@@ -16,9 +19,6 @@ import (
 // look itself is tested in shrink_test.go.
 
 const oneG, twoG = int64(1 << 30), int64(2 << 30)
-
-// inUse is a look that finds bytes in use which the kernel cannot reclaim.
-func inUse(bytes int64) string { return "need " + itoa(bytes) + "\ndone\n" }
 
 // topStep is docker top of a release container whose step daemon runs a step.
 const topStep = topIdle + "5030                5021                Ss                  /usr/bin/bash -c ./mvnw verify\n"
@@ -142,7 +142,7 @@ func TestASmallerMemoryWaitsForWhatCannotBeReclaimedAndIsTriedAgainWithoutAnEsta
 	if generation(fx.look()[l1]) != 5 {
 		t.Fatal(fx.look())
 	}
-	fx.node.shrinkLook(inUse(oneG + 1))
+	fx.node.uses(oneG + 1)
 	fx.converge(granted(l1, "1g", 6))
 	if len(fx.updates()) != 0 {
 		t.Fatal("the limit stays")
@@ -161,14 +161,14 @@ func TestASmallerMemoryWaitsForWhatCannotBeReclaimedAndIsTriedAgainWithoutAnEsta
 		t.Fatalf("one INFO, one WARN: %s", fx.logs)
 	}
 	// too little left free below the limit holds it as well
-	fx.node.shrinkLook(inUse(oneG - ShrinkMargin + 1))
+	fx.node.uses(oneG - ShrinkMargin + 1)
 	fx.d.RetryShrinks()
 	fx.converge(granted(l1, "1g", 6))
 	if len(fx.updates()) != 0 {
 		t.Fatal(fx.updates())
 	}
 	// 32 MiB of headroom left: applied at the next retry, with no estate sent
-	fx.node.shrinkLook(inUse(oneG - ShrinkMargin))
+	fx.node.uses(oneG - ShrinkMargin)
 	fx.d.RetryShrinks()
 	fx.converge(granted(l1, "1g", 6))
 	eq(t, []string{updateTo(oneG)}, fx.updates())
@@ -180,11 +180,11 @@ func TestASmallerMemoryWaitsForWhatCannotBeReclaimedAndIsTriedAgainWithoutAnEsta
 func TestAConvergenceOfAHeldShrinkWithoutARetryOnlyNotesTheEntry(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook(inUse(twoG))
+	fx.node.uses(twoG)
 	fx.converge(granted(l1, "1g", 6))
-	looks := len(fx.fake.CallsOf("exec"))
+	looks := fx.node.looked()
 	fx.converge(granted(l1, "1g", 7))
-	if len(fx.fake.CallsOf("exec")) != looks {
+	if fx.node.looked() != looks {
 		t.Fatal("a convergence of a lease whose shrink waits just notes the entry")
 	}
 	if generation(fx.look()[l1]) != 7 {
@@ -196,13 +196,13 @@ func TestAHeldShrinkWaitsForTheStepThatRunsAndIsThenApplied(t *testing.T) {
 	fx := newFixture(t)
 	c := fx.runningRelease(l1, twoG)
 	fx.converge(granted(l1, "2g", 5))
-	fx.node.shrinkLook(inUse(twoG))
+	fx.node.uses(twoG)
 	fx.converge(granted(l1, "128m", 6))
 	if r := fx.look()[l1]; *r.MemoryLimitBytes != twoG || generation(r) != 6 {
 		t.Fatalf("%+v", r)
 	}
 	before := strings.Count(fx.logs.String(), "level=WARN")
-	fx.node.shrinkLook("")
+	fx.node.uses(0)
 	fx.node.top(c, topStep)
 	fx.d.RetryShrinks()
 	fx.converge(granted(l1, "1g", 7))
@@ -229,9 +229,9 @@ func TestAShrinkHeldForAMomentIsTriedAgainWithinSeconds(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
 	fx.converge(granted(l1, "2g", 5))
-	fx.node.shrinkLook(inUse(twoG))
+	fx.node.uses(twoG)
 	fx.converge(granted(l1, "1g", 6))
-	fx.node.shrinkLook("done\n")
+	fx.node.uses(0)
 	select {
 	case ids := <-fx.kicks:
 		eq(t, []string{l1}, ids)
@@ -268,11 +268,11 @@ func TestALookThatHangsHoldsNoOtherLeaseUp(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
 	fx.node.image(wsImage)
-	fx.fake.Hang("exec", 3*time.Second)
+	fx.node.stuck = 3 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { defer wg.Done(); fx.converge(granted(l1, "1g", 6)) }()
-	await(t, "the look began", func() bool { return len(fx.fake.CallsOf("exec")) > 0 })
+	await(t, "the look began", func() bool { return fx.node.looked() > 0 })
 	began := time.Now()
 	if o := fx.converge(workspace(l2, h2)); !o.Running {
 		t.Fatalf("%+v %s", o, detail(o))
@@ -309,7 +309,7 @@ func TestTheFirstShrinkARestartedRunnerSeesWaitsForTheStepThatRuns(t *testing.T)
 func TestANewStepsLargerMemoryIsSetWhileAShrinkWaited(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook(inUse(twoG))
+	fx.node.uses(twoG)
 	fx.converge(granted(l1, "1g", 6))
 	fx.converge(granted(l1, "3g", 7))
 	eq(t, []string{updateTo(3 << 30)}, fx.updates())
@@ -325,7 +325,7 @@ func TestASmallerMemoryDoesNotKillAStepThatUsesMoreThanItDeclared(t *testing.T) 
 	c := fx.runningRelease(l1, twoG)
 	fx.converge(granted(l1, "2g", 5))
 	fx.node.top(c, topStep)
-	fx.node.shrinkLook(inUse(oneG + oneG/2))
+	fx.node.uses(oneG + oneG/2)
 	fx.converge(granted(l1, "1g", 6))
 	if len(fx.updates()) != 0 {
 		t.Fatalf("the limit went below the memory in use: %v", fx.updates())
@@ -342,7 +342,7 @@ func TestOnlyAReleaseContainerIsAskedForSteps(t *testing.T) {
 	e := workspace(l2, h2)
 	fx.converge(e)
 	eq(t, 0, len(fx.fake.CallsOf("top")))
-	if w := fx.d.launcher.shrink.Look(t.Context(), e, lease(l2), oneG, true, true).waits; w != nil {
+	if w := fx.d.launcher.shrink.Look(t.Context(), e, lease(l2), oneG, true).waits; w != nil {
 		t.Fatal(w)
 	}
 	eq(t, 0, len(fx.fake.CallsOf("top")))
@@ -351,10 +351,82 @@ func TestOnlyAReleaseContainerIsAskedForSteps(t *testing.T) {
 func TestAnEstateTriesAHeldShrinkAgain(t *testing.T) {
 	fx := newFixture(t)
 	fx.runningRelease(l1, twoG)
-	fx.node.shrinkLook(inUse(twoG))
+	fx.node.uses(twoG)
 	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{granted(l1, "1g", 6)}})
 	eq(t, 0, len(fx.updates()))
-	fx.node.shrinkLook("")
+	fx.node.uses(0)
 	fx.apply(protocol.Estate{Leases: []protocol.LeaseEntry{granted(l1, "1g", 6)}})
 	eq(t, []string{updateTo(oneG)}, fx.updates())
+}
+
+// The kernel writes pages within about half a minute, longer than ShrinkWarnAttempt
+// tries take: that wait is ordinary and logs no warning (qits-5338).
+func TestASmallerMemoryWaitsForUnwrittenPagesWithoutAWarning(t *testing.T) {
+	fx := newFixture(t)
+	fx.runningRelease(l1, twoG)
+	fx.converge(granted(l1, "2g", 5))
+	fx.node.unwritten = 500 << 20
+	fx.converge(granted(l1, "512m", 6))
+	for range 2 * ShrinkWarnAttempt {
+		fx.clock.add(ShrinkRetryQuick)
+		fx.d.RetryShrinks()
+		fx.converge(granted(l1, "512m", 6))
+	}
+	if len(fx.updates()) != 0 || strings.Contains(fx.logs.String(), "level=WARN") {
+		t.Fatal(fx.updates(), fx.logs)
+	}
+	if !strings.Contains(fx.logs.String(), "before the kernel wrote "+itoa(500<<20)+" of them to disk") {
+		t.Fatal(fx.logs)
+	}
+	fx.node.unwritten = 0
+	fx.d.RetryShrinks()
+	fx.converge(granted(l1, "512m", 6))
+	eq(t, []string{updateTo(512 << 20)}, fx.updates())
+}
+
+// qits-5338: a release runs from its first to its last step without docker exec from
+// outside: neither a request's container nor the preparer's is entered in its life.
+func TestAReleaseLeaseLivesAndEndsWithoutADockerExec(t *testing.T) {
+	for name, entry := range map[string]func(string, int64) protocol.LeaseEntry{
+		"a request": func(memory string, generation int64) protocol.LeaseEntry { return granted(l1, memory, generation) },
+		"a preparer": func(memory string, generation int64) protocol.LeaseEntry {
+			e := preparer(l1, h1)
+			e.Memory, e.MemoryGeneration = str(memory), generation
+			return e
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.node.image(releaseImage)
+			apply := func(memory string, generation int64) {
+				t.Helper()
+				e := protocol.Estate{Leases: []protocol.LeaseEntry{entry(memory, generation)}}
+				if o := fx.apply(e)[l1]; !o.Running {
+					t.Fatalf("%+v %s", o, detail(o))
+				}
+			}
+			apply("1g", 1)
+			c := fx.node.get(lease(l1))
+			fx.node.top(c, topStep)
+			apply("2g", 2)
+			fx.d.Busy(t.Context())
+			fx.node.uses(twoG)
+			apply("1g", 3) // held for the memory in use
+			fx.node.uses(0)
+			apply("1g", 3) // held for the step
+			fx.node.top(c, topIdle)
+			apply("1g", 3)
+			eq(t, []string{updateTo(twoG), updateTo(oneG)}, fx.updates())
+			fx.look()
+			fx.apply(protocol.Estate{})
+			if o := fx.d.Remove(t.Context(), l1); o.State != protocol.LeaseEnded {
+				t.Fatalf("%+v", o)
+			}
+			for _, call := range fx.fake.CallsOf("exec") {
+				if call = fakedocker.WithoutConfig(call); slices.Contains(call, lease(l1)) || slices.Contains(call, c.id) {
+					t.Fatalf("docker exec in the release container: %q", call)
+				}
+			}
+		})
+	}
 }

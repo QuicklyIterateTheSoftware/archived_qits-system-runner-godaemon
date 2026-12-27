@@ -87,6 +87,8 @@ func TestEveryCallHasAPact(t *testing.T) {
 		Excluded: map[string]string{
 			"internal/nodemirror.HTTPProbe": "GET /ready, /ready/git and /ready/artifacts of the mirror container this runner" +
 				" starts on its own node: only whether the status is 2xx is read, and qits-mirror-node-daemon records no golden masters",
+			"internal/runner.engine.get": "the docker engine's own API on the node's socket (GET /_ping, a container's stats):" +
+				" no qits service; runner/enginestats_test.go holds the answers it reads",
 		},
 	})
 }

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +49,10 @@ type Docker struct {
 	Argv docker.Argv
 	// Namespace is the driver's label namespace, "qits.system.runner.".
 	Namespace docker.LabelNamespace
-	run       RunSeparateFunc
+	// Memory is a running container's memory, told by the docker engine
+	// without entering the container (enginestats.go); a fake sets its own.
+	Memory func(ctx context.Context, container string) (ContainerMemory, error)
+	run    RunSeparateFunc
 }
 
 // NewDocker is the production docker for s.
@@ -62,6 +66,7 @@ func NewDocker(s settings.Settings) *Docker {
 		Driver:       docker.NewDriver(s.DockerBinary, ns, group.Value),
 		Argv:         docker.Argv{Binary: s.DockerBinary},
 		Namespace:    ns,
+		Memory:       newEngine(docker.DockerSocket).memory,
 		run: func(ctx context.Context, argv []string, deadline time.Duration) docker.Separated {
 			return docker.RunSeparate(ctx, argv, nil, nil, deadline, docker.StdoutCap)
 		},
@@ -71,7 +76,10 @@ func NewDocker(s settings.Settings) *Docker {
 // NewFakeDocker is a Docker whose commands run fn instead of a process.
 func NewFakeDocker(binary string, deadline time.Duration, fn RunSeparateFunc) *Docker {
 	return &Docker{Binary: binary, Deadline: deadline, PullDeadline: deadline,
-		Argv: docker.Argv{Binary: binary}, Namespace: docker.MustLabelNamespace(identity.DriverNamespace()), run: fn}
+		Argv: docker.Argv{Binary: binary}, Namespace: docker.MustLabelNamespace(identity.DriverNamespace()), run: fn,
+		Memory: func(context.Context, string) (ContainerMemory, error) {
+			return ContainerMemory{}, errors.New("this fake docker has no engine")
+		}}
 }
 
 // Run is argv under the default deadline.

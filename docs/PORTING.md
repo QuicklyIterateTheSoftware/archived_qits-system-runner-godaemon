@@ -12,9 +12,11 @@
 > unanswered), runs no release step in a lease and pushes no `exec-exited`;
 > `internal/leases/execs`, `Leases.Exec`, the `exec/<id>` lane and
 > `wiring.ExecWatchers` are deleted. What leaned on the execs changed with it:
-> the look before a smaller memory limit (`internal/leases/shrink.go`) no longer
+> the look before a smaller memory limit (`internal/leases/shrink.go`) reads the
+> docker engine's one-shot stats (`internal/runner/enginestats.go`) instead of
+> the container's cgroup by `docker exec`, runs no `sync` in it, no longer
 > knows a command's cancel, start limit or end and asks `docker top` whether a
-> step runs instead, a preparer of a changed spec is replaced once its new image
+> step runs, a preparer of a changed spec is replaced once its new image
 > is here (qits-release drains it first), and the node mirror's hold marks
 > nothing at its limit. What runs in a release container is told by `docker top`
 > (`internal/leases/steps.go`). Where this record names those parts it

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"sort"
@@ -71,8 +72,11 @@ type node struct {
 	answers    map[string]fakedocker.Answer
 	seq        int
 	format     string
-	// shrink is what the look before a smaller memory limit answers (memoryScript).
-	shrink string
+	// inUse is what of a container's memory the engine says cannot be reclaimed, 1 MiB
+	// for 0; unwritten, what of its page cache is not written; stuck: how long it takes.
+	inUse, unwritten int64
+	stuck            time.Duration
+	memoryLooks      int
 	// tops is what docker top says of a container, by id; topIdle without one.
 	tops map[string]string
 }
@@ -92,10 +96,39 @@ func (n *node) top(c *ctr, out string) {
 	n.mu.Unlock()
 }
 
-func (n *node) shrinkLook(out string) {
+func (n *node) uses(bytes int64) {
 	n.mu.Lock()
-	n.shrink = out
+	n.inUse = bytes
 	n.mu.Unlock()
+}
+
+// memory is the docker engine's stats of a container.
+func (n *node) memory(ctx context.Context, name string) (runner.ContainerMemory, error) {
+	n.mu.Lock()
+	n.memoryLooks++
+	stuck, held, unwritten, there := n.stuck, n.inUse, n.unwritten, n.find(name) != nil
+	n.mu.Unlock()
+	if stuck > 0 {
+		select {
+		case <-ctx.Done():
+			return runner.ContainerMemory{}, ctx.Err()
+		case <-time.After(stuck):
+		}
+	}
+	if !there {
+		return runner.ContainerMemory{}, errors.New("No such container: " + name)
+	}
+	if held == 0 {
+		held = 1 << 20
+	}
+	const cache = 600 << 20
+	return runner.ContainerMemory{Usage: held + cache, File: cache, Unwritten: unwritten}, nil
+}
+
+func (n *node) looked() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.memoryLooks
 }
 
 func newNode(t *testing.T) *node {
@@ -280,12 +313,6 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 			}
 		}
 		return fakedocker.Answer{Out: topIdle}, true
-	case "exec":
-		// the look into a container before a smaller limit: nothing holds the memory
-		if n.shrink == "" {
-			return fakedocker.Answer{Out: "need 1048576\ndone\n"}, true
-		}
-		return fakedocker.Answer{Out: n.shrink}, true
 	case "volume-inspect":
 		vols := n.fake.Volumes()
 		if _, ok := vols[last]; !ok {
@@ -537,6 +564,7 @@ func newFixture(t *testing.T, opts ...option) *fixture {
 		Report: func(bool) {},
 	}
 	env.Docker.PullDeadline = 20 * time.Second
+	env.Docker.Memory = n.memory
 	deps := Deps{OwnImage: func(context.Context) string { return "registry.example/qits-system-runner:1" }}
 	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true}, NoTicker: true}
 	for _, o := range opts {

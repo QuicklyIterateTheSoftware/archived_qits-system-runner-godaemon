@@ -781,7 +781,7 @@ func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy
 // update when docker reports another limit (qits-3601), swap at twice the
 // memory. A smaller limit waits while a look (shrink.go) names a reason
 // (qits-4348); a held one is tried again only when RetryShrink asked for it,
-// with the look that clears the way, and otherwise only noted. A larger limit never waits.
+// and otherwise only noted. A larger limit never waits.
 func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen containers.Seen, name string) {
 	wanted, ok := Bytes(deref(entry.Memory))
 	if !ok {
@@ -804,9 +804,9 @@ func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen c
 			l.keeps(entry, seen)
 			return
 		case held:
-			look = l.shrink.Look(ctx, entry, name, wanted, true, true)
+			look = l.shrink.Look(ctx, entry, name, wanted, true)
 		default:
-			look = l.shrink.Look(ctx, entry, name, wanted, !applied, false)
+			look = l.shrink.Look(ctx, entry, name, wanted, !applied)
 		}
 		if waits := l.shrink.Set(look, func() { l.update(ctx, entry, seen, name, wanted) }); waits != nil {
 			l.holdShrink(entry, seen, *waits)
@@ -853,7 +853,7 @@ func (l *Launcher) keeps(entry protocol.LeaseEntry, seen containers.Seen) {
 
 // holdShrink keeps a shrink that waits, logged at its first attempt and once
 // as a warning when it goes on: at ShrinkWarnAttempt, not counting an attempt
-// that waits only for a running step, or after ShrinkWarnAfter.
+// that waits only for a running step or unwritten pages, or after ShrinkWarnAfter.
 func (l *Launcher) holdShrink(entry protocol.LeaseEntry, seen containers.Seen, wait ShrinkWait) {
 	l.keeps(entry, seen)
 	now := l.now()
