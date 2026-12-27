@@ -531,6 +531,11 @@ also log `could not converge lease`, since the lease does not fail. Tests:
 `preparer_test.go` (the three new `EstateReconcileTest` cases, plus the
 unread clock resetting), `execs_test.go`
 `TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer`.
+Diverges from the Java (qits-5526): right before a release container goes,
+`stepwait.go` looks for steps of its step daemon (`Execs.Reads`), which have
+no marks. While one runs, or docker does not say, the old container is kept,
+`StepWaitMax` (30 min) at most, then replaced with a WARN. A docker that does
+not say never prolongs `UnreadMax` or `UnansweredMax`. Tests: `stepwait_test.go`.
 
 **LeaseExecs** (`c0f4c07`, `9ae2c66`, `08547f6`): `watches(pid)` -> implement
 `Watches(pid int) bool` on the `Leases` value (`wiring.ExecWatchers`), true

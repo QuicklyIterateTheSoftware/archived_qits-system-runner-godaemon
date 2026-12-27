@@ -133,6 +133,10 @@ type Launcher struct {
 	// holds for that container alone, never for the one made in its place.
 	replacing map[string]string
 	kept      map[string]keptPreparer
+	// runsIn is what runs in a container, "" for nothing; stepWaits is the
+	// leases whose container is kept for that (stepwait.go).
+	runsIn    func(ctx context.Context, container string) (string, error)
+	stepWaits map[string]stepWait
 
 	// marks keeps replacing across a restart (qits-4383): a container this
 	// process stopped to replace it, cut off before its removal, is not its
@@ -359,6 +363,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 			delete(l.kept, id)
 		}
 	}
+	for id := range l.stepWaits {
+		if !running[id] {
+			delete(l.stepWaits, id)
+		}
+	}
 }
 
 // Kept reports whether the lease's old container still runs in the place of
@@ -528,6 +537,7 @@ func (l *Launcher) removed(leaseID string) {
 	delete(l.found, leaseID)
 	delete(l.replacing, leaseID)
 	delete(l.kept, leaseID)
+	delete(l.stepWaits, leaseID)
 }
 
 // Converge brings the node to the entry's desired state. Never panics: a failure is the outcome's.
@@ -636,6 +646,7 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		mounts == seen.Mounts && entry.Generation == seen.Generation {
 		l.mu.Lock()
 		delete(l.kept, leaseID)
+		delete(l.stepWaits, leaseID)
 		l.mu.Unlock()
 		if seen.Status != "created" {
 			l.mu.Lock()
@@ -751,7 +762,9 @@ const (
 // for now (qits-4734), else runs replace, which reports false when the lease
 // has no turn and so did nothing. Every release request of the node needs it,
 // so it goes only once the new image is here (gigabytes, minutes on a slow
-// line), no command runs in it and the logs of its commands were read. A
+// line), no command runs in it, the logs of its commands were read, and no
+// step of its step daemon runs in it (keptForSteps, qits-5526): that look comes
+// last and before the turn, so a container that is kept takes none. A
 // pull that fails is tried again from a later estate, as the pulls say; one
 // that cannot be looked into for UnreadMax is replaced all the same, and one
 // that docker leaves every look into unanswered for UnansweredMax too. Never waits on the pull, and holds nothing
@@ -775,6 +788,13 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 		keep(was)
 		return preparerWaits
 	}
+	goneWhenIdle := func() preparerFate {
+		if l.keptForSteps(ctx, leaseID, name, false) {
+			keep(keptPreparer{busy: true})
+			return preparerKept
+		}
+		return gone()
+	}
 	status := pulls.Status{Phase: pulls.Ready}
 	if !l.present(ctx, image) {
 		status = l.pulls.Status(image, l.registryPull(image))
@@ -793,16 +813,12 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 		return preparerKept
 	}
 	if l.shrink == nil {
-		return gone()
+		return goneWhenIdle()
 	}
-	turnless := false
-	busy := l.shrink.WhenIdle(ctx, leaseID, name, func() { turnless = !replace() })
+	var fate preparerFate
+	busy := l.shrink.WhenIdle(ctx, leaseID, name, func() { fate = goneWhenIdle() })
 	if busy == nil {
-		if turnless {
-			keep(was)
-			return preparerWaits
-		}
-		return preparerReplaced
+		return fate
 	}
 	now := l.now()
 	next := keptPreparer{busy: true}
@@ -821,7 +837,7 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 		if next.unread.IsZero() {
 			next.unread = now
 		}
-		if !now.Before(next.unread.Add(UnreadMax)) {
+		if !now.Before(next.unread.Add(UnreadMax)) && !l.keptForSteps(ctx, leaseID, name, true) {
 			l.log.Warn(fmt.Sprintf("system-runner replaces lease %s's container: %s", leaseID, busy.Why))
 			return gone()
 		}
@@ -836,7 +852,7 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 			next.silentSince = now
 		}
 		silent := now.Sub(next.silentSince)
-		if silent >= UnansweredMax {
+		if silent >= UnansweredMax && !l.keptForSteps(ctx, leaseID, name, true) {
 			l.log.Warn(fmt.Sprintf("system-runner of target %s replaces lease %s's container %s: docker answered no look into it for %d min (%s)",
 				l.targetID, leaseID, name, int64(silent/time.Minute), busy.Why))
 			return gone()

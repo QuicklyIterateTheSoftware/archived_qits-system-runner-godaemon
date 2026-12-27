@@ -275,6 +275,9 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		}
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
 	case "top":
+		if c := n.find(ref); c != nil {
+			ref = c.id
+		}
 		if out, ok := n.tops[ref]; ok {
 			return fakedocker.Answer{Out: out}, true
 		}
