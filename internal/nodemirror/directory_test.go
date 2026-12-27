@@ -80,13 +80,18 @@ func TestAResetEmptiesTheDirectoryAndDropsTheVolumeOfBefore(t *testing.T) {
 	eq(t, *resets(1, 0, 0), f.a.Applied())
 }
 
+// ownRoom goes before a script that runs for real: how much is free is the test's to say, not the machine's. A
+// function rather than a df in PATH, for a temporary directory that lets nothing be executed.
+const ownRoom = `df() { printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'test 100000000 0 100000000 0% /'; }
+`
+
 // The scripts for real, with a directory of the test in place of the host's and no change of owner.
 func TestTheScriptsMakeFillAndEmptyTheDirectory(t *testing.T) {
 	root, old := t.TempDir(), t.TempDir()
 	sh := func(script string) {
 		t.Helper()
 		script = strings.NewReplacer(nodemirror.HostRoot, root, nodemirror.OldTarget, old, "chown", ": chown").Replace(script)
-		if out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
+		if out, err := exec.Command("/bin/sh", "-c", ownRoom+script).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
@@ -213,7 +218,7 @@ func TestHelpersAtOnceMakeOneWholeDirectory(t *testing.T) {
 	script := strings.NewReplacer(nodemirror.HostRoot, root, nodemirror.OldTarget, old, "chown", ": chown").Replace(nodemirror.PrepareScript)
 	var all []*exec.Cmd
 	for range 4 {
-		c := exec.Command("/bin/sh", "-c", script)
+		c := exec.Command("/bin/sh", "-c", ownRoom+script)
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
