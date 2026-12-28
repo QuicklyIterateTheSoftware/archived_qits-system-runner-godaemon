@@ -52,6 +52,9 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 			detail += ", not in the builder's toml"
 		}
 	}
+	if data["manager"] == "agent" {
+		detail += ", run by the agent of nodes-control"
+	}
 	if failed, ok := data["failedImage"].(map[string]any); ok {
 		detail += fmt.Sprintf(", %s did not serve, %s: the image before runs until %s", failed["image"], failed["why"], failed["until"])
 	}
@@ -140,6 +143,9 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	}
 	data["probe"] = map[string]any{"git": nilIfEmpty(a.gitReach.last), "artifacts": nilIfEmpty(a.artifactsReach.last)}
 	data["resets"] = map[string]any{"git": applied.Git, "artifacts": applied.Artifacts, "images": applied.Images}
+	if a.guest.on {
+		data["manager"] = "agent"
+	}
 	if len(a.resetWaits) > 0 {
 		waits := map[string]any{}
 		for option, w := range a.resetWaits {

@@ -262,7 +262,7 @@ type Area struct {
 	askAgain  time.Duration
 
 	container, stateVolume, artifactsVolume, imagesVolume, nodeGitVolume string
-	oldVolume                                                            string
+	oldVolume, guestVolume, holdVolume                                   string
 	writer, prober, imagesNetwork                                        string
 
 	// converging is held by one convergence at a time: never by a lease lane.
@@ -299,6 +299,7 @@ type Area struct {
 	served  served // a pass's own, as is unsaved: ServedFile does not have it
 	unsaved bool
 	made    time.Time // when the mirror was last started
+	guest   guest
 	// resetWaits is each reset that is asked for and not done, by option.
 	resetWaits map[string]resetWait
 
@@ -355,8 +356,8 @@ func New(env runner.Env, o Options) (*Area, error) {
 		a.askAgain = AskAgainAfter
 	}
 	names := []*string{&a.container, &a.stateVolume, &a.artifactsVolume, &a.imagesVolume, &a.nodeGitVolume,
-		&a.writer, &a.prober, &a.oldVolume}
-	for i, purpose := range []string{Mirror, StatePurpose, ArtifactsPurpose, ImagesPurpose, NodeGitPurpose, Writer, Prober, OldStatePurpose} {
+		&a.writer, &a.prober, &a.oldVolume, &a.guestVolume, &a.holdVolume}
+	for i, purpose := range []string{Mirror, StatePurpose, ArtifactsPurpose, ImagesPurpose, NodeGitPurpose, Writer, Prober, OldStatePurpose, GuestPurpose, HoldPurpose} {
 		n, err := owned(id, purpose)
 		if err != nil {
 			return nil, err
@@ -456,7 +457,7 @@ func (a *Area) Teardown() []runner.TeardownItem {
 	for _, v := range []string{a.stateVolume, a.oldVolume, a.artifactsVolume, a.imagesVolume, a.nodeGitVolume} {
 		items = append(items, runner.TeardownItem{Kind: runner.TeardownVolume, Name: v})
 	}
-	return items
+	return a.guestTeardown(items)
 }
 
 // Stop ends the look.
@@ -528,10 +529,30 @@ func (a *Area) convergeLocked(ctx context.Context) {
 		}()
 		fn()
 	}
-	guard("reset its node mirror", func() { a.reset(ctx, resets) })
-	guard("reconcile its node mirror", func() { a.reconcile(ctx, cfg) })
+	// nodes-18: before anything is changed, whose the mirror is
+	claim, known := a.claim(ctx)
+	a.guest.looked = a.guest.looked || known
+	switch {
+	case !known:
+		a.log.Warn("system-runner leaves its node mirror as it is: docker did not say whether the agent of nodes-control has it")
+		a.unanswered()
+		a.moreTime()
+		if !a.guest.looked {
+			return // not even the routing: it may be the agent's
+		}
+	case claim != "" && !a.unfinished():
+		guard("leave its node mirror to the agent", func() { a.visits(ctx, claim, cfg, resets) })
+	default:
+		guard("take its node mirror back", func() { a.leaves(ctx) })
+		guard("reset its node mirror", func() { a.reset(ctx, resets) })
+		guard("reconcile its node mirror", func() { a.reconcile(ctx, cfg) })
+	}
 	a.plane.Recache() // before route: a lease it lets go reads the builder's tables (qits-5510)
-	guard("write its node's routing", func() { a.route(ctx, cfg) })
+	guard("write its node's routing", func() {
+		if !a.isGuest() || !a.agentHolds(ctx) { // else it is back in a moment, and the steps wait
+			a.route(ctx, cfg)
+		}
+	})
 	guard("end its node mirror's hold", a.endHold)
 	// qits-4030, qits-5510: a lease that waited is made now, once nothing it needs is missing
 	a.mu.Lock()
@@ -546,7 +567,11 @@ func (a *Area) convergeLocked(ctx context.Context) {
 	if kick && a.env.Kick != nil {
 		a.env.Kick()
 	}
-	guard("tell its release steps of its node mirror", func() { a.tellWaits(ctx, true) })
+	guard("tell its release steps of its node mirror", func() {
+		if !a.isGuest() {
+			a.tellWaits(ctx, true)
+		}
+	})
 }
 
 func off() protocol.NodeMirror { return protocol.NodeMirror{} }
@@ -1301,6 +1326,9 @@ func (a *Area) Mirror(ctx context.Context) Seen {
 		s.Health = strings.TrimSpace(parts[2])
 	}
 	if s.Stamp == "" || s.Stamp == "<no value>" {
+		if a.isGuest() {
+			return a.agents(ctx)
+		}
 		s.Presence, s.Stamp = buildplane.Foreign, ""
 		return s
 	}
