@@ -341,7 +341,7 @@ func (l *leftovers) remove(ctx context.Context, id string) {
 		l.mu.Lock()
 		delete(l.strays, id)
 		l.mu.Unlock()
-	case !runner.Absent(gone.Detail()):
+	case !runner.Absent(gone):
 		l.log.Warn(fmt.Sprintf("system-runner could not remove container %s, which belongs to no lease: %s", id, gone.Detail()))
 	}
 }

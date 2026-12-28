@@ -143,7 +143,7 @@ func (p *Purger) Purge(ctx context.Context, e protocol.Estate) error {
 		gone := p.docker.Run(ctx, argv)
 		if gone.OK() {
 			p.log.Info("system-runner purged " + volume)
-		} else if !runner.Absent(gone.Detail()) {
+		} else if !runner.Absent(gone) {
 			p.log.Warn(fmt.Sprintf("system-runner could not purge %s: %s", volume, gone.Detail()))
 			if request && guard != nil && !runner.DockerUnsettled(gone.Detail()) {
 				guard.ReleaseWorkKept(key) // else docker may still remove it

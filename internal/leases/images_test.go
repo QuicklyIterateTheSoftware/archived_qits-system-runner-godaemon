@@ -429,3 +429,16 @@ func TestTheAcksBackgroundWorkIsCoalesced(t *testing.T) {
 	eq(t, []int{0, 5}, ran)
 	eq(t, 1, most)
 }
+
+// qits-5560: the old lease images' pass waits as the other image cleanups do.
+func TestNoImageIsInScopeWhileALeaseIsUnread(t *testing.T) {
+	fx := newFixture(t)
+	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages})
+	unread := protocol.LeaseEntry{LeaseID: l2, SlotType: protocol.SlotRelease, Desired: protocol.DesiredRunning}
+	for _, leases := range [][]protocol.LeaseEntry{{workspace(l1, h1), unread}, {workspace(l1, h1)}} {
+		if err := fx.d.Estate(t.Context(), protocol.Estate{Leases: leases}); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, len(leases) == 2, fx.d.imageScope().Empty())
+	}
+}

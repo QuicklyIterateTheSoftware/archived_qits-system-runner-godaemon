@@ -80,7 +80,7 @@ func (h *Helpers) removeLater(name string) {
 		defer cancel()
 		r := h.docker.RunWithin(ctx, argv, h.RemoveDeadline)
 		// a --rm helper that docker is removing already is as good as gone
-		if !r.OK() && !runner.Absent(r.Detail()) && !strings.Contains(r.Detail(), "is already in progress") {
+		if !r.OK() && !runner.Absent(r) && !strings.Contains(r.Detail(), "is already in progress") {
 			h.log.Warn("system-runner could not remove the helper " + name + " that did not answer in time: " + r.Detail())
 		}
 		if h.removed != nil {

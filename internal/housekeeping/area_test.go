@@ -354,7 +354,9 @@ func TestTheProtectedImagesAreTheEstatesTheBuildersAndTheOptions(t *testing.T) {
 		Leases:     []protocol.LeaseEntry{{LeaseID: "l1", Spec: &protocol.LeaseSpec{Image: "app:1"}}},
 		WarmImages: []string{" warm:2 "},
 	})
-	equalSlices(t, []string{"app:1", "warm:2", "moby/buildkit:v0.18", "mirror:1"}, f.area.protectedImages(ctx))
+	images, known := f.area.protectedImages(ctx)
+	equalSlices(t, []string{"app:1", "warm:2", "moby/buildkit:v0.18", "mirror:1"}, images)
+	equal(t, true, known)
 }
 
 func TestBusyFollowsTheNewestEstateUnlessTheWiringSaysOtherwise(t *testing.T) {
@@ -426,4 +428,20 @@ func TestADockerFrameThatPanicsIsFailedNotACrash(t *testing.T) {
 	r := f.area.Docker(ctx, protocol.Docker{RequestID: "a", Op: protocol.DockerListContainers})
 	equal(t, protocol.StatusFailed, r.Status)
 	equal(t, "a", r.RequestID)
+}
+
+// qits-5560: a purge is done only when docker said so.
+func TestAPurgeThatDockerDidNotAnswerIsNotDone(t *testing.T) {
+	for words, done := range map[string]int{
+		socketGone: 0,
+		"Error response from daemon: context deadline exceeded":                            0,
+		"Error response from daemon: get qits-system-runner-work-rel-9-r1: no such volume": 1,
+		"Error response from daemon: volume qits-system-runner-work-rel-9-r1 not found":    1, // a swarm manager's
+	} {
+		wv := &workVolumes{}
+		f := newAreaFixture(nil, Options{WorkVolumes: wv})
+		f.fake.answerWith("docker volume rm", 1, "", words)
+		_ = f.area.Purge(ctx, protocol.Estate{Purges: []string{"qits-system-runner-work-rel-9-r1"}})
+		equal(t, done, len(wv.released), words)
+	}
 }

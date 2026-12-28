@@ -236,9 +236,10 @@ func ImageBuildRunning(e *protocol.Estate, seen *protocol.Inventory) bool {
 
 // protectedImages is what the host image cleanup keeps PROTECTED: the newest
 // estate's spec and warm images, the builder's image, this runner's own image
-// and whatever Options adds.
-func (a *Area) protectedImages(ctx context.Context) []string {
-	var out []string
+// and whatever Options adds. known is whether those are all the node is told to
+// use; while it is not, no image may go (qits-5560).
+func (a *Area) protectedImages(ctx context.Context) (out []string, known bool) {
+	known = a.imagesKnown()
 	if e := a.estate.Load(); e != nil {
 		for _, entry := range e.Leases {
 			if entry.Spec != nil && entry.Spec.Image != "" {
@@ -258,10 +259,19 @@ func (a *Area) protectedImages(ctx context.Context) []string {
 		out = append(out, own)
 	}
 	if a.opts.ProtectedImages != nil {
-		more, _ := a.opts.ProtectedImages()
-		out = append(out, more...)
+		more, all := a.opts.ProtectedImages()
+		out, known = append(out, more...), known && all
 	}
-	return out
+	return out, known
+}
+
+// imagesKnown is whether the runner knows every image its node is told to use.
+func (a *Area) imagesKnown() bool {
+	if a.opts.ProtectedImages != nil {
+		_, known := a.opts.ProtectedImages()
+		return known
+	}
+	return a.estate.Load() != nil
 }
 
 // How long a pass waits for the node's first estate, and how often it looks.
@@ -280,11 +290,7 @@ func (a *Area) told(ctx context.Context) bool {
 		sleep = sleepCtx
 	}
 	for waited := time.Duration(0); ; waited += toldPoll {
-		known := a.estate.Load() != nil
-		if a.opts.ProtectedImages != nil {
-			_, known = a.opts.ProtectedImages()
-		}
-		if known {
+		if a.imagesKnown() {
 			return true
 		}
 		if waited >= toldWait || a.stopped.Load() || sleep(ctx, toldPoll) != nil {

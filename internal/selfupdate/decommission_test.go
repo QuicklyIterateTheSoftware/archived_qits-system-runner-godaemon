@@ -316,3 +316,18 @@ func TestADecommissionOutlivesTheSessionsContext(t *testing.T) {
 		check(t, err == nil, "a docker call was handed the session's ended ctx")
 	}
 }
+
+// qits-5560: "connect: no such file or directory" is a docker that is down.
+func TestATeardownDockerDidNotAnswerIsNotRemoved(t *testing.T) {
+	const network = "qits-system-runner-net-r1"
+	for words, want := range map[string]string{
+		"failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon" +
+			" is running: dial unix /var/run/docker.sock: connect: no such file or directory": "could not remove the network " + network,
+		"Error response from daemon: network " + network + " not found\nexit status 1": "removed the network " + network,
+	} {
+		f := newFakeDocker()
+		f.answer("network-rm", 1, "", words)
+		_, said := finish(f, "", []runner.TeardownItem{{Kind: runner.TeardownNetwork, Name: network}})
+		check(t, strings.Contains("\n"+strings.Join(said, "\n"), "\n"+want), strings.Join(said, "\n"))
+	}
+}

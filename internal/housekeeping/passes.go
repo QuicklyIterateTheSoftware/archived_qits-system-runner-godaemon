@@ -53,6 +53,9 @@ func (p DanglingImagesPass) Run(ctx context.Context) error {
 	for _, i := range r.Images.Failed {
 		p.Log.Warn(fmt.Sprintf("%s could not remove the dangling image %s: %s", who, i.ID, i.Error))
 	}
+	for _, name := range r.Images.Unreadable {
+		p.Log.Warn(fmt.Sprintf("%s could not look up the image %s, which its node is told to use: images of its digest stay", who, name))
+	}
 	if r.Images.Stopped != nil {
 		p.Log.Warn(fmt.Sprintf("%s stopped removing dangling images: %s", who, *r.Images.Stopped))
 	}

@@ -45,6 +45,12 @@ import (
 // NOT_ATTEMPTED and the report's stopped says why. A dry run decides BUSY the
 // same way and neither pauses nor probes.
 //
+// Right before its removal each image is read again (qits-5560): one whose tags
+// are no longer the listed ones is kept CHANGED. While the runner does not know
+// every image its node is told to use, nothing goes: all is NOT_ATTEMPTED, in a
+// dry run too. A named image docker could not look up is in unreadable, and an
+// image with its digest stays.
+//
 // A request with "digests": true gets each IN_USE image's registry digests with
 // it (qits-5448): qits-system asks so in a dry run, and the registry then keeps
 // an image that a container was started from by digest, or whose tag has moved.
@@ -56,8 +62,9 @@ type HostCleanup struct {
 	Docker   *runner.Docker
 	// Scope is the target's setting now; nil or unknown is OWN.
 	Scope func() Scope
-	// Protected is the image references the runner uses itself (PROTECTED); see protected.
-	Protected func(ctx context.Context) []string
+	// Protected is the image references the runner uses itself (PROTECTED), and
+	// whether those are all of them; see protected.
+	Protected func(ctx context.Context) (images []string, known bool)
 	// OwnBuilder is the runner's own buildkitd container while it runs.
 	OwnBuilder func(ctx context.Context) (string, bool)
 	// CleanBuilder deletes from it by the pins (Options.CleanBuilder); nil leaves it alone.
@@ -108,8 +115,15 @@ const (
 	reasonAnonymousUnused = "ANONYMOUS_UNUSED"
 	// ReasonBusy is a large image held back while an image build lease runs (qits-4367).
 	ReasonBusy = "BUSY"
-	// ReasonNotAttempted is a candidate the pass never reached: docker stopped answering.
+	// ReasonNotAttempted is a candidate the pass never reached: the report's stopped says why.
 	ReasonNotAttempted = "NOT_ATTEMPTED"
+	// ReasonChanged is an image that got, lost or moved a tag since it was listed, or went; the next pass looks again.
+	ReasonChanged = "CHANGED"
+
+	notKnown = "the runner does not know yet which images its node is told to use; "
+	// stoppedUnknown is a cleanup that began so, stoppedForgot one that came to it.
+	stoppedUnknown = notKnown + "nothing was removed, order it again in a few minutes"
+	stoppedForgot  = notKnown + "the rest stays, order it again in a few minutes"
 )
 
 var (
@@ -225,6 +239,8 @@ type ImageReport struct {
 	Kept           []ImageOutcome `json:"kept"`
 	Failed         []ImageFailure `json:"failed"`
 	Stopped        *string        `json:"stopped"`
+	// Unreadable is the images the node is told to use that docker could not look up.
+	Unreadable []string `json:"unreadable,omitempty"`
 }
 
 // VolumeOutcome is one volume removed or kept.
@@ -298,6 +314,10 @@ func (r Report) Summary() string {
 		head(r.Images.Scope, r.Images.DryRun)
 		fmt.Fprintf(&b, " examined=%d removed=%d bytesReclaimed=%d kept=%d failed=%d",
 			r.Images.Examined, len(r.Images.Removed), r.Images.BytesReclaimed, len(r.Images.Kept), len(r.Images.Failed))
+		fmt.Fprintf(&b, " unreadable=%d", len(r.Images.Unreadable))
+		if r.Images.Stopped != nil {
+			fmt.Fprintf(&b, " stopped=%q", *r.Images.Stopped)
+		}
 	case r.Volumes != nil:
 		head(r.Volumes.Scope, r.Volumes.DryRun)
 		fmt.Fprintf(&b, " examined=%d removed=%d removedByReason=%s keptByReason=%s failed=%d",
@@ -531,20 +551,24 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 	}
 	images := docker.ReadImages(listed.Stdout)
 	// After the listing: an image listed while its pull ended has its name by now.
-	protected, why := c.protected(ctx)
-	if why != "" {
-		return failedReport(why)
+	protected := c.protected(ctx)
+	if protected.why != "" {
+		return failedReport(protected.why)
 	}
 	inputs := docker.ImageKeepInputs{
 		InUse:         inUse,
-		ProtectedRefs: protected,
+		ProtectedRefs: protected.refs,
 		Pins:          docker.CleanReferences(run.keep),
 		PinPrefixes:   docker.CleanReferences(run.keepPrefixes),
 		Youngest:      c.youngest(run.minAge),
 	}
 	report := &ImageReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun, Examined: len(images),
-		Removed: []ImageOutcome{}, Kept: []ImageOutcome{}, Failed: []ImageFailure{}}
+		Removed: []ImageOutcome{}, Kept: []ImageOutcome{}, Failed: []ImageFailure{},
+		Unreadable: protected.unreadable}
 	var stopped *string
+	if !protected.known {
+		stopped = ptr(stoppedUnknown)
+	}
 	attempted := 0
 	for _, image := range images {
 		reason := ""
@@ -558,12 +582,12 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 			case image.SizeBytes > pacing.BusyImageBytes && c.buildRunning():
 				// qits-4367: asked per image, so a build that starts mid-pass holds the rest back too.
 				reason = ReasonBusy
+			case stopped != nil:
+				reason = ReasonNotAttempted
 			case dryRun:
 				report.Removed = append(report.Removed, imageOutcome(image, removal.String()))
 				report.BytesReclaimed += image.SizeBytes
 				continue
-			case stopped != nil:
-				reason = ReasonNotAttempted
 			default:
 				if why := c.beforeRemoval(ctx, attempted, pacing.RemovalPause); why != "" {
 					attempted++
@@ -573,19 +597,46 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 				}
 				attempted++
 				// The pauses are long: what the runner was told to use meanwhile stays too.
-				now, why := c.protected(ctx)
-				if why != "" {
-					stopped = &why
+				now := c.protected(ctx)
+				report.addUnreadable(now.unreadable)
+				if now.why == "" && !now.known {
+					now.why = stoppedForgot
+				}
+				if now.why != "" {
+					stopped = &now.why
 					reason = ReasonNotAttempted
 					break
 				}
-				if _, named := docker.WhyKeep(image, docker.ImageKeepInputs{ProtectedRefs: now}); named {
+				if _, named := docker.WhyKeep(image, docker.ImageKeepInputs{ProtectedRefs: now.refs}); named {
 					reason = docker.KeepProtected.String()
+					break
+				}
+				tags, digests, read := c.imageNow(ctx, image.ID)
+				switch read.Answer() {
+				case runner.AnswerOK:
+				case runner.AnswerAbsent:
+					reason = ReasonChanged
+				case runner.AnswerNone:
+					stopped = ptr("docker image inspect did not answer: " + brief(read.Detail()))
+					reason = ReasonNotAttempted
+				default:
+					report.Failed = append(report.Failed, ImageFailure{ID: image.ID, Tags: tagsOf(image), Error: brief(read.Detail())})
+					continue
+				}
+				if reason != "" {
+					break
+				}
+				if namedByDigest(image.ID, digests, now.refs) {
+					reason = docker.KeepProtected.String()
+					break
+				}
+				if !sameTags(image.Tags, tags) {
+					reason = ReasonChanged
 					break
 				}
 				removed := imageOutcome(image, removal.String())
 				if run.dangling {
-					removed.Digests = c.repoDigests(ctx, image.ID)
+					removed.Digests = digests
 				}
 				if refused := c.removeImage(ctx, image, removed.Digests); refused == "" {
 					report.Removed = append(report.Removed, removed)
@@ -609,46 +660,101 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 
 func (c *HostCleanup) buildRunning() bool { return c.BuildRunning != nil && c.BuildRunning() }
 
+// protectedNow is what protected answers.
+type protectedNow struct {
+	// refs is the references, and the ids of those that are here.
+	refs []string
+	// known is whether refs holds all the node is told to use.
+	known bool
+	// unreadable is the references docker answered for with an error: not "no
+	// such image", and no id. The image may be here.
+	unreadable []string
+	// why is "" when docker answered for every reference, else why not.
+	why string
+}
+
 // protected is Protected, and the id each of them has on this node (qits-5538):
 // an image pulled by digest has no tag to know it by, and in docker's classic
-// store its id is not that digest. A reference no image here has adds nothing;
-// "" when docker answered for every one, else why not.
-func (c *HostCleanup) protected(ctx context.Context) ([]string, string) {
+// store its id is not that digest. A reference no image here has adds nothing.
+func (c *HostCleanup) protected(ctx context.Context) protectedNow {
 	if c.Protected == nil {
-		return nil, ""
+		return protectedNow{known: true}
 	}
-	named := docker.CleanReferences(c.Protected(ctx))
+	named, known := c.Protected(ctx)
+	named = docker.CleanReferences(named)
 	slices.Sort(named)
 	named = slices.Compact(named)
-	out := slices.Clone(named)
+	out := protectedNow{refs: slices.Clone(named), known: known}
 	for _, reference := range named {
 		argv, err := c.Docker.Argv.ImageInspectFormat(reference, "{{.Id}}")
 		if err != nil {
 			continue // docker never sees it, so no image has it
 		}
 		r := c.run(ctx, argv, GCDeadline)
-		if !r.OK() && !r.TimedOut && (runner.Absent(r.Detail()) || strings.Contains(r.Detail(), "invalid reference")) {
+		switch r.Answer() {
+		case runner.AnswerAbsent:
+			continue
+		case runner.AnswerError:
+			out.unreadable = append(out.unreadable, reference)
 			continue
 		}
-		if why := unread(r, "docker image inspect "+reference); why != "" {
-			return nil, why
+		if out.why = unread(r, "docker image inspect "+reference); out.why != "" {
+			return out
 		}
-		out = append(out, strings.TrimSpace(r.Stdout))
+		out.refs = append(out.refs, strings.TrimSpace(r.Stdout))
 	}
-	return out, ""
+	return out
 }
 
-// repoDigests is the registry digests an image has here, "<name>@sha256:<hex>" each; none when docker does not say.
-func (c *HostCleanup) repoDigests(ctx context.Context, id string) []string {
-	argv, err := c.Docker.Argv.ImageInspectFormat(id, `{{range .RepoDigests}}{{println .}}{{end}}`)
+// addUnreadable adds the names not yet in Unreadable.
+func (r *ImageReport) addUnreadable(names []string) {
+	for _, name := range names {
+		if !slices.Contains(r.Unreadable, name) {
+			r.Unreadable = append(r.Unreadable, name)
+		}
+	}
+}
+
+// ImageNamesFormat is an image's tags and registry digests, a JSON list each.
+const ImageNamesFormat = "[{{json .RepoTags}},{{json .RepoDigests}}]"
+
+// imageNow is an image's tags and its registry digests, "<name>@sha256:<hex>"
+// each, at this moment; read is docker's answer, an error when it is not whole.
+func (c *HostCleanup) imageNow(ctx context.Context, id string) (tags, digests []string, read runner.DockerResult) {
+	argv, err := c.Docker.Argv.ImageInspectFormat(id, ImageNamesFormat)
 	if err != nil {
-		return nil
+		return nil, nil, runner.DockerResult{ExitCode: 1, Stderr: err.Error()}
 	}
-	r := c.run(ctx, argv, GCDeadline)
-	if unread(r, "docker image inspect") != "" {
-		return nil
+	read = c.run(ctx, argv, GCDeadline)
+	if !read.OK() {
+		return nil, nil, read
 	}
-	return lines(r.Stdout)
+	var names [][]string
+	if err := json.Unmarshal([]byte(read.Stdout), &names); err != nil || len(names) != 2 {
+		return nil, nil, runner.DockerResult{ExitCode: 1, Stderr: "docker image inspect answered no names of the image"}
+	}
+	return names[0], names[1], read
+}
+
+// sameTags is whether both hold the same tags, in any order.
+func sameTags(listed, now []string) bool {
+	a, b := slices.Sorted(slices.Values(listed)), slices.Sorted(slices.Values(now))
+	return slices.Equal(slices.Compact(a), slices.Compact(b))
+}
+
+// namedByDigest is whether a reference names the image by its id or by one of
+// its registry digests, whatever repository it names: true also for a name
+// docker could not look up.
+func namedByDigest(id string, digests, references []string) bool {
+	own := map[string]bool{id: true}
+	for _, d := range digests {
+		_, digest, _ := strings.Cut(d, "@")
+		own[digest] = true
+	}
+	return slices.ContainsFunc(references, func(reference string) bool {
+		_, digest, found := strings.Cut(reference, "@")
+		return found && own[digest]
+	})
 }
 
 // ListDanglingImages is `docker image ls` of exactly what `docker image prune
@@ -773,24 +879,10 @@ func InspectContainerImages(binary string, ids []string) []string {
 
 // unreadButGone is unread, but for an inspect that only missed what went away since it was listed.
 func unreadButGone(r runner.DockerResult, what string) string {
-	if !r.OK() && !r.TimedOut && !r.StdoutTruncated && onlyGone(r) {
+	if !r.StdoutTruncated && r.OnlyAbsent() {
 		return ""
 	}
 	return unread(r, what)
-}
-
-// onlyGone reports whether every line docker complained with is a container or an image that went away.
-func onlyGone(r runner.DockerResult) bool {
-	complaints := lines(r.Stderr)
-	if len(complaints) == 0 {
-		return false
-	}
-	for _, line := range complaints {
-		if !runner.Absent(line) {
-			return false
-		}
-	}
-	return true
 }
 
 // beforeRemoval is the pause after the removal before (none before the first),

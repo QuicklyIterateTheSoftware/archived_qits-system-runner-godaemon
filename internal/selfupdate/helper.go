@@ -157,7 +157,7 @@ func removeTeardownItem(ctx context.Context, d *runner.Docker, item runner.Teard
 		say("refused to remove the " + what + " " + item.Name + ": " + err.Error())
 		return
 	}
-	if gone := d.Run(ctx, argv); gone.OK() || runner.Absent(gone.Detail()) {
+	if gone := d.Run(ctx, argv); gone.OK() || runner.Absent(gone) {
 		say("removed the " + what + " " + item.Name)
 	} else {
 		say("could not remove the " + what + " " + item.Name + ": " + gone.Detail())

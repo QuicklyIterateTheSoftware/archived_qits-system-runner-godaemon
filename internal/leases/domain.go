@@ -689,8 +689,12 @@ func (d *Domain) afterPull(image string) {
 
 // imageScope is what the old lease images' pass looks at (qits-3545): the
 // current images, every slot type's prefix and the node mirror's and the
-// runner's own images. Nothing until an estate has been taken (qits-2513).
+// runner's own images. Nothing until an estate has been taken (qits-2513), and
+// while a lease that should run could not be read: its image is not known (qits-5560).
 func (d *Domain) imageScope() pulls.Scope {
+	if _, known := d.ProtectedImages(); !known {
+		return pulls.NoScope
+	}
 	current := d.currentImages()
 	if len(current) == 0 {
 		return pulls.NoScope

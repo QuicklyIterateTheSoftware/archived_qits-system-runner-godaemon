@@ -738,13 +738,13 @@ func (o *DockerOperations) mountedVolumes(ctx context.Context) ([]string, string
 		return nil, err.Error()
 	}
 	inspected := o.docker.Run(ctx, inspectArgv)
-	if !inspected.OK() && strings.TrimSpace(inspected.Stdout) == "" {
-		// A container removed between the two calls fails the inspect but docker
-		// still prints the others; nothing printed is every one, or no answer.
-		if runner.Absent(inspected.Detail()) && !inspected.TimedOut {
-			return names, ""
-		}
+	// A container removed between the two calls fails the inspect, and docker
+	// still prints the others. It prints a list, "[]", when it could not say too.
+	if !inspected.OK() && !inspected.OnlyAbsent() {
 		return nil, inspected.Detail()
+	}
+	if strings.TrimSpace(inspected.Stdout) == "" {
+		return names, ""
 	}
 	var all []inspectedContainer
 	if err := json.Unmarshal([]byte(strings.TrimSpace(inspected.Stdout)), &all); err != nil {
@@ -846,7 +846,7 @@ func Cap(text string, maxBytes int) (string, bool) {
 
 // missingOrFailed: the thing went away meanwhile, or docker could not say.
 func (o *DockerOperations) missingOrFailed(request protocol.Docker, r runner.DockerResult) protocol.DockerResult {
-	if !r.TimedOut && runner.Absent(r.Detail()) {
+	if runner.Absent(r) {
 		what := "container"
 		if request.Op == protocol.DockerInspectVolume {
 			what = "volume"

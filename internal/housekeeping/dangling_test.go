@@ -3,6 +3,7 @@ package housekeeping
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
@@ -40,6 +41,19 @@ func (i storedImage) tagged() bool {
 	return false
 }
 
+// names is docker's answer to ImageNamesFormat.
+func (i storedImage) names() string {
+	tags, digests := []string{}, []string{}
+	for _, r := range i.refs {
+		if strings.Contains(r, "@") {
+			digests = append(digests, r)
+		} else {
+			tags = append(tags, r)
+		}
+	}
+	return encode([][]string{tags, digests})
+}
+
 // imageStore is a docker with images, which lists, inspects, removes and
 // prunes as the classic store does.
 type imageStore struct {
@@ -62,8 +76,16 @@ func (s *imageStore) serve(f *fakeDocker) {
 			if !ok {
 				return docker.Separated{ExitCode: 1, StderrTail: "Error response from daemon: No such image: " + last}, true
 			}
-			if strings.Contains(line, "RepoDigests") {
-				return docker.Separated{Stdout: strings.Join(i.refs, "\n") + "\n"}, true
+			if strings.Contains(line, ImageNamesFormat) {
+				return docker.Separated{Stdout: i.names() + "\n"}, true
+			}
+			if !strings.Contains(line, "--format") {
+				out := []map[string]any{}
+				for _, id := range argv[3:] {
+					i, _ := s.find(id)
+					out = append(out, map[string]any{"Id": i.id, "RepoDigests": i.refs})
+				}
+				return docker.Separated{Stdout: encode(out)}, true
 			}
 			return docker.Separated{Stdout: i.id + "\n"}, true
 		case strings.HasPrefix(line, "image rm"):
@@ -306,4 +328,178 @@ func TestTheOrderedImageCleanupKeepsANamedImagePulledByDigest(t *testing.T) {
 	r := f.area.Docker(ctx, protocol.Docker{RequestID: "1", Op: protocol.DockerGCImages, GC: ptr(`{"dryRun":false}`)})
 	equal(t, protocol.StatusOK, r.Status)
 	equalSlices(t, []string{idBig, idInUse, idUnpinned}, s.ids())
+}
+
+// --- qits-5560 ----------------------------------------------------------------------------------
+
+// socketGone is the docker CLI's words when the daemon's socket is not there.
+const socketGone = "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and" +
+	" if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory"
+
+func namesRelease() ([]string, bool) { return []string{releaseNow}, true }
+
+// orderImages is a GC_IMAGES of qits-system and its report.
+func (f *areaFixture) orderImages(t *testing.T, body string) ImageReport {
+	t.Helper()
+	r := f.area.Docker(ctx, protocol.Docker{RequestID: "1", Op: protocol.DockerGCImages, GC: ptr(body)})
+	equal(t, protocol.StatusOK, r.Status, r.Body)
+	var report ImageReport
+	if err := json.Unmarshal([]byte(r.Body), &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+// lookups answers every inspect of the named image with what; the rest is the store's.
+func (s *imageStore) lookups(name string, what docker.Separated) {
+	serve := s.hook
+	s.hook = func(argv []string) (docker.Separated, bool) {
+		if argv[1] == "image" && argv[2] == "inspect" && argv[len(argv)-1] == name {
+			return what, true
+		}
+		return serve(argv)
+	}
+}
+
+func TestAnImageTaggedDuringThePauseStays(t *testing.T) {
+	var s *imageStore
+	f, s := danglingFixture(Options{ProtectedImages: namesRelease, Sleep: func(context.Context, time.Duration) error {
+		s.images[1].refs = []string{"new/thing:1"} // the pass took idMoved, so this is idDangling
+		return nil
+	}})
+	report := f.orderImages(t, `{"dryRun":false}`)
+	equalSlices(t, []string{idBig, idDangling, idInUse, idUnpinned}, s.ids())
+	equal(t, ReasonChanged, imageReasons(report.Kept)[idDangling])
+	equal(t, 0, len(report.Failed))
+}
+
+func TestAnImageUnderATagThatMovedDuringThePauseStays(t *testing.T) {
+	var s *imageStore
+	moved := false
+	f, s := danglingFixture(Options{ProtectedImages: namesRelease, Sleep: func(context.Context, time.Duration) error {
+		if !moved {
+			moved = true
+			s.images[len(s.images)-1].refs = nil
+			s.images = append(s.images, storedImage{id: idSmall, refs: []string{"old/thing:a"}, size: "1MB"})
+		}
+		return nil
+	}})
+	f.area.HostCleanup(ctx, ptr(protocol.HostCleanupNode))
+	report := f.orderImages(t, `{"dryRun":false}`)
+	equalSlices(t, []string{idBig, idInUse, idUnpinned, idSmall}, s.ids())
+	equal(t, ReasonChanged, imageReasons(report.Kept)[idUnpinned])
+	report = f.orderImages(t, `{"dryRun":false}`)
+	equal(t, "DANGLING", imageReasons(report.Removed)[idUnpinned], "the next pass takes the old one")
+}
+
+func TestADeadSocketLosesNoNamedImage(t *testing.T) {
+	// only the lookups of the named image fail: docker is away for moments
+	f, s := danglingFixture(Options{ProtectedImages: namesRelease})
+	s.lookups(releaseNow, docker.Separated{ExitCode: 1, StderrTail: socketGone})
+	f.danglingPass(t)
+	r := f.area.Docker(ctx, protocol.Docker{RequestID: "1", Op: protocol.DockerGCImages, GC: ptr(`{"dryRun":false}`)})
+	equal(t, protocol.StatusFailed, r.Status)
+	equal(t, 5, len(s.ids()))
+
+	// it goes away after the first removal: the rest is not attempted
+	f, s = danglingFixture(Options{ProtectedImages: namesRelease})
+	f.fake.before = func(argv []string) {
+		if len(s.images) == 4 {
+			s.lookups(releaseNow, docker.Separated{ExitCode: 1, StderrTail: socketGone})
+		}
+	}
+	report := f.orderImages(t, `{"dryRun":false}`)
+	equalSlices(t, []string{idBig, idDangling, idInUse, idUnpinned}, s.ids())
+	equal(t, ReasonNotAttempted, imageReasons(report.Kept)[idDangling])
+	equal(t, true, report.Stopped != nil)
+
+	// and the read of the candidate itself
+	f, s = danglingFixture(Options{ProtectedImages: namesRelease})
+	s.lookups(idMoved, docker.Separated{ExitCode: 1, StderrTail: socketGone})
+	report = f.orderImages(t, `{"dryRun":false}`)
+	equal(t, 5, len(s.ids()))
+	equal(t, ReasonNotAttempted, imageReasons(report.Kept)[idDangling])
+}
+
+func TestAnOrderedCleanupBeforeTheEstateRemovesNothing(t *testing.T) {
+	known := false
+	f, s := danglingFixture(Options{ProtectedImages: func() ([]string, bool) { return nil, known }})
+	report := f.orderImages(t, `{"dryRun":false}`)
+	equal(t, 5, len(s.ids()))
+	equal(t, 0, len(report.Removed))
+	for _, id := range []string{idBig, idMoved, idDangling} {
+		equal(t, ReasonNotAttempted, imageReasons(report.Kept)[id])
+	}
+	equal(t, stoppedUnknown, *report.Stopped)
+	equal(t, true, strings.Contains(Report{Images: &report}.Summary(), ` unreadable=0 stopped="the runner does not know yet`))
+
+	// it is asked again before each removal: here a lease comes that could not be read
+	known = true
+	f.fake.before = func(argv []string) {
+		if argv[1] == "image" && argv[2] == "rm" {
+			known = false
+		}
+	}
+	report = f.orderImages(t, `{"dryRun":false}`)
+	equal(t, 1, len(report.Removed))
+	equal(t, 4, len(s.ids()))
+	equal(t, stoppedForgot, *report.Stopped)
+}
+
+func TestADryRunBeforeTheEstateListsTheImagesInUse(t *testing.T) {
+	known := false
+	f, _ := danglingFixture(Options{ProtectedImages: func() ([]string, bool) { return nil, known }})
+	before := f.orderImages(t, `{"dryRun":true,"digests":true}`)
+	known = true
+	after := f.orderImages(t, `{"dryRun":true,"digests":true}`)
+	inUse := func(r ImageReport) (out []string) {
+		for _, i := range r.Kept {
+			if i.Reason == reasonInUse {
+				out = append(out, i.ID+" "+strings.Join(i.Digests, " "))
+			}
+		}
+		return out
+	}
+	equalSlices(t, []string{idInUse + " registry.qits.example/kept@sha256:" + strings.Repeat("c3", 32)}, inUse(before))
+	equalSlices(t, inUse(after), inUse(before))
+	equal(t, 0, len(before.Removed))
+	equal(t, stoppedUnknown, *before.Stopped)
+	equal(t, 3, len(after.Removed))
+	equal(t, true, after.Stopped == nil)
+}
+
+func TestOneUnreadableNamedImageStopsNoCleanup(t *testing.T) {
+	broken := "r.example/broken@sha256:" + strings.Repeat("e5", 32)
+	for _, words := range []string{
+		"Error response from daemon: open /var/lib/docker/image/x: input/output error",
+		"Error response from daemon: content digest sha256:aa: not found",
+	} {
+		fixture := func() (*areaFixture, *imageStore) {
+			f, s := danglingFixture(Options{ProtectedImages: func() ([]string, bool) { return []string{releaseNow, broken}, true }})
+			// the same content under another repository's name, too
+			s.images = append(s.images, storedImage{id: idSmall, refs: []string{"other.example/x@sha256:" + strings.Repeat("e5", 32)}, size: "1MB"})
+			s.lookups(broken, docker.Separated{ExitCode: 1, StderrTail: words})
+			return f, s
+		}
+		f, s := fixture()
+		log := f.logged()
+		f.danglingPass(t)
+		equalSlices(t, []string{idBig, idInUse, idUnpinned, idSmall}, s.ids(), words)
+		equal(t, 1, strings.Count(log.String(), "could not look up the image "+broken), log.String())
+		equal(t, true, strings.Contains(log.String(), "failed=0 unreadable=1"), log.String())
+
+		f, s = fixture()
+		report := f.orderImages(t, `{"dryRun":false}`)
+		equalSlices(t, []string{idBig, idInUse, idUnpinned, idSmall}, s.ids(), words)
+		equalSlices(t, []string{broken}, report.Unreadable)
+		equal(t, "PROTECTED", imageReasons(report.Kept)[idSmall])
+	}
+}
+
+func TestAnImageDockerCannotReadIsAFailedRowAndTheRunCarriesOn(t *testing.T) {
+	f, s := danglingFixture(Options{ProtectedImages: namesRelease})
+	s.lookups(idMoved, docker.Separated{ExitCode: 1, StderrTail: "Error response from daemon: input/output error"})
+	report := f.orderImages(t, `{"dryRun":false}`)
+	equalSlices(t, []string{idBig, idMoved, idInUse, idUnpinned}, s.ids())
+	equal(t, idMoved, report.Failed[0].ID)
 }
