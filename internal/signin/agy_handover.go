@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,15 +24,15 @@ import (
 // and qits-egress injects the real access token and answers synthetic OAuth
 // refreshes for every agent container.
 type AgyHandOver struct {
-	docker   *runner.Docker
-	helpers  *volumes.Helpers
-	volumes  *volumes.Volumes
-	names    names.Names
-	door     Door
-	guard    func(ctx context.Context) string
-	now      func() time.Time
-	log      *slog.Logger
-	mu       sync.Mutex
+	docker  *runner.Docker
+	helpers *volumes.Helpers
+	volumes *volumes.Volumes
+	names   names.Names
+	door    Door
+	guard   func(ctx context.Context) string
+	now     func() time.Time
+	log     *slog.Logger
+	mu      sync.Mutex
 }
 
 const (
@@ -41,10 +42,19 @@ const (
 	AgyExpectEnv            = "QITS_AGY_CREDENTIAL_SHA256"
 	AgyTokenUnified         = "antigravity-oauth-token-unified"
 	AgyTokenLegacy          = "antigravity-oauth-token"
-	AgyPlaceholderExpiry    = "2100-01-01T00:00:00Z"
+	// AgyUnifiedSession is an empty file that agy leaves beside its token for the newer, unified sign-in. While it is
+	// there agy reads AgyTokenUnified alone, so with a placeholder in AgyTokenLegacy it starts signed out (agy 1.6.4).
+	AgyUnifiedSession    = "antigravity-oauth-token-unified-session"
+	AgyPlaceholderExpiry = "2100-01-01T00:00:00Z"
 	// AgyAuthMethod is the one auth_method with which agy takes a file that holds nothing but the token. With "gcp"
 	// it wants a chosen plan too, and any other that was tried it does not know: then it starts signed out (agy 1.6.4).
 	AgyAuthMethod = "consumer"
+)
+
+// The words after the file's name in the first line that ModeRead prints.
+const (
+	agyMarked = "unified-session" // AgyUnifiedSession is there
+	agyBeside = "unified-login"   // AgyTokenUnified is there and not empty
 )
 
 // AgyCredentialScript reads or atomically rewrites the Antigravity OAuth token
@@ -58,6 +68,8 @@ var AgyCredentialScript = strings.Join([]string{
 	`    f="$dir/$name"`,
 	`    [ -f "$f" ] || exit ` + strconv.Itoa(MissingExit),
 	`    h=$(sha256sum < "$f") || exit 1`,
+	`    if [ -e "$dir/` + AgyUnifiedSession + `" ]; then name="$name ` + agyMarked + `"; fi`,
+	`    if [ -s "$dir/` + AgyTokenUnified + `" ]; then name="$name ` + agyBeside + `"; fi`,
 	`    printf '%s\n%s\n' "$name" "${h%% *}"`,
 	`    exec cat -- "$f"`,
 	`    ;;`,
@@ -76,7 +88,7 @@ var AgyCredentialScript = strings.Join([]string{
 	`      fi`,
 	`    fi`,
 	`    if mv -f "$t" "$f"; then`,
-	`      rm -f "$dir/` + AgyTokenUnified + `" 2>/dev/null || true`,
+	`      rm -f "$dir/` + AgyTokenUnified + `" "$dir/` + AgyUnifiedSession + `" || exit 1`,
 	`      exit 0`,
 	`    fi`,
 	`    rm -f "$t"`,
@@ -100,9 +112,10 @@ type AgyCredential struct {
 	authMethod   string
 	idTokenEmail string
 	unfit        string // why agy does not read a placeholder
+	keep         bool   // somebody signed in beside the placeholder: a rewrite would take that login away
 }
 
-func (c AgyCredential) String() string { return "AgyCredential[" + string(c.Kind) + "]" }
+func (c AgyCredential) String() string   { return "AgyCredential[" + string(c.Kind) + "]" }
 func (c AgyCredential) GoString() string { return c.String() }
 
 func (c AgyCredential) tokens() string {
@@ -217,6 +230,11 @@ func (h *AgyHandOver) join(ctx context.Context, image, volume string) Kind {
 // mend rewrites a placeholder that agy does not read, or that names another account than qits-egress holds. The reason
 // in the log names no value of the file.
 func (h *AgyHandOver) mend(ctx context.Context, image, volume string, file AgyCredential) Kind {
+	if file.keep {
+		h.log.Warn("system-runner leaves the agy placeholder on " + volume + " as it is, though agy does not read it: " + file.unfit +
+			", and there is a unified login beside it. Sign in to agy anew on this target")
+		return KindUnfit
+	}
 	presence, held := h.held(ctx)
 	why := file.unfit
 	if why == "" && held.idTokenEmail != "" && held.idTokenEmail != file.idTokenEmail {
@@ -383,13 +401,17 @@ func (h *AgyHandOver) read(ctx context.Context, image, volume string) AgyCredent
 		h.log.Warn("system-runner could not read the agy login on " + volume + " (truncated header)")
 		return AgyCredential{Kind: KindUnreadable}
 	}
-	fileName := strings.TrimSpace(parts[0])
+	fileName, beside, _ := strings.Cut(strings.TrimSpace(parts[0]), " ")
 	sha := strings.TrimSpace(parts[1])
 	if !sha256Hex.MatchString(sha) {
 		h.log.Warn("system-runner could not read the agy login on " + volume + " (no digest)")
 		return AgyCredential{Kind: KindUnreadable}
 	}
 	file := ParseAgyCredential(parts[2], h.log)
+	if marks := strings.Fields(beside); file.Kind == KindPlaceholder && slices.Contains(marks, agyMarked) {
+		file.unfit = "agy looks for a unified login, as " + AgyUnifiedSession + " is there"
+		file.keep = slices.Contains(marks, agyBeside)
+	}
 	file.fileName = fileName
 	file.fileSHA = sha
 	return file
@@ -495,7 +517,7 @@ func (h *AgyHandOver) run(ctx context.Context, image, volume, mode, fileName, co
 	b := h.helpers.Removed(image, h.helpers.Name(h.names.AgyCredential())).
 		User(ProbeUser).
 		Entrypoint("bash").
-		Volume(volume + ":" + ClaudeHome).
+		Volume(volume+":"+ClaudeHome).
 		Env("HOME", ClaudeHome)
 	if mode == ModeWrite {
 		b.Env(AgyContentEnv, content)

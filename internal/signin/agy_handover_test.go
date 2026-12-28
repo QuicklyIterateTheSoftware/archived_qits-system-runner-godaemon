@@ -2,6 +2,10 @@ package signin
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -161,5 +165,66 @@ func TestASignInDoesNotStopAtAPlaceholderThatAgyDoesNotRead(t *testing.T) {
 	n.answerFor("run", ModeRead, 0, agyReadOutput(AgyTokenLegacy, `{"token":{"access_token":"`+Placeholder+`"}}`), "")
 	if got := p.AgyState(context.Background(), testImage); got != protocol.LoginAbsent {
 		t.Fatalf("agy reads %s", got)
+	}
+}
+
+// agy 1.6.4 starts signed out with a good placeholder while its marker of a unified session is there (qits-5626).
+func TestAMarkerOfAUnifiedSessionBesideThePlaceholderIsRemoved(t *testing.T) {
+	const held = `{"held":true,"usable":true,"idTokenEmail":"me@example.test"}`
+	good := agyPlaceholderFor(AgyCredential{idTokenEmail: "me@example.test"})
+	for name, c := range map[string]struct {
+		unified    string // what is in AgyTokenUnified, "" is no file
+		marked     bool
+		want       protocol.LoginPresence
+		markerGone bool
+	}{
+		"no marker":              {"", false, protocol.LoginPresent, true},
+		"a marker":               {"", true, protocol.LoginPresent, true},
+		"a login that it is for": {`{"auth_method":"x"}`, true, protocol.LoginAbsent, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, ".gemini", "antigravity-cli")
+			put := func(name, text string) {
+				if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(mode string, env ...string) string {
+				cmd := exec.Command("bash", "-c", AgyCredentialScript, AgyCredentialScriptName, mode)
+				cmd.Env = append([]string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}, env...)
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatal(mode, err)
+				}
+				return string(out)
+			}
+			put(AgyTokenLegacy, good)
+			if c.marked {
+				put(AgyUnifiedSession, "")
+			}
+			if c.unified != "" {
+				put(AgyTokenUnified, c.unified)
+			}
+			n := newNode(settings.ExternalVolumes{})
+			p := n.probe(nil, handOverNow)
+			p.SetAgyHandOver(NewAgyHandOver(n.docker, n.helpers, n.volumes, n.names, &fakeDoor{getStatus: 200, getBody: held}, nil, nil, n.log))
+			n.answerFor("run", ModeRead, 0, run(ModeRead), "")
+			n.answerFor("run", ModeWrite, 0, "", "")
+			if got := p.agyState(context.Background(), testImage, true); got != c.want {
+				t.Errorf("agy reads %s, want %s", got, c.want)
+			}
+			if strings.Contains(strings.Join(n.fake.Joined(), "\n"), AgyContentEnv+"={") {
+				run(ModeWrite, AgyContentEnv+"="+good, AgyExpectEnv+"="+sha256Of(good))
+			}
+			if _, err := os.Stat(filepath.Join(dir, AgyUnifiedSession)); os.IsNotExist(err) != c.markerGone {
+				t.Errorf("the marker: %v", err)
+			}
+			if c.unified != "" {
+				if held, _ := os.ReadFile(filepath.Join(dir, AgyTokenUnified)); string(held) != c.unified {
+					t.Error("the login beside it was touched")
+				}
+			}
+		})
 	}
 }
