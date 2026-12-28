@@ -507,7 +507,7 @@ func (a *Area) Artifacts(kind names.NodeArtifacts) map[string]string {
 
 // ReleaseWaits is the leases port: why a release lease's step or image build waits for the mirror now.
 func (a *Area) ReleaseWaits() string {
-	if a.holding() {
+	if a.holding() || a.isGuest() && a.agentHolds(context.Background()) {
 		return HoldWaits
 	}
 	return a.ReleaseWaitsFor(a.current())

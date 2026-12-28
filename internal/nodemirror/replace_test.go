@@ -27,12 +27,16 @@ type node struct {
 	image   string          // the mirror's
 	sick    map[string]bool // images whose mirror runs and is never healthy
 	broken  map[string]bool // images whose container cannot be started
+	agent   agentOf
 }
 
 func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	last := args[len(args)-1]
+	if a, ok := n.agent.answer(args); ok {
+		return a, true
+	}
 	switch key := fakedocker.Key(args); {
 	case key == "image-inspect" && !n.images[last]:
 		return fakedocker.Answer{Code: 1, Err: "Error: No such image: " + last}, true

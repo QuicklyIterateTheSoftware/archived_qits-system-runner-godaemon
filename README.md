@@ -295,6 +295,30 @@ start again by themselves (qits-5511, `internal/nodemirror/hold.go`, `internal/l
 - **To see it:** the `nodeMirror` health check has `resetWaits`, for each of `git`, `artifacts` and `images` that is not done:
   `generation`, `since` and `waits`, the reason. The log says each reason once.
 
+## A node mirror that the agent of nodes-control runs
+
+The agent of nodes-control can run the mirror of a node in this runner's place (nodes-18, `internal/nodemirror/guest.go`):
+the same container name, addresses and kept data. The switch is per node, in nodes-control (its `docs/contract.md`, "The
+mirror of a node", has the steps), and off by default. The two agree by Docker's objects alone, so a restart of either changes nothing:
+
+| Object | Made by | Says |
+| --- | --- | --- |
+| a container with the label `qits.nodes.mirror`, named `qits-system-runner-mirror-<id8>`, or that with `-next` or `-before` | the agent | the agent has the mirror, or wants it |
+| the volume `qits-system-runner-mirror-guest-<id8>`, labels `qits.system.runner.version` and `qits.nodes.mirror.claim` (a container's ID) | the runner | the runner of this version leaves the mirror to that claim |
+| the volume `qits-system-runner-mirror-hold-<id8>`, label `qits.nodes.mirror.until` | the agent | the mirror is replaced now: no image build begins until then |
+
+- **While the agent has it,** the runner makes, starts, stops, replaces and resets no mirror, and writes neither `release-waits`
+  nor `mirror-stopped`: the agent does. The runner goes on writing `gitconfig` and `artifacts.env`, sees to the networks whose gateways
+  the mirror binds, and keeps the image it would run itself on the node.
+- **Before it makes way,** it ends a hold or a swap of its own that has begun. A wait for an idle moment is given up.
+- **The way back:** once no container of the agent is there, the next look (15 seconds at most) starts the runner's mirror on the same data.
+- **A reset** asked of this runner waits, with the reason in `resetWaits`, and is done when it has the mirror back.
+- **When docker does not say** whose the mirror is, nothing is changed.
+- **A decommission** leaves the agent's mirror and its data, but takes the networks, and with them the addresses.
+- **An older runner** leaves the agent's container alone, as one that is not its own, but routes nothing to it: its releases wait. Switch
+  the node back before you put an older runner there.
+- **To see it:** the `nodeMirror` health check has `manager: agent`.
+
 ## The update of nodes-agent
 
 The runner keeps the agent of the network `nodes` current on its node (qits-5018, `internal/edge/nodesagent*.go`), beside
