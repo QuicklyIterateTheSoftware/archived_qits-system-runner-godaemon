@@ -44,7 +44,7 @@ const storesNoLink = "s=" + Stores + "\n" +
 // StoreIn is `sh -c StoreIn sh <key> <store>` in the keeper: a new request's
 // store, linked to its repository's. It is made beside the stores, where no
 // request reaches, and moved to its place whole: one that is cut off never
-// writes where the request already works. pnpm's index is copied, since pnpm
+// writes where the request already works, and StoresUnused deletes it. pnpm's index is copied, since pnpm
 // writes it, and first: files that are missing pnpm fetches.
 //
 // The files stay the step user's and writable: Linux lets nobody link a file of
@@ -52,10 +52,9 @@ const storesNoLink = "s=" + Stores + "\n" +
 // code, as with the Go cache; a file changed by accident pnpm finds by its hash.
 const StoreIn = "set -e\n" + storesNoLink +
 	"c=" + Root + "/$1/cache\n" +
-	"n=$s/.in.$1\n" +
+	"n=$s/.in.$1.$$\n" +
 	"s=$s/$2\n" +
 	"if [ ! -d \"$s\" ] || [ -L \"$s\" ] || [ -e \"$c\" ] || [ -L \"$c\" ]; then exit 0; fi\n" +
-	"rm -rf -- \"$n\"\n" +
 	"umask 0\n" +
 	"mkdir \"$n\" \"$n/pnpm\"\n" +
 	"for v in \"$s\"/v*; do\n" +

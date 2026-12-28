@@ -34,6 +34,15 @@ func link(t *testing.T, from string, path ...string) {
 	}
 }
 
+func glob(t *testing.T, path ...string) []string {
+	t.Helper()
+	found, err := filepath.Glob(filepath.Join(path...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
 func same(t *testing.T, a, b string) bool {
 	t.Helper()
 	x, err := os.Stat(a)
@@ -84,9 +93,9 @@ func TestAStoreIsHandedFromRequestToRequestWithoutWhatWasNotUsed(t *testing.T) {
 	if err := os.Mkdir(second, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	write(t, "half", root, ".pnpm", ".in.rel-qlana-rr-2", "pnpm", "left") // by one that was cut off
+	write(t, "half", root, ".pnpm", ".in.rel-qlana-rr-2.1", "pnpm", "left") // by one that was cut off
 	runs(t, "linked\n", StoreIn, root, "rel-qlana-rr-2", "qlana")
-	if isThere(second, "cache", "pnpm", "left") || isThere(root, ".pnpm", ".in.rel-qlana-rr-2") {
+	if isThere(second, "cache", "pnpm", "left") || len(glob(t, root, ".pnpm", ".in.*")) != 1 {
 		t.Fatal("made anew, and moved whole")
 	}
 	if !same(t, filepath.Join(files(second), "00", "aa"), filepath.Join(store, "files", "00", "aa")) {
@@ -147,11 +156,16 @@ func TestAStoreNobodyUsedForADayGoes(t *testing.T) {
 	write(t, "a", root, ".pnpm", "qlana", "v11", "files", "00", "aa")
 	write(t, "a", root, ".pnpm", "qidpf", "v11", "files", "00", "aa")
 	old := time.Now().Add(-25 * time.Hour)
-	if err := os.Chtimes(filepath.Join(root, ".pnpm", "qidpf"), old, old); err != nil {
-		t.Fatal(err)
+	write(t, "half", root, ".pnpm", ".in.rel-qlana-rr-2.1", "pnpm", "left")
+	for _, name := range []string{"qidpf", ".in.rel-qlana-rr-2.1"} {
+		if err := os.Chtimes(filepath.Join(root, ".pnpm", name), old, old); err != nil {
+			t.Fatal(err)
+		}
 	}
-	runs(t, filepath.Join(root, ".pnpm", "qidpf")+"\n", StoresUnused, root, "1440")
-	if isThere(root, ".pnpm", "qidpf") || !isThere(root, ".pnpm", "qlana", "v11", "files", "00", "aa") {
+	if out, err := shOut(t, onDir(StoresUnused, root), "1440"); err != nil || strings.Count(out, "\n") != 2 {
+		t.Fatal(out, err)
+	}
+	if isThere(root, ".pnpm", "qidpf") || isThere(root, ".pnpm", ".in.rel-qlana-rr-2.1") || !isThere(root, ".pnpm", "qlana", "v11", "files", "00", "aa") {
 		t.Fatal("the old one alone")
 	}
 }
