@@ -216,3 +216,63 @@ func TestAnImagePulledDuringTheSweepStays(t *testing.T) {
 	}, f.Docker(10*time.Second), nil)
 	eq(t, 0, p.Sweep(context.Background()))
 }
+
+// qits-5611: what the node is told to use is read again before each removal, so
+// an estate that comes after the first one keeps what it names.
+func TestAnImageANewEstateNamesDuringTheSweepStays(t *testing.T) {
+	first, second, third := registry+"workspace:1", registry+"project-agent:1", registry+"ci-go:1"
+	digest := registry + "project-agent@" + id('9')
+	rm := func(images ...string) (out [][]string) {
+		for _, image := range images {
+			out = append(out, []string{"image", "rm", image})
+		}
+		return out
+	}
+	firstRemoval := func(argv []string) bool { return argv[0] == "image" && argv[1] == "rm" }
+	for name, c := range map[string]struct {
+		row     string   // the second image as it is listed
+		named   []string // what the new estate names; nil is no scope
+		code    int      // docker's answer for what is new in it
+		out     string
+		err     string
+		arrives func(argv []string) bool // the call during which it comes; nil is the first removal
+		want    [][]string
+	}{
+		"by its tag": {row: second, named: []string{wsImage, second}, out: id('b') + "\n", want: rm(first, third)},
+		"by its digest": {row: registry + "project-agent:<none>", named: []string{wsImage, digest}, out: id('b') + "\n",
+			want: rm(first, third)},
+		"while its containers are asked for": {row: second, named: []string{wsImage, second}, out: id('b') + "\n",
+			arrives: func(argv []string) bool { return argv[0] == "ps" && argv[len(argv)-1] == "ancestor="+id('b') },
+			want:    rm(first, third)},
+		"by a name docker cannot look up": {row: second, named: []string{wsImage, digest}, code: 1,
+			err: "Error response from daemon: content digest " + id('9') + ": not found", want: rm(first, third)},
+		"but docker does not answer": {row: second, named: []string{wsImage, digest}, code: 1,
+			err: "Error response from daemon: context deadline exceeded", want: rm(first)},
+		"but not known whole": {row: second, want: rm(first)},
+		"and it is another one": {row: second, named: []string{wsImage, digest}, code: 1,
+			err: "Error response from daemon: No such image: " + digest, want: rm(first, second, third)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			arrives := c.arrives
+			if arrives == nil {
+				arrives = firstRemoval
+			}
+			came := false
+			f := fakedocker.New()
+			f.OnStart(func(argv []string) { came = came || arrives(argv) })
+			for _, image := range c.named {
+				f.AnswerFor("image-inspect", image, c.code, c.out, c.err)
+			}
+			f.AnswerFor("image-inspect", wsImage, 0, id('0')+"\n", "")
+			f.Answer("image-ls", 0, wsImage+"|"+id('0')+"\n"+first+"|"+id('a')+"\n"+c.row+"|"+id('b')+"\n"+third+"|"+id('c')+"\n", "")
+			p := NewImagesPass(func() Scope {
+				if came {
+					return ScopeOf(c.named, slotPrefixes, nil)
+				}
+				return ScopeOf([]string{wsImage}, slotPrefixes, nil)
+			}, f.Docker(10*time.Second), nil)
+			eq(t, len(c.want), p.Sweep(context.Background()))
+			eq(t, c.want, removals(f))
+		})
+	}
+}

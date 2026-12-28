@@ -146,8 +146,10 @@ func (p *ImagesPass) SweepSoon(ctx context.Context, image string) {
 
 // Sweep is the pass itself; it answers how many images it removed. It lists
 // first, then reads what to keep: an image whose pull ends meanwhile is either
-// not listed or known as named (qits-5560). A named image docker could not look
-// up keeps every image of its repository; a docker that does not answer keeps all.
+// not listed or known as named (qits-5560). What to keep is read again before
+// each removal, as an estate can come meanwhile (qits-5611); when that is not
+// possible the rest stays. A named image docker could not look up keeps every
+// image of its repository; a docker that does not answer keeps all.
 func (p *ImagesPass) Sweep(ctx context.Context) int {
 	if p.scope().Empty() {
 		return 0
@@ -157,38 +159,12 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 		p.log.Warn(fmt.Sprintf("system-runner could not list the node's images: %s", listed.Detail()))
 		return 0
 	}
-	now := p.scope()
-	if now.Empty() {
+	warned := map[string]bool{}
+	now, ok := p.needed(ctx, warned)
+	if !ok {
 		return 0
 	}
-	keep := make([]string, 0, len(now.Keep))
-	for k := range now.Keep {
-		keep = append(keep, k)
-	}
-	sort.Strings(keep)
-	var keepIDs []string
-	unread := map[string]bool{} // the repositories of the named images docker could not look up
-	for _, image := range keep {
-		argv, err := p.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
-		if err != nil {
-			p.log.Warn(fmt.Sprintf("system-runner ignored an image reference: %s", err.Error()))
-			continue
-		}
-		r := p.docker.Run(ctx, argv)
-		switch id := strings.TrimSpace(r.Stdout); {
-		case r.OK() && id != "":
-			keepIDs = append(keepIDs, id)
-		case runner.Absent(r):
-		case r.Answer() == runner.AnswerNone:
-			p.log.Warn(fmt.Sprintf("system-runner removes no old platform image: docker did not say which image %s is: %s", image, r.Detail()))
-			return 0
-		default:
-			unread[Repository(image)] = true
-			p.log.Warn(fmt.Sprintf("system-runner keeps every image of %s: it could not look up %s: %s", Repository(image), image, r.Detail()))
-		}
-	}
-	type row struct{ ref, id string }
-	var rows []row
+	var rows []imageRow
 	var tagged []string
 	for _, line := range strings.Split(listed.Stdout, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "|")
@@ -199,25 +175,25 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 		if strings.LastIndex(ref, ":") <= 0 || id == "" {
 			continue
 		}
-		rows = append(rows, row{ref, id})
+		rows = append(rows, imageRow{ref, id})
 		if !strings.HasSuffix(ref, ":<none>") {
 			tagged = append(tagged, id)
 		}
 	}
 	removed := 0
 	for _, r := range rows {
-		repository := r.ref[:strings.LastIndex(r.ref, ":")]
-		if repository == "<none>" || !now.Covers(repository) || unread[repository] {
-			continue
-		}
-		if now.Keep[r.ref] || anySame(r.id, keepIDs) {
+		if now.keeps(r) {
 			continue
 		}
 		untagged := strings.HasSuffix(r.ref, ":<none>")
-		if untagged && anySame(r.id, tagged) {
+		if untagged && anySame(r.id, tagged) || p.used(ctx, r) {
 			continue
 		}
-		if p.remove(ctx, r.ref, r.id, untagged) {
+		if now, ok = p.needed(ctx, warned); !ok {
+			p.log.Warn("system-runner stopped removing old platform images: it could not read again which ones are needed; the rest stays")
+			break
+		}
+		if !now.keeps(r) && p.remove(ctx, r, untagged) {
 			removed++
 		}
 	}
@@ -225,6 +201,67 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 		p.log.Info(fmt.Sprintf("system-runner removed %d old platform image(s)", removed))
 	}
 	return removed
+}
+
+// imageRow is one listed image: <repository>:<tag> and its id.
+type imageRow struct{ ref, id string }
+
+// neededImages is what the node is told to use at one moment.
+type neededImages struct {
+	scope Scope
+	// ids is the ids of the kept images that are here.
+	ids []string
+	// unread is the repositories of the kept images docker could not look up.
+	unread map[string]bool
+}
+
+// keeps reports an image out of scope, or one that is or may be needed.
+func (n neededImages) keeps(r imageRow) bool {
+	repository := r.ref[:strings.LastIndex(r.ref, ":")]
+	return repository == "<none>" || !n.scope.Covers(repository) || n.unread[repository] ||
+		n.scope.Keep[r.ref] || anySame(r.id, n.ids)
+}
+
+// needed reads the scope and looks its images up; false while the scope is
+// empty or docker does not answer, and then nothing may be removed. warned is
+// the images this Sweep has already warned about.
+func (p *ImagesPass) needed(ctx context.Context, warned map[string]bool) (neededImages, bool) {
+	now := neededImages{scope: p.scope(), unread: map[string]bool{}}
+	if now.scope.Empty() {
+		return now, false
+	}
+	keep := make([]string, 0, len(now.scope.Keep))
+	for k := range now.scope.Keep {
+		keep = append(keep, k)
+	}
+	sort.Strings(keep)
+	for _, image := range keep {
+		argv, err := p.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
+		if err != nil {
+			p.warnOnce(warned, image, fmt.Sprintf("system-runner ignored an image reference: %s", err.Error()))
+			continue
+		}
+		r := p.docker.Run(ctx, argv)
+		switch id := strings.TrimSpace(r.Stdout); {
+		case r.OK() && id != "":
+			now.ids = append(now.ids, id)
+		case runner.Absent(r):
+		case r.Answer() == runner.AnswerNone:
+			p.log.Warn(fmt.Sprintf("system-runner removes no old platform image: docker did not say which image %s is: %s", image, r.Detail()))
+			return now, false
+		default:
+			now.unread[Repository(image)] = true
+			p.warnOnce(warned, image, fmt.Sprintf("system-runner keeps every image of %s: it could not look up %s: %s", Repository(image), image, r.Detail()))
+		}
+	}
+	return now, true
+}
+
+func (p *ImagesPass) warnOnce(warned map[string]bool, image, message string) {
+	if !warned[image] {
+		warned[image] = true
+		p.log.Warn(message)
+	}
 }
 
 func anySame(id string, ids []string) bool {
@@ -236,24 +273,25 @@ func anySame(id string, ids []string) bool {
 	return false
 }
 
-func (p *ImagesPass) remove(ctx context.Context, ref, id string, untagged bool) bool {
-	argv, err := p.docker.Argv.PsAncestor(id)
+// used reports an image a container was created from, or one docker could not say it of.
+func (p *ImagesPass) used(ctx context.Context, r imageRow) bool {
+	argv, err := p.docker.Argv.PsAncestor(r.id)
 	if err != nil {
 		p.log.Warn(fmt.Sprintf("system-runner ignored an image reference: %s", err.Error()))
-		return false
+		return true
 	}
 	users := p.docker.Run(ctx, argv)
 	if !users.OK() {
-		p.log.Warn(fmt.Sprintf("system-runner left %s: could not ask which containers use it", ref))
-		return false
+		p.log.Warn(fmt.Sprintf("system-runner left %s: could not ask which containers use it", r.ref))
+		return true
 	}
-	if strings.TrimSpace(users.Stdout) != "" {
-		return false
-	}
+	return strings.TrimSpace(users.Stdout) != ""
+}
+
+func (p *ImagesPass) remove(ctx context.Context, r imageRow, untagged bool) bool {
+	argv, err := p.docker.Argv.ImageRmRefs([]string{r.ref})
 	if untagged {
-		argv, err = p.docker.Argv.ImageRm(id)
-	} else {
-		argv, err = p.docker.Argv.ImageRmRefs([]string{ref})
+		argv, err = p.docker.Argv.ImageRm(r.id)
 	}
 	if err != nil {
 		p.log.Warn(fmt.Sprintf("system-runner ignored an image reference: %s", err.Error()))
@@ -261,10 +299,10 @@ func (p *ImagesPass) remove(ctx context.Context, ref, id string, untagged bool) 
 	}
 	gone := p.docker.Run(ctx, argv)
 	if !gone.OK() {
-		p.log.Warn(fmt.Sprintf("system-runner could not remove %s: %s", ref, gone.Detail()))
+		p.log.Warn(fmt.Sprintf("system-runner could not remove %s: %s", r.ref, gone.Detail()))
 		return false
 	}
-	p.log.Info(fmt.Sprintf("system-runner removed %s %s (an old platform image)", ref, id))
+	p.log.Info(fmt.Sprintf("system-runner removed %s %s (an old platform image)", r.ref, r.id))
 	return true
 }
 
