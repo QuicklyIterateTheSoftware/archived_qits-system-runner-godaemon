@@ -61,7 +61,7 @@ func TestTheKeeperIsMadeOnceForConcurrentEnsures(t *testing.T) {
 	}
 	eq(t, 1, len(fx.keepers()))
 	eq(t, 1, len(fx.f.CallsOf("inspect")))
-	eq(t, 8, len(fx.execs()))
+	eq(t, 2*8, len(fx.execs())) // the directory and its pnpm store, each
 	fx.noHelper(t)
 	eq(t, "running", fx.f.State(keeper))
 	eq(t, selfImage, fx.f.Image(keeper))
@@ -91,7 +91,7 @@ func TestAKeeperThatStoppedIsMadeAgain(t *testing.T) {
 		t.Fatal(why)
 	}
 	eq(t, 3, len(fx.keepers()))
-	eq(t, n+1, len(fx.execs()))
+	eq(t, n+2, len(fx.execs())) // the directory and its pnpm store
 	// gone altogether
 	argv, _ := fx.d.Argv.Rm(keeper)
 	fx.d.Run(ctx, argv)

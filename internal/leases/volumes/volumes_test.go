@@ -317,7 +317,7 @@ func TestARequestVolumeIsBoundToItsDirectoryMadeInTheKeeperFirst(t *testing.T) {
 	eq(t, [][]string{{"run", "-d", "--name", keeper, "--label", "qits.system.runner=r1",
 		"--label", "qits.system.runner.keeper=release-work", "--network", "none", "--restart", "unless-stopped",
 		"-v", rootVol + ":/work", "--entrypoint", "/bin/sh", selfImage, "-c", Keep}}, fx.runs())
-	eq(t, [][]string{inKeeper(Mkdir, key)}, fx.execs())
+	eq(t, [][]string{inKeeper(Mkdir, key), inKeeper(StoreIn, key, "qrels")}, fx.execs())
 	var create []string
 	for _, c := range fx.f.CallsOf("volume") {
 		if c[1] == "create" && c[len(c)-1] == work {
@@ -599,7 +599,7 @@ func TestADirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing(t *testing.
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key)}, fx.execs()[n:])
+	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key), inKeeper(StoreIn, key, "qrels")}, fx.execs()[n:])
 	eq(t, 1, len(fx.keepers()))
 	fx.noHelper(t)
 }
@@ -629,7 +629,7 @@ func TestAPurgeThatWasCutOffIsFinishedFirst(t *testing.T) {
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key)}, fx.execs())
+	eq(t, [][]string{inKeeper(Move, key, entry), inKeeper(Mkdir, key), inKeeper(StoreIn, key, "qrels")}, fx.execs())
 	fx.noHelper(t)
 }
 
@@ -678,7 +678,7 @@ func TestARequestsGitVolumeIsBoundToItsGitDirectoryWhichTheKeeperMakesFirstEvery
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.made(t)
-	eq(t, [][]string{inKeeper(Mkdir, key)}, fx.execs())
+	eq(t, [][]string{inKeeper(Mkdir, key), inKeeper(StoreIn, key, "qrels")}, fx.execs())
 	before := len(fx.execs())
 	fx.absent(gitVol)
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); why != "" {

@@ -614,6 +614,13 @@ The sweep holds no key's lock, and an entry is not a key to `PurgeKey`, so
 root with mode 0755. Tests: `leases/purgemove_test.go`, `volumes/purged_test.go`
 (the scripts in a real shell), `dispatch/purge_test.go`.
 
+**The pnpm stores (qits-5495).** Before a purged directory is deleted, its pnpm store
+becomes its repository's, `/work/.pnpm/<prefix>`, without the files that request did not
+install; one that installed nothing leaves the store alone. The next request of the
+repository starts with hard links to it in `cache/pnpm`, so it neither downloads nor writes
+a package again. A store no request handed on for a day is deleted. All of it is a saving
+only: when a step of it fails, or a file is missing, pnpm downloads.
+
 **The look for leftovers** (qits-5464, Go only; `leases/leftovers.go`,
 `volumes/leftovers.go`). A purge removes only what an estate names. qits-system
 deletes a purged row as soon as one inventory lacks the volume, so a volume that
