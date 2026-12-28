@@ -123,10 +123,13 @@ The node has one BuildKit (`internal/buildplane`). The image builds of all relea
 image is unpacked once for the node (qits-5447).
 
 - **Who uses it:** a release step that builds an image (qits-5338, `internal/leases/imagebuilds.go`). qits-release asks with an
-  `image-build` frame before it gives the step to the step daemon of the container. The runner connects the container to the
-  build network, with a gateway priority below the lease network's, so its default route does not move (qits-5521). Docker
-  before 28 cannot do that: the build runs all the same, and the runner's log says so once. Without an address the step uses
-  its request's own BuildKit.
+  `image-build` frame before it gives the step to the step daemon of the container. Without an address the
+  step uses its request's own BuildKit.
+- **The networks:** the builder runs on `qits-system-runner-build-<id8>`. For a build, the runner connects the builder (which
+  stays) and the container (until the build ends) to `qits-system-runner-shared-<id8>`. The container's default route must
+  not move there: a connection it opens meanwhile would go silent when the build ends (qits-5521). Docker gives the route to
+  the highest gateway priority, so the runner connects with `-1`. An Engine before 28 ignores that; of equal priorities it
+  takes the network whose name sorts first. So `shared` must sort after `leases`, and a new network of a lease before it.
 - **The frames:** `BEGIN` is answered with the address, or with why there is none
   (`OK` without an address), or `REFUSED`: wait and ask again, as for a short disk or a node mirror that is about to go.
   Asked again for a build that has not ended, it answers the address again, also during such a wait. `END` says that the
@@ -212,7 +215,7 @@ have in their environment from their start.
     daemon waits, as at a gate, does not count, nor do zombies and processes that an ended step left behind.
   - Without a step daemon, any process but docker's init and `tail -f /dev/null`: nobody can tell a step from a leftover there.
   - A running image build lease, and a build begun by an `image-build` frame that has not ended, as long as its container
-    runs on the build network.
+    runs on the builder's network.
   - A command that a runner from before qits-5338 started, after an update.
   - A container that docker says nothing about. The host's `ps` must know `-eo pid,ppid,stat,args`; on a host whose `ps` does
     not (busybox), each running release container counts.

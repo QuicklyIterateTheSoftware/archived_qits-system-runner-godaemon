@@ -607,7 +607,7 @@ func (p *Policy) RunNetwork(leaseNetwork string) (string, error) {
 }
 
 // Networks is the networks this policy puts a lease on: the create's, and for
-// IMAGE_BUILD the build network joined before the start.
+// IMAGE_BUILD the network it shares with the builder, joined before the start.
 func (p *Policy) Networks(build *Build, leaseNetwork string) ([]string, error) {
 	run, err := p.RunNetwork(leaseNetwork)
 	if err != nil {

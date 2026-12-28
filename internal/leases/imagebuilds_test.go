@@ -20,7 +20,8 @@ import (
 
 const (
 	step         = "step-1-1"
-	buildNet     = "qits-system-runner-build-r1"
+	buildNet     = "qits-system-runner-shared-r1"
+	oldBuildNet  = "qits-system-runner-build-r1"
 	builderAt    = "tcp://qits-system-runner-buildkitd-r1:1234"
 	sharedByStep = "image build " + step + " of lease " + l1 + " runs"
 )
@@ -139,6 +140,39 @@ func TestABuildJoinsTheSharedBuilderUntilItsEnd(t *testing.T) {
 	b.ends("never-begun")
 	b.begins(step, protocol.StatusOK, "", "ended already")
 	eq(t, false, b.joined())
+}
+
+// qits-5521: the same container joins and leaves for each of its builds. An
+// Engine before 28 gives the default route to the network whose name sorts first.
+func TestTheDefaultRouteOfALeaseStaysOverAllItsBuilds(t *testing.T) {
+	b := newBuildFixture(t)
+	c := b.node.get(lease(l1))
+	for _, on := range [][]string{{leaseNet}, {leaseNet, "qits-private"}} {
+		c.networks = slices.Clone(on)
+		route := slices.Min(on)
+		for _, id := range []string{"a", "b", "c"} {
+			id += "-" + route
+			b.begins(id, protocol.StatusOK, builderAt, "")
+			eq(t, len(on)+1, len(c.networks))
+			eq(t, route, slices.Min(c.networks))
+			b.ends(id)
+			eq(t, on, c.networks)
+		}
+	}
+}
+
+// qits-5521: a build that began under an older runner, which joined its
+// container to the build network, counts while it runs, and leaves both.
+func TestABuildOnAnOlderRunnersNetworkCountsAndLeavesItAtItsEnd(t *testing.T) {
+	b := newBuildFixture(t)
+	b.begins(step, protocol.StatusOK, builderAt, "")
+	c := b.node.get(lease(l1))
+	c.networks = []string{leaseNet, oldBuildNet}
+	eq(t, sharedByStep, b.busy())
+	b.begins(step, protocol.StatusOK, builderAt, "") // asked again
+	eq(t, true, b.joined())
+	b.ends(step)
+	eq(t, []string{leaseNet}, c.networks)
 }
 
 // What an older runner wrote down for a command (<lease>/<exec id>) is another

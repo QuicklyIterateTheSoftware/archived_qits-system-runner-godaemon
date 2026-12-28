@@ -163,7 +163,7 @@ func TestABuildsLayersStayWhileItsRequestIsOpenAndTheLatestOfABaseAfterThat(t *t
 	f.same(t, "nothing is built on it any more", "golang01")
 	left := 0
 	for _, call := range f.fake.Joined() {
-		if strings.HasPrefix(call, "network disconnect ") {
+		if strings.HasPrefix(call, "network disconnect "+shared+" ") {
 			left++
 		}
 	}

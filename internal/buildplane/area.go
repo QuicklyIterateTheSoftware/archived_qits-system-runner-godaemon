@@ -133,7 +133,7 @@ func (a *Area) Checks() []runner.HealthCheck {
 	}}}
 }
 
-// Teardown is the builder, its network and its state volume, in that order.
+// Teardown is the builder, its networks and its state volume, in that order.
 func (a *Area) Teardown() []runner.TeardownItem { return a.base.Names().Teardown() }
 
 // Stop ends nothing: the area has no goroutine.
@@ -141,10 +141,10 @@ func (a *Area) Stop() {}
 
 // --- the leases area's BuildPlane port --------------------------------------------------------
 
-// LeaseNetwork is the build network and the builder's address.
+// LeaseNetwork is the network a lease shares with the builder, and the builder's address.
 func (a *Area) LeaseNetwork() (network, address string) {
 	n := a.base.Names()
-	return n.Network, n.Address()
+	return n.Shared, n.Address()
 }
 
 // BuilderImage is the builder's image.
@@ -159,7 +159,7 @@ func (a *Area) PullBuilderImage(ctx context.Context) string { return a.Plane().P
 // EnsureBuilder brings the builder up under the current plane; "" or why not.
 func (a *Area) EnsureBuilder(ctx context.Context) string { return a.Plane().Ensure(ctx) }
 
-// ConnectBuilder joins a lease container to the build network.
+// ConnectBuilder joins a lease container to the network it shares with the builder.
 func (a *Area) ConnectBuilder(ctx context.Context, container string) string {
 	return a.Plane().Connect(ctx, container)
 }

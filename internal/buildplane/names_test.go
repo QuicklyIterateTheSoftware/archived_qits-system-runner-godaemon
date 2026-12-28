@@ -39,6 +39,7 @@ func TestTheBuilderNetworkAndStateVolumeAreTheTargetsOwn(t *testing.T) {
 	for _, c := range [][2]string{
 		{"qits-system-runner-buildkitd-1a2b3c4d", n.Builder},
 		{"qits-system-runner-build-1a2b3c4d", n.Network},
+		{"qits-system-runner-shared-1a2b3c4d", n.Shared},
 		{"qits-system-runner-buildkitd-state-1a2b3c4d", n.StateVolume},
 		{"tcp://qits-system-runner-buildkitd-1a2b3c4d:1234", n.Address()},
 	} {
@@ -48,10 +49,11 @@ func TestTheBuilderNetworkAndStateVolumeAreTheTargetsOwn(t *testing.T) {
 	}
 }
 
-func TestTheTeardownIsTheBuilderThenItsNetworkThenItsVolume(t *testing.T) {
+func TestTheTeardownIsTheBuilderThenItsNetworksThenItsVolume(t *testing.T) {
 	want := []runner.TeardownItem{
 		{Kind: runner.TeardownContainer, Name: "qits-system-runner-buildkitd-1a2b3c4d"},
 		{Kind: runner.TeardownNetwork, Name: "qits-system-runner-build-1a2b3c4d"},
+		{Kind: runner.TeardownNetwork, Name: "qits-system-runner-shared-1a2b3c4d"},
 		{Kind: runner.TeardownVolume, Name: "qits-system-runner-buildkitd-state-1a2b3c4d"},
 	}
 	if got := mustNames(t, namesTarget).Teardown(); !reflect.DeepEqual(want, got) {
@@ -73,7 +75,7 @@ func randomUUID(t *testing.T) string {
 func TestNoTargetEverNamesThePlatformsBuilderOrItsVolume(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		n := mustNames(t, randomUUID(t))
-		for _, name := range []string{n.Builder, n.Network, n.StateVolume} {
+		for _, name := range []string{n.Builder, n.Network, n.Shared, n.StateVolume} {
 			if strings.HasPrefix(name, "qits-buildkitd") {
 				t.Errorf("%s names the platform's builder", name)
 			}

@@ -66,7 +66,7 @@ func TestABeginAskedAgainAnswersTheAddressAgainUntilTheBuildEnded(t *testing.T) 
 	if n := f.records(t); n != 1 {
 		t.Fatalf("%d records", n)
 	}
-	if n := f.calls("network connect "); n != 3 {
+	if n := f.calls("network connect --gw-priority -1 " + shared + " " + lease1); n != 3 {
 		t.Fatalf("connected %d times", n)
 	}
 	f.Finish(context.Background(), begun)
@@ -110,7 +110,7 @@ func TestTwoBeginsAtOnceMakeOneRecordThatStaysWhenOneJoined(t *testing.T) {
 			}
 			f.fake.Func(func(argv []string) (fakedocker.Answer, bool) {
 				switch {
-				case slices.Contains(argv, "connect"):
+				case slices.Contains(argv, "connect") && slices.Contains(argv, lease1):
 					if <-connects {
 						return fakedocker.Answer{Code: 1, Err: "no such network"}, true
 					}
@@ -153,7 +153,7 @@ func TestAnEndIsKnownAfterARestartAndItsLayersStay(t *testing.T) {
 	f.begin(t, address)
 	f.store.records[0].LastUsedAt = &f.now
 	f.store.users = []string{lease1}
-	if !f.Finish(context.Background(), begun) || f.Runs(begun) || f.calls("network disconnect ") != 1 {
+	if !f.Finish(context.Background(), begun) || f.Runs(begun) || f.calls("network disconnect "+shared+" ") != 1 {
 		t.Fatal("not over, or not off the build network")
 	}
 	f.reload(t) // before End
@@ -209,11 +209,11 @@ func TestTheEndOfOneBuildLeavesTheContainerToTheOther(t *testing.T) {
 		t.Fatal(why)
 	}
 	f.Finish(context.Background(), begun)
-	if f.calls("network disconnect ") != 0 {
+	if f.calls("network disconnect "+shared+" ") != 0 {
 		t.Fatal("the other build lost the builder")
 	}
 	f.End(context.Background(), "l1/e1")
-	if f.calls("network disconnect ") != 1 {
+	if f.calls("network disconnect "+shared+" ") != 1 {
 		t.Fatal("the container stays on the build network")
 	}
 }
@@ -224,7 +224,7 @@ func TestABeginDuringAnEndJoinsAfterIt(t *testing.T) {
 	f.begin(t, address)
 	leaving, goOn := make(chan struct{}), make(chan struct{})
 	f.fake.Func(func(argv []string) (fakedocker.Answer, bool) {
-		if slices.Contains(argv, "disconnect") {
+		if slices.Contains(argv, "disconnect") && slices.Contains(argv, shared) {
 			close(leaving)
 			<-goOn
 		}

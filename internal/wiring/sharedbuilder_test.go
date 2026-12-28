@@ -53,7 +53,7 @@ func TestTheRunnerGivesABuildTheSharedBuilder(t *testing.T) {
 		t.Fatalf("%d builders were started, want 1: %+v", n, r)
 	}
 	if !slices.ContainsFunc(fake.Calls(), func(args []string) bool {
-		return len(args) > 3 && args[0] == "network" && args[1] == "connect" && args[len(args)-2] == "qits-system-runner-build-r1"
+		return len(args) > 3 && args[0] == "network" && args[1] == "connect" && args[len(args)-2] == "qits-system-runner-shared-r1"
 	}) {
 		t.Fatalf("the build's container did not join the builder: %v", fake.Calls())
 	}
