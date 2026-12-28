@@ -40,7 +40,7 @@ type kvmFlag interface{ KVM() bool }
 // BuildPlane is what an IMAGE_BUILD lease needs of the build plane (buildplane:
 // BuildPlane). Missing: an IMAGE_BUILD lease fails, saying the plane is not there.
 type BuildPlane interface {
-	// LeaseNetwork is the build network and the address the builder answers on.
+	// LeaseNetwork is the network a lease shares with the builder, and the address the builder answers on.
 	LeaseNetwork() (network, address string)
 	// BuilderImage is the builder's image, "" for none.
 	BuilderImage() string
@@ -50,7 +50,7 @@ type BuildPlane interface {
 	PullBuilderImage(ctx context.Context) string
 	// EnsureBuilder brings the builder up; "" when it is, else why not.
 	EnsureBuilder(ctx context.Context) string
-	// ConnectBuilder joins a lease container to the build network; "" or why not.
+	// ConnectBuilder joins a lease container to the network it shares with the builder; "" or why not.
 	ConnectBuilder(ctx context.Context, container string) string
 	// RegistryToml is the shared builder's registry tables now; "" for none.
 	RegistryToml() string

@@ -435,8 +435,9 @@ func (n *node) ps(args []string) string {
 	for _, c := range all {
 		ok := true
 		for _, f := range filters {
-			if network, is := strings.CutPrefix(f, "network="); is {
-				ok = ok && c.status == "running" && slices.Contains(c.networks, network)
+			if strings.HasPrefix(f, "network=") {
+				// as docker: on any of the networks that are asked for
+				ok = ok && c.status == "running" && slices.ContainsFunc(c.networks, func(on string) bool { return slices.Contains(filters, "network="+on) })
 				continue
 			}
 			if !strings.HasPrefix(f, "label=") {
@@ -740,7 +741,7 @@ type plane struct {
 }
 
 func (p *plane) LeaseNetwork() (string, string) {
-	return "qits-system-runner-build-r1", "tcp://buildkitd:1234"
+	return "qits-system-runner-shared-r1", "tcp://buildkitd:1234"
 }
 func (p *plane) BuilderImage() string                     { return "moby/buildkit:v0.1" }
 func (p *plane) BuilderImagePresent(context.Context) bool { return p.present }

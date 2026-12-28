@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/edge"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
 )
@@ -26,6 +28,7 @@ const (
 	target  = "r1"
 	builder = "qits-system-runner-buildkitd-r1"
 	network = "qits-system-runner-build-r1"
+	shared  = "qits-system-runner-shared-r1"
 	state   = "qits-system-runner-buildkitd-state-r1"
 	gib     = int64(1024 * 1024 * 1024)
 )
@@ -217,8 +220,8 @@ func TestTheFirstEnsureCreatesTheNetworkTheStateVolumeAndTheBuilder(t *testing.T
 	}
 }
 
-// qits-2270: the builder's only network is the build network; no join follows its run.
-func TestTheBuilderRunsOnTheBuildNetworkAloneAndIsNeverJoinedAfterItsRun(t *testing.T) {
+// qits-2270: the builder starts on the build network; no join follows its run.
+func TestTheBuilderStartsOnTheBuildNetworkAndEnsureJoinsItToNoOther(t *testing.T) {
 	f := newFixture(t)
 	p := f.planeWith(answers([]string{"100.96.0.1", "10.255.255.254"}))
 	f.docker.AnswerFor("network-inspect", network, 1, "", "Error: No such network: "+network)
@@ -315,23 +318,48 @@ func TestTheBuildersIdIsReadOnlyWhenItIsThisRunners(t *testing.T) {
 	}
 }
 
-func TestALeaseIsJoinedToTheBuildNetworkAndAlreadyJoinedCountsAsJoined(t *testing.T) {
+func TestALeaseAndTheBuilderAreJoinedToTheirNetworkAndAlreadyJoinedCountsAsJoined(t *testing.T) {
 	f := newFixture(t)
-	lease := "qits-system-runner-lease-l1-r1"
-	if why := f.plane.Connect(f.ctx, lease); why != "" {
+	f.docker.AnswerFor("network-inspect", shared, 1, "", "Error: No such network: "+shared)
+	if why := f.plane.Connect(f.ctx, lease1); why != "" {
 		t.Fatal(why)
 	}
+	if !f.has("network", "create", "--driver", "bridge", "--label", "qits.system.runner=r1", shared) {
+		t.Errorf("the network was not made: %v", f.docker.Calls())
+	}
 	// Below the lease network's 0, so the lease keeps its default route (qits-5521).
-	if !f.has("network", "connect", "--gw-priority", "-1", network, lease) {
-		t.Errorf("no connect below the lease network's gateway priority: %v", f.docker.Calls())
+	want := [][]string{{"network", "connect", "--gw-priority", "-1", shared, builder},
+		{"network", "connect", "--gw-priority", "-1", shared, lease1}}
+	if got := f.connects(); !reflect.DeepEqual(want, got) {
+		t.Errorf("want %v\n got %v", want, got)
 	}
 	f.docker.Answer("network-connect", 1, "", "Error: endpoint with name x already exists in network")
-	if why := f.plane.Connect(f.ctx, lease); why != "" {
+	if why := f.plane.Connect(f.ctx, lease1); why != "" {
 		t.Errorf("already joined: %s", why)
 	}
-	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
-	if why := f.plane.Connect(f.ctx, lease); why == "" {
-		t.Error("a failed connect passed")
+	for _, missing := range []string{builder, lease1} {
+		f.docker.Answer("network-connect", 0, "", "")
+		f.docker.AnswerFor("network-connect", missing, 1, "", "Error: No such container: x")
+		if why := f.plane.Connect(f.ctx, lease1); !strings.Contains(why, missing) {
+			t.Errorf("a failed connect of %s: %q", missing, why)
+		}
+		f.docker.AnswerFor("network-connect", missing, 0, "", "")
+	}
+}
+
+// Docker's rule for equal gateway priorities (moby, Endpoint.Less): the network
+// whose name sorts first gets the default route. An Engine before 28 has no
+// other one (qits-5521).
+func TestTheNetworkSharedWithTheBuilderSortsAfterEveryOtherOneOfItsContainers(t *testing.T) {
+	n := mustNames(t, namesTarget)
+	own, err := leases.NetworkName(namesTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{own, edge.PrivateNetwork, n.Network} {
+		if n.Shared <= other {
+			t.Errorf("%s takes the default route from %s", n.Shared, other)
+		}
 	}
 }
 
@@ -345,27 +373,23 @@ func (f *fixture) connects() (out [][]string) {
 	return out
 }
 
-func TestADockerCliThatRefusesTheGatewayPriorityStillJoinsTheLeaseAndIsNamedOnce(t *testing.T) {
+func TestADockerCliThatRefusesTheGatewayPriorityStillJoinsTheLease(t *testing.T) {
 	f := newFixture(t)
 	f.docker.Func(func(argv []string) (fakedocker.Answer, bool) {
 		// The answer of docker's CLI before 28.
 		return fakedocker.Answer{Code: 125, Err: "unknown flag: --gw-priority\n\nUsage:  docker network connect [OPTIONS] NETWORK CONTAINER\n"},
 			slices.Contains(argv, "--gw-priority")
 	})
-	lease := "qits-system-runner-lease-l1-r1"
-	for range 2 {
-		if why := f.plane.Connect(f.ctx, lease); why != "" {
-			t.Fatal(why)
+	if why := f.plane.Connect(f.ctx, lease1); why != "" {
+		t.Fatal(why)
+	}
+	for _, name := range []string{builder, lease1} {
+		if !f.has("network", "connect", shared, name) {
+			t.Errorf("%s not joined without the flag: %v", name, f.docker.Calls())
 		}
 	}
-	if !f.has("network", "connect", network, lease) {
-		t.Errorf("not joined without the flag: %v", f.docker.Calls())
-	}
-	if said := f.log.containing("its CLI does not know --gw-priority"); len(said) != 1 {
-		t.Errorf("said %d times, want once: %v", len(said), f.log.all())
-	}
-	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
-	if why := f.plane.Connect(f.ctx, lease); !strings.Contains(why, "No such container") {
+	f.docker.AnswerFor("network-connect", lease1, 1, "", "Error: No such container: x")
+	if why := f.plane.Connect(f.ctx, lease1); !strings.Contains(why, "No such container") {
 		t.Errorf("a failed connect without the flag: %q", why)
 	}
 }
@@ -373,7 +397,7 @@ func TestADockerCliThatRefusesTheGatewayPriorityStillJoinsTheLeaseAndIsNamedOnce
 func TestAnyOtherRefusedConnectIsNotTriedAgain(t *testing.T) {
 	f := newFixture(t)
 	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
-	if why := f.plane.Connect(f.ctx, "qits-system-runner-lease-l1-r1"); why == "" {
+	if why := f.plane.Connect(f.ctx, lease1); why == "" {
 		t.Error("a failed connect passed")
 	}
 	if n := len(f.connects()); n != 1 {
@@ -381,33 +405,31 @@ func TestAnyOtherRefusedConnectIsNotTriedAgain(t *testing.T) {
 	}
 }
 
-// An Engine before 28 takes the request, ignores the priority and says nothing.
-func TestAnEngineThatIgnoresTheGatewayPriorityIsNamedOnce(t *testing.T) {
-	const line = "cannot keep the default route"
-	for version, want := range map[string]int{"27.5.1": 1, "28.0.0": 0, "29.8.1": 0} {
-		t.Run(version, func(t *testing.T) {
-			f := newFixture(t)
-			connect := func() {
-				t.Helper()
-				if why := f.plane.Connect(f.ctx, "qits-system-runner-lease-l1-r1"); why != "" {
-					t.Fatal(why)
-				}
-			}
-			f.docker.Answer("version", 1, "", "Cannot connect to the Docker daemon")
-			connect()
-			if said := f.log.containing(line); len(said) != 0 {
-				t.Errorf("said without knowing the version: %v", said)
-			}
-			f.docker.Answer("version", 0, version+"\n", "")
-			connect()
-			connect()
-			if said := f.log.containing(line); len(said) != want {
-				t.Errorf("said %d times, want %d: %v", len(said), want, f.log.all())
-			}
-			if n := len(f.docker.CallsOf("version")); n != 2 {
-				t.Errorf("asked for the version %d times, want until it is known: 2", n)
-			}
-		})
+func TestALeaseLeavesTheBuildNetworkToo(t *testing.T) {
+	f := newFixture(t)
+	f.docker.AnswerFor("network-disconnect", lease1, 1, "", "Error response from daemon: container c1 is not connected to the network x")
+	if why := f.plane.Leave(f.ctx, lease1); why != "" {
+		t.Error(why)
+	}
+	for _, on := range []string{shared, network} {
+		if !f.has("network", "disconnect", on, lease1) {
+			t.Errorf("still on %s: %v", on, f.docker.Calls())
+		}
+	}
+	f.docker.AnswerFor("network-disconnect", lease1, 1, "", "Cannot connect to the Docker daemon")
+	if why := f.plane.Leave(f.ctx, lease1); !strings.Contains(why, "Cannot connect") {
+		t.Errorf("a failed leave: %q", why)
+	}
+}
+
+func TestTheUsersAreTheContainersOnEitherNetworkOfTheBuilder(t *testing.T) {
+	f := newFixture(t)
+	f.docker.Answer("ps", 0, builder+"\n"+lease1+"\n", "")
+	if users, known := f.plane.Users(f.ctx); !known || !slices.Equal(users, []string{lease1}) {
+		t.Errorf("%v %v", users, known)
+	}
+	if !f.has("ps", "--format", "{{.Names}}", "--filter", "network="+shared, "--filter", "network="+network) {
+		t.Errorf("asked %v", f.docker.Calls())
 	}
 }
 

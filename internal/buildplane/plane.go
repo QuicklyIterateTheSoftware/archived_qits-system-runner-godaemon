@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
@@ -25,13 +24,16 @@ import (
 //
 //   - builder qits-system-runner-buildkitd-<id8>, also its address on the
 //     build network (tcp://qits-system-runner-buildkitd-<id8>:1234);
-//   - network qits-system-runner-build-<id8>, a bridge every image build lease joins;
+//   - network qits-system-runner-build-<id8>, a bridge the builder runs on, and
+//     whose gateway the node's image cache binds;
+//   - network qits-system-runner-shared-<id8>, a bridge the builder and every
+//     container that builds on it join (qits-5521; the build network before);
 //   - state volume qits-system-runner-buildkitd-state-<id8>, its content store.
 //
 // Never qits-buildkitd or qits-buildkitd-state (qits-containers' platform
 // builder). Started on the first image build lease, not at boot. Ownership is
 // the stamp label qits.system.runner.buildkitd, never the owner label. One
-// fixed privileged docker run, no join after it (qits-2270). Under a memory
+// fixed privileged docker run on the build network (qits-2270). Under a memory
 // cap (qits-2503, qits-3957), raised in place, never lowered under a running
 // build. Never replaced under a running build (qits-2260). Through the node's
 // image cache first (qits-3005).
@@ -41,6 +43,10 @@ const (
 	Builder = "buildkitd"
 	// NetworkPurpose is the build network's purpose. Java: BuildPlane.NETWORK.
 	NetworkPurpose = "build"
+	// SharedPurpose is the purpose of the network the builder shares with the
+	// containers that build on it. Its name must sort after every other network
+	// of those: after leases.NetworkPurpose, and after qits-private (Connect).
+	SharedPurpose = "shared"
 	// State is the state volume's purpose. Java: BuildPlane.STATE.
 	State = "buildkitd-state"
 	// Port is the port buildkitd listens on for the leases.
@@ -81,9 +87,9 @@ var (
 // IPv4 reports whether s is an IPv4 address literal. Java: NodeMirrorPlane.IPV4.
 func IPv4(s string) bool { return ipv4.MatchString(s) }
 
-// Names are the three names of one target's build plane. Java: BuildPlane.Names.
+// Names are the names of one target's build plane. Java: BuildPlane.Names.
 type Names struct {
-	Builder, Network, StateVolume string
+	Builder, Network, Shared, StateVolume string
 }
 
 // NamesOf derives them; an error if a derivation ever spelled a platform name.
@@ -96,10 +102,13 @@ func NamesOf(targetID string) (Names, error) {
 	if n.Network, err = identity.NodeName(targetID, NetworkPurpose); err != nil {
 		return n, err
 	}
+	if n.Shared, err = identity.NodeName(targetID, SharedPurpose); err != nil {
+		return n, err
+	}
 	if n.StateVolume, err = identity.NodeName(targetID, State); err != nil {
 		return n, err
 	}
-	for _, name := range []string{n.Builder, n.Network, n.StateVolume} {
+	for _, name := range []string{n.Builder, n.Network, n.Shared, n.StateVolume} {
 		if PlatformNames[name] || !strings.HasPrefix(name, identity.NamePrefix+"-") {
 			return n, fmt.Errorf("%s is not this runner's to create", name)
 		}
@@ -110,11 +119,12 @@ func NamesOf(targetID string) (Names, error) {
 // Address is what an image build lease is handed as BUILDKIT_HOST.
 func (n Names) Address() string { return "tcp://" + n.Builder + ":" + strconv.Itoa(Port) }
 
-// Teardown is the container, then its network, then its volume.
+// Teardown is the container, then its networks, then its volume.
 func (n Names) Teardown() []runner.TeardownItem {
 	return []runner.TeardownItem{
 		{Kind: runner.TeardownContainer, Name: n.Builder},
 		{Kind: runner.TeardownNetwork, Name: n.Network},
+		{Kind: runner.TeardownNetwork, Name: n.Shared},
 		{Kind: runner.TeardownVolume, Name: n.StateVolume},
 	}
 }
@@ -516,16 +526,20 @@ func (p *Plane) run(ctx context.Context, argv []string, err error) runner.Docker
 // EnsureNetwork makes the build network when docker says it is absent; "" when
 // it is there, else why not. Ensure's first step, and the node mirror's (qits-3005).
 func (p *Plane) EnsureNetwork(ctx context.Context) string {
-	n := p.Network(ctx)
+	return p.ensureNetwork(ctx, p.names.Network)
+}
+
+func (p *Plane) ensureNetwork(ctx context.Context, name string) string {
+	n := p.networkSeen(ctx, name)
 	if n.Presence == Unknown {
-		return "docker could not say whether " + p.names.Network + " exists: " + n.Detail
+		return "docker could not say whether " + name + " exists: " + n.Detail
 	}
 	if n.Presence == Absent {
 		argv, err := p.docker.Argv.BridgeNetworkCreate([]docker.KeyValue{{Key: identity.OwnerLabel(), Value: p.targetID}},
-			nil, p.names.Network)
+			nil, name)
 		created := p.run(ctx, argv, err)
 		if !created.OK() && !strings.Contains(created.Detail(), "already exists") {
-			return "could not create the build network " + p.names.Network + ": " + created.Detail()
+			return "could not create the build network " + name + ": " + created.Detail()
 		}
 	}
 	return ""
@@ -535,7 +549,7 @@ func (p *Plane) EnsureNetwork(ctx context.Context) string {
 // configured stamp: "" when an image build lease may start, else why not. One
 // at a time per base plane (a second caller waits, as Java's synchronized,
 // but gives up when its ctx ends). A stale builder is replaced only when no
-// image build lease is on the build network (qits-2260).
+// image build lease is on the builder's networks (qits-2260).
 func (p *Plane) Ensure(ctx context.Context) string {
 	select {
 	case p.shared.flight <- struct{}{}:
@@ -590,7 +604,7 @@ func (p *Plane) ensure(ctx context.Context) string {
 					}
 					p.log.Info(fmt.Sprintf("system-runner keeps its stale builder while %s: stamp %s, configured %s,"+
 						" changed %s; it is replaced once no image build lease is on %s",
-						who, b.Stamp, stamp, p.Changes(b.Stamp, dns, r), p.names.Network))
+						who, b.Stamp, stamp, p.Changes(b.Stamp, dns, r), p.names.Shared))
 				}
 				if p.RaiseInPlace(ctx, r) {
 					sh.capInPlace = pair
@@ -628,22 +642,21 @@ func (p *Plane) ensure(ctx context.Context) string {
 }
 
 // shared is the state every plane of one base carries: Ensure's one-at-a-time
-// slot, the stale pairs logged or raised in place, and whether docker's gateway
-// priority has been looked at.
+// slot, and the stale pairs logged or raised in place.
 type shared struct {
 	flight     chan struct{}
 	deferred   string
 	capInPlace string
-	gwChecked  atomic.Bool
 }
 
-// Users is the running containers on the build network besides the builder;
-// known false when docker does not answer (the builder is then in use).
+// Users is the running containers on the builder's networks besides the builder;
+// known false when docker does not answer (the builder is then in use). On the
+// build network are those an older runner joined. Docker lists what is on either.
 func (p *Plane) Users(ctx context.Context) ([]string, bool) {
-	argv, err := p.docker.Argv.PsFormatFirst(false, "{{.Names}}", []string{"network=" + p.names.Network})
+	argv, err := p.docker.Argv.PsFormatFirst(false, "{{.Names}}", []string{"network=" + p.names.Shared, "network=" + p.names.Network})
 	listed := p.run(ctx, argv, err)
 	if !listed.OK() {
-		p.log.Warn(fmt.Sprintf("system-runner cannot list the containers on %s: %s", p.names.Network, listed.Detail()))
+		p.log.Warn(fmt.Sprintf("system-runner cannot list the containers on %s: %s", p.names.Shared, listed.Detail()))
 		return nil, false
 	}
 	users := []string{}
@@ -766,7 +779,7 @@ func (p *Plane) RaiseInPlace(ctx context.Context, r RunningBuilder) bool {
 		before = strconv.FormatInt(*r.MemorySwap, 10)
 	}
 	p.log.Info(fmt.Sprintf("system-runner raised its stale builder's memory cap in place: %d -> %d (memory-swap %s ->"+
-		" %d); the builder is still replaced once no image build lease is on %s", r.Memory, limit, before, swap, p.names.Network))
+		" %d); the builder is still replaced once no image build lease is on %s", r.Memory, limit, before, swap, p.names.Shared))
 	return true
 }
 
@@ -866,58 +879,56 @@ func (p *Plane) RunArgv(stamp string, dns []string) ([]string, error) {
 		Build())
 }
 
-// gwPriorityEngine is the first docker Engine that knows a network's gateway
-// priority (API 1.48). An older one ignores it and says nothing.
-const gwPriorityEngine = 28
-
-// Connect joins a lease container to the build network; "already exists" is
-// joined. The build network's gateway priority is below every other network's
-// 0, so the container's default route stays where it is. By docker's rule for
-// equal priorities it would go to the network whose name sorts first, the build
-// network; what the container then connects to dies without a word when it
-// leaves the build network (qits-5521).
+// Connect joins the builder and a lease container to the network the two share;
+// "already exists" is joined. The builder each time, as Ensure may have made it
+// anew. It does not wait for Ensure's slot: a slow start of the builder holds up
+// only the lease that needs it.
+//
+// The container's default route must stay where it is: what it connects to over
+// this network dies without a word when it leaves it (qits-5521). Docker gives
+// the route to the network of the highest gateway priority, and of equal ones to
+// the one whose name sorts first. An Engine before 28 knows no priority and says
+// nothing, so the name alone has to do there (SharedPurpose). For the builder the
+// same holds: its route stays on the build network.
 func (p *Plane) Connect(ctx context.Context, container string) string {
-	plain, err := p.docker.Argv.NetworkConnect(p.names.Network, container)
+	if why := p.ensureNetwork(ctx, p.names.Shared); why != "" {
+		return why
+	}
+	for _, name := range []string{p.names.Builder, container} {
+		if why := p.join(ctx, name); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+func (p *Plane) join(ctx context.Context, container string) string {
+	plain, err := p.docker.Argv.NetworkConnect(p.names.Shared, container)
 	argv := plain
 	if err == nil {
 		argv = slices.Insert(slices.Clone(plain), len(plain)-2, "--gw-priority", "-1")
 	}
 	joined := p.run(ctx, argv, err)
-	refused := !joined.OK() && strings.Contains(joined.Detail(), "unknown flag: --gw-priority")
-	if refused {
+	if !joined.OK() && strings.Contains(joined.Detail(), "unknown flag: --gw-priority") {
 		joined = p.run(ctx, plain, nil)
 	}
 	if !joined.OK() && !strings.Contains(joined.Detail(), "already exists") {
-		return "could not connect " + container + " to " + p.names.Network + ": " + joined.Detail()
+		return "could not connect " + container + " to " + p.names.Shared + ": " + joined.Detail()
 	}
-	p.checkGwPriority(ctx, refused)
 	return ""
 }
 
-// checkGwPriority logs once that docker does not keep the default route of the
-// containers on the build network: its CLI refused the flag, or its Engine is
-// too old for it. The Engine is asked until it has answered once.
-func (p *Plane) checkGwPriority(ctx context.Context, refused bool) {
-	why := "its CLI does not know --gw-priority"
-	if !refused {
-		if p.shared.gwChecked.Load() {
-			return
+// Leave takes a lease container off the builder's networks: the shared one, and
+// the build network, which an older runner joined it to. "" or why not.
+func (p *Plane) Leave(ctx context.Context, container string) string {
+	var failed []string
+	for _, network := range []string{p.names.Shared, p.names.Network} {
+		argv, err := p.docker.Argv.NetworkDisconnect(network, container)
+		if left := p.run(ctx, argv, err); !left.OK() && !Gone(left) && !strings.Contains(left.Detail(), "is not connected") {
+			failed = append(failed, left.Detail())
 		}
-		major := p.docker.ReadEngineMajor(ctx, p.InspectDeadline())
-		if major == nil {
-			return
-		}
-		if *major >= gwPriorityEngine {
-			p.shared.gwChecked.Store(true)
-			return
-		}
-		why = "its Engine is version " + strconv.Itoa(*major)
 	}
-	if !p.shared.gwChecked.Swap(true) {
-		p.log.Warn("system-runner cannot keep the default route of a container that joins the build network: " + why +
-			", and docker " + strconv.Itoa(gwPriorityEngine) + " is needed. A connection the container opens during an image " +
-			"build can go silent when the build ends (qits-5521)")
-	}
+	return strings.Join(failed, "; ")
 }
 
 // Builder is the builder's presence, stamp and state: read-only, one inspect,
@@ -971,8 +982,10 @@ func (p *Plane) BuilderID(ctx context.Context) string {
 }
 
 // Network is the build network's presence and driver: one network inspect.
-func (p *Plane) Network(ctx context.Context) NetworkSeen {
-	inspected := p.docker.Run(ctx, p.docker.Argv.SwarmNetworkInspect(p.names.Network, "{{.Driver}}"))
+func (p *Plane) Network(ctx context.Context) NetworkSeen { return p.networkSeen(ctx, p.names.Network) }
+
+func (p *Plane) networkSeen(ctx context.Context, name string) NetworkSeen {
+	inspected := p.docker.Run(ctx, p.docker.Argv.SwarmNetworkInspect(name, "{{.Driver}}"))
 	if !inspected.OK() {
 		if Gone(inspected) {
 			return NetworkSeen{Presence: Absent}

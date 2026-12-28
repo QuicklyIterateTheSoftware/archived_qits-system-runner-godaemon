@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,7 +37,7 @@ type Keeper struct {
 	reserve int64
 
 	cleaning sync.Mutex
-	// network is held over a container's joining or leaving of the build
+	// network is held over a container's joining or leaving of the builder's
 	// network, so that the end of one build takes no other's container off.
 	// Taken before mu.
 	network sync.Mutex
@@ -237,7 +236,7 @@ func (k *Keeper) Runs(exec string) bool {
 }
 
 // Building is the builds that have not ended and whose container runs on the
-// build network, of those whose id is says; one whose container went is none.
+// builder's network, of those whose id is says; one whose container went is none.
 // While docker does not say who is on it, all that have not ended.
 func (k *Keeper) Building(ctx context.Context, is func(exec string) bool) []string {
 	k.mu.Lock()
@@ -257,7 +256,7 @@ func (k *Keeper) Building(ctx context.Context, is func(exec string) bool) []stri
 }
 
 // Finish says that the build exec is over: written down, and its container
-// taken off the build network, before it returns. It reports whether End is
+// taken off the builder's network, before it returns. It reports whether End is
 // still to be called, which reads the builder's store and may take minutes;
 // when nobody does, the next clean-up makes up for it (settle). Asked again,
 // it takes the container off again.
@@ -279,7 +278,7 @@ func (k *Keeper) Finish(ctx context.Context, exec string) bool {
 	return owed
 }
 
-// leave takes container off the build network when no build runs in it.
+// leave takes container off the builder's network when no build runs in it.
 func (k *Keeper) leave(ctx context.Context, container string) {
 	k.network.Lock()
 	defer k.network.Unlock()
@@ -289,14 +288,12 @@ func (k *Keeper) leave(ctx context.Context, container string) {
 	if busy {
 		return
 	}
-	p := k.plane()
-	argv, err := k.docker.Argv.NetworkDisconnect(p.Names().Network, container)
-	if left := p.run(ctx, argv, err); !left.OK() && !Gone(left) && !strings.Contains(left.Detail(), "is not connected") {
-		k.log.Warn("system-runner could not take " + container + " off the build network: " + left.Detail())
+	if why := k.plane().Leave(ctx, container); why != "" {
+		k.log.Warn("system-runner could not take " + container + " off the builder's network: " + why)
 	}
 }
 
-// End notes the layers the build exec used, takes its container off the build
+// End notes the layers the build exec used, takes its container off the builder's
 // network when no other build runs in it, and deletes what nothing needs.
 func (k *Keeper) End(ctx context.Context, exec string) {
 	k.cleaning.Lock()
@@ -485,7 +482,7 @@ func (k *Keeper) keep(records []Record) (map[string]bool, string) {
 }
 
 // lostAfter is how long a build may be on record without its container on the
-// build network: Begin records it first and then connects it.
+// builder's network: Begin records it first and then connects it.
 const lostAfter = 10 * time.Minute
 
 // settle ends the builds whose container went without a word, and those whose
