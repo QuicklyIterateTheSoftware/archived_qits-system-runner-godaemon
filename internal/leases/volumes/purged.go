@@ -263,6 +263,7 @@ func (w *ReleaseWork) deleted(ctx context.Context, image, entry string, listed b
 		}
 		return false
 	}
+	w.storeOut(ctx, image, workKey, entry, deadline)
 	if r := w.inKeeper(ctx, image, Remove, deadline, entry); !r.OK() {
 		return failed(names.Brief(r.Detail()))
 	}

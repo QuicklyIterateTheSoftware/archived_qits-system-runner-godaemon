@@ -106,6 +106,8 @@ type ReleaseWork struct {
 	unlisted bool
 	// goSwept is when SweepGo last deleted; SweepGo's alone.
 	goSwept time.Time
+	// storesSwept is when SweepStores last looked; SweepStores' alone.
+	storesSwept time.Time
 	// left is the listed entries that are not deleted yet; Sweep's alone.
 	left []string
 }
@@ -394,6 +396,7 @@ func (w *ReleaseWork) makeDirectory(ctx context.Context, image, workKey string, 
 		return "could not make the release work directory " + workKey + ": " + names.Brief(r.Detail())
 	}
 	w.set(w.moved, workKey, false)
+	w.storeIn(ctx, image, workKey, deadline)
 	return ""
 }
 
