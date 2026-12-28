@@ -190,6 +190,56 @@ func TestAnAbsentVolumeIsAsGoodAsARemovedOne(t *testing.T) {
 	check(t, index(f.allCalls(), []string{"rm", "-f", helperID}) >= 0)
 }
 
+// qits-5607: a swarm manager has words of its own for a volume that is gone.
+// Everything else that is no removal leaves the helper standing.
+func TestOnlyDockersOwnWordsMeanAVolumeIsGone(t *testing.T) {
+	const labelled = "qits-system-runner-dot-claude-r1"
+	refused := func(words string) docker.Separated { return docker.Separated{ExitCode: 1, StderrTail: words} }
+	for _, volume := range []string{labelled, stateVolume} {
+		for name, c := range map[string]struct {
+			answer docker.Separated
+			gone   bool
+		}{
+			"swarm manager": {refused("Error response from daemon: volume " + volume + " not found\nexit status 1"), true},
+			"plain daemon":  {refused("Error response from daemon: get " + volume + ": no such volume"), true},
+
+			"dead socket": {refused("failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is" +
+				" correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory"), false},
+			"timeout": {docker.Separated{ExitCode: -1, TimedOut: true,
+				StderrTail: "Error response from daemon: volume " + volume + " not found"}, false},
+			"docker did not start": {docker.Separated{ExitCode: -1, StderrTail: "volume " + volume + " not found"}, false},
+			"no docker binary":     {docker.Separated{ExitCode: 127, StderrTail: "sh: docker: not found"}, false},
+			"driver not found": {refused("Error response from daemon: remove " + volume +
+				": error while checking if volume is in use: plugin \"nfs\" not found"), false},
+			"no words": {refused(""), false},
+		} {
+			t.Run(volume+"/"+name, func(t *testing.T) {
+				f := newFakeDocker()
+				f.volume(labelled, map[string]string{"qits.system.runner": "r1"})
+				f.volume(stateVolume, map[string]string{})
+				f.wrap = func(args []string, s docker.Separated) docker.Separated {
+					if verbOf(args) == "volume-rm" && contains(args, volume) {
+						return c.answer
+					}
+					return s
+				}
+				code, said := finish(f, stateVolume, nil)
+				all := strings.Join(said, "\n")
+				equal(t, c.gone, code == 0, all)
+				equal(t, c.gone, strings.Contains(all, "removed the ") && !strings.Contains(all, "could not remove the "), all)
+				equal(t, c.gone, index(f.allCalls(), []string{"rm", "-f", helperID}) >= 0, "the helper goes only when all is gone")
+				tries := 0
+				for _, call := range f.callsOf("volume") {
+					if contains(call, volume) {
+						tries++
+					}
+				}
+				equal(t, map[bool]int{true: 1, false: fastHelper.VolumeAttempts}[c.gone], tries, "tries")
+			})
+		}
+	}
+}
+
 func TestAListingThatFailsLeavesTheHelperStanding(t *testing.T) {
 	f := newFakeDocker()
 	f.answerFor("ps", "label=qits.system.runner=r1", 1, "", "Cannot connect to the daemon")

@@ -191,7 +191,7 @@ func removeVolume(ctx context.Context, d *runner.Docker, volume, what string, ti
 	var gone runner.DockerResult
 	for attempt := 0; attempt < max(1, timing.VolumeAttempts); attempt++ {
 		gone = d.Run(ctx, argv)
-		if gone.OK() || strings.Contains(strings.ToLower(gone.Detail()), "no such volume") {
+		if gone.OK() || runner.Absent(gone) {
 			say("removed the " + what + " " + volume)
 			return true
 		}
