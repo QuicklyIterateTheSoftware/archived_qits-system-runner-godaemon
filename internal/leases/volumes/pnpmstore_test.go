@@ -84,7 +84,11 @@ func TestAStoreIsHandedFromRequestToRequestWithoutWhatWasNotUsed(t *testing.T) {
 	if err := os.Mkdir(second, 0o777); err != nil {
 		t.Fatal(err)
 	}
+	write(t, "half", root, ".pnpm", ".in.rel-qlana-rr-2", "pnpm", "left") // by one that was cut off
 	runs(t, "linked\n", StoreIn, root, "rel-qlana-rr-2", "qlana")
+	if isThere(second, "cache", "pnpm", "left") || isThere(root, ".pnpm", ".in.rel-qlana-rr-2") {
+		t.Fatal("made anew, and moved whole")
+	}
 	if !same(t, filepath.Join(files(second), "00", "aa"), filepath.Join(store, "files", "00", "aa")) {
 		t.Fatal("a package is linked")
 	}

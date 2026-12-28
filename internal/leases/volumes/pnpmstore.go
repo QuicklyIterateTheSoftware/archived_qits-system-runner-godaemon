@@ -42,23 +42,32 @@ const storesNoLink = "s=" + Stores + "\n" +
 	"if [ -L \"$s\" ]; then echo \"$s is a symlink\" >&2; exit 1; fi\n"
 
 // StoreIn is `sh -c StoreIn sh <key> <store>` in the keeper: a new request's
-// store, linked to its repository's. pnpm's index is copied, since pnpm writes
-// it, and first: one that is cut off leaves files missing, which pnpm fetches.
+// store, linked to its repository's. It is made beside the stores, where no
+// request reaches, and moved to its place whole: one that is cut off never
+// writes where the request already works. pnpm's index is copied, since pnpm
+// writes it, and first: files that are missing pnpm fetches.
+//
+// The files stay the step user's and writable: Linux lets nobody link a file of
+// another's that they may not write. The platform trusts its own pipeline's
+// code, as with the Go cache; a file changed by accident pnpm finds by its hash.
 const StoreIn = "set -e\n" + storesNoLink +
-	"s=$s/$2\n" +
 	"c=" + Root + "/$1/cache\n" +
+	"n=$s/.in.$1\n" +
+	"s=$s/$2\n" +
 	"if [ ! -d \"$s\" ] || [ -L \"$s\" ] || [ -e \"$c\" ] || [ -L \"$c\" ]; then exit 0; fi\n" +
+	"rm -rf -- \"$n\"\n" +
 	"umask 0\n" +
-	"mkdir \"$c\" \"$c/pnpm\"\n" +
+	"mkdir \"$n\" \"$n/pnpm\"\n" +
 	"for v in \"$s\"/v*; do\n" +
 	"  if [ ! -d \"$v/files\" ] || [ -L \"$v\" ]; then continue; fi\n" +
-	"  t=$c/pnpm/${v##*/}\n" +
+	"  t=$n/pnpm/${v##*/}\n" +
 	"  mkdir \"$t\"\n" +
 	"  for f in \"$v\"/*; do\n" +
 	"    if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then cp -a \"$f\" \"$t/\"; fi\n" +
 	"  done\n" +
 	"  cp -al \"$v/files\" \"$t/\"\n" +
 	"done\n" +
+	"mv -- \"$n\" \"$c\"\n" +
 	"echo linked\n"
 
 // StoreOut is `sh -c StoreOut sh <entry> <store>` in the keeper, before Remove:
