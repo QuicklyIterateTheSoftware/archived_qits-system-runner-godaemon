@@ -3,6 +3,7 @@ package nodemirror
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"time"
 )
@@ -48,6 +49,8 @@ type told struct {
 	known  bool
 	reason string
 	until  time.Time
+	// since is when a reason was first written, until the file is emptied.
+	since time.Time
 	// said is the causes warned of, by file, since its last write that worked.
 	said map[string]map[string]bool
 }
@@ -79,6 +82,7 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 // tellWaits brings ReleaseWaitsFile to what holds now: written when the reason
 // changed, or when the file has less than half of the time there is to give:
 // so also right before the stop, as the swap may take longer than its hold. The end of a pass also writes over what a helper that timed out may write late.
+// Once it is empty again the log says how long the steps were told to wait (qits-5579).
 func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	now := a.env.Clock()
 	reason, until := a.releaseWaitsUntil(now)
@@ -101,6 +105,18 @@ func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	t.known = a.tell(ctx, ReleaseWaitsTold, content)
 	if !t.known {
 		return
+	}
+	written := a.env.Clock()
+	switch {
+	case reason != "" && t.since.IsZero():
+		t.since = written
+	case reason == "" && !t.since.IsZero():
+		if t.until.Before(written) {
+			written = t.until // the steps went on by the file's own time
+		}
+		a.log.Info(fmt.Sprintf("system-runner's release steps no longer wait for its node mirror, %s after they were told to",
+			written.Sub(t.since).Round(time.Second)))
+		t.since = time.Time{}
 	}
 	t.reason, t.until = reason, until
 	if again {

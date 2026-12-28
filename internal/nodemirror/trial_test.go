@@ -222,3 +222,34 @@ func TestTheLooksAreCloseTogetherUntilTheNewMirrorIsRouted(t *testing.T) {
 	f.on(bumped())
 	eq(t, nodemirror.LookEvery, f.a.UntilLook(nodemirror.LookEvery))
 }
+
+// qits-5579: docker starts the bad image, says that it did not, and then does nothing more.
+func TestABadImageThatStartedUnseenIsTakenBackToo(t *testing.T) {
+	f, n := idle(t)
+	n.sick[newImg] = true
+	lies := true
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		key := fakedocker.Key(args)
+		mirrors := key == "create" || (key == "start" || key == "rm") && args[len(args)-1] == mirrorName
+		if !lies || !mirrors || n.runs() != f.stamp(bumped(), gateway) {
+			return fakedocker.Answer{}, false
+		}
+		if key == "start" {
+			n.answer(args)
+		}
+		return fakedocker.Answer{Code: 1, Err: "timeout"}, true
+	})
+	f.on(bumped())
+	lies = false
+	eq(t, f.stamp(bumped(), gateway), n.runs())
+	eq(t, "running", n.status)
+
+	f.on(bumped()) // it is found, and has its time from now on
+	f.goOn(nodemirror.TrialMax - time.Second)
+	f.on(bumped())
+	eq(t, f.stamp(bumped(), gateway), n.runs())
+	f.goOn(time.Second)
+	f.on(bumped())
+
+	f.serves(n, on())
+}

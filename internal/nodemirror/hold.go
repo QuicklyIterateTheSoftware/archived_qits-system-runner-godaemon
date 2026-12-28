@@ -111,7 +111,8 @@ func (a *Area) UseReaders(r Readers) {
 // Until then a node that is busy is only looked at. The hold begins when nothing
 // runs, or at the limit, and it is looked again after that: what starts between
 // a look and the stop would lose its mirror. At the limit it stays on until
-// nothing runs, for HoldMax at most.
+// nothing runs, for HoldMax at most. Once the hold is over by the clock it is
+// always "not yet".
 func (a *Area) mayStop(ctx context.Context, seen Seen, patience time.Duration) string {
 	a.mu.Lock()
 	readers := a.readers
@@ -153,20 +154,15 @@ func (a *Area) mayStop(ctx context.Context, seen Seen, patience time.Duration) s
 	waits := a.busy(ctx, readers)
 	now = a.env.Clock()
 	waited := now.Sub(since).Round(time.Second)
-	drained := limit && (waits == "" || now.Sub(began) >= HoldMax)
-	if drained {
-		a.mu.Lock()
-		a.wait.since = time.Time{} // a stop that fails has the whole wait again, instead of a hold at every look
-		a.mu.Unlock()
-	}
+	drained := limit && now.Sub(began) >= HoldMax
 	switch {
-	case waits == "" && (drained || a.holding()):
+	case !a.holding():
+		return "docker took too long to say what runs" // the hold is over by the clock: a step may have started
+	case waits == "":
 		if !first {
 			a.log.Info(fmt.Sprintf("system-runner stops its node mirror after %s: no release step and no image build runs any more", waited))
 		}
 		return ""
-	case waits == "":
-		return "docker took too long to say that nothing runs" // the hold is over by the clock: a step may have started
 	case drained:
 		a.log.Warn(fmt.Sprintf("system-runner stops its node mirror after %s although %s: what reads through it now may fail",
 			waited, waits))
@@ -204,7 +200,9 @@ func (a *Area) endWait() {
 	}
 }
 
-// endHold is a pass's end: a hold it did not ask for is over.
+// endHold is a pass's end: a hold it did not ask for is over. After a drain
+// that left the mirror there the whole wait begins again: the old one serves,
+// and the node works in between (qits-5579).
 func (a *Area) endHold() {
 	a.endResetHold()
 	a.endWait()
@@ -215,9 +213,10 @@ func (a *Area) endHold() {
 	if asked || a.hold.since.IsZero() {
 		return
 	}
-	a.log.Info(fmt.Sprintf("system-runner's release steps and image builds no longer wait for the end of its node mirror, %s after they began to",
-		a.env.Clock().Sub(a.hold.since).Round(time.Second)))
 	a.hold.since = time.Time{}
+	if a.hold.most != SwapMax {
+		a.wait.since = time.Time{}
+	}
 }
 
 // endResetHold ends a reset's hold that this pass did not ask for, or whose

@@ -36,7 +36,7 @@ const (
 // trial is the image that is tried, or failed; written by a pass alone, under Area.mu.
 type trial struct {
 	image, before string
-	// began is when its mirror was started, until it is healthy.
+	// began is when its mirror was started, or first seen when docker said it was not, until it is healthy.
 	began time.Time
 	// until is set for one that failed: the image before runs until then. why is what happened.
 	until time.Time
@@ -126,14 +126,19 @@ func (a *Area) tryOut(ctx context.Context, cfg protocol.NodeMirror, built Desire
 // tried ends the trial of a mirror that is healthy: "", also while it has time
 // left; else why it failed.
 func (a *Area) tried(seen Seen) string {
-	if a.trial.began.IsZero() {
+	t := a.trial
+	if t.before == "" || !t.until.IsZero() {
 		return ""
+	}
+	if t.began.IsZero() { // docker said that its start had failed (qits-5579)
+		t.began = a.env.Clock()
+		a.setTrial(t)
 	}
 	if seen.Healthy() {
 		a.setTrial(trial{})
 		return ""
 	}
-	if took := a.env.Clock().Sub(a.trial.began); took >= TrialMax {
+	if took := a.env.Clock().Sub(t.began); took >= TrialMax {
 		return fmt.Sprintf("it was %s after %s", seen.State(), took.Round(time.Second))
 	}
 	return ""

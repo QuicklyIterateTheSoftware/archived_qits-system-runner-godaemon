@@ -199,14 +199,22 @@ var clientPort = regexp.MustCompile(`:[0-9]+->`)
 // replacementHere is whether cfg's image is on the node, asked before the old
 // mirror is touched (qits-5049). While it is not, one pull of it runs beside
 // the passes, started again by the first pass after it failed; a pull of an
-// image no longer wanted ends. Never waits for a pull.
+// image no longer wanted ends. Never waits for a pull. Only docker's word that
+// there is no such image starts one: any other failure changes nothing (qits-5579).
 func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) bool {
 	image, last := str(cfg.Image), a.pulling
 	if last != nil && last.image != image {
 		last.cancel()
 		a.pulling, last = nil, nil
 	}
-	if a.Present(ctx, image) {
+	argv, err := a.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
+	asked := a.run(ctx, argv, err)
+	if !asked.OK() && !runner.Absent(asked) {
+		a.unanswered()
+		a.log.Warn(fmt.Sprintf("system-runner does not know whether its node mirror's image %s is here: %s", image, names.Brief(asked.Detail())))
+		return false
+	}
+	if asked.OK() {
 		if last != nil && len(last.said) > 0 {
 			a.log.Info(fmt.Sprintf("system-runner has its node mirror's image %s now", image))
 		}

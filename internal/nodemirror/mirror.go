@@ -851,25 +851,26 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		}
 		return
 	}
+	// A network docker does not tell of says nothing about the mirror that runs: it stays routed (qits-5579).
 	if network := a.network.Ensure(ctx); network != "" {
-		a.setBuilt(nil)
+		a.unanswered()
 		a.log.Warn("system-runner runs no node mirror: " + network)
 		return
 	}
 	gateway := a.Gateway(ctx, a.network.Name())
 	if gateway == "" {
-		a.setBuilt(nil)
+		a.unanswered()
 		return
 	}
 	buildGateway := ""
 	if cfg.Images {
 		if no := a.plane.EnsureNetwork(ctx); no != "" {
-			a.setBuilt(nil)
+			a.unanswered()
 			a.log.Warn("system-runner runs no node mirror: " + no)
 			return
 		}
 		if buildGateway = a.Gateway(ctx, a.imagesNetwork); buildGateway == "" {
-			a.setBuilt(nil)
+			a.unanswered()
 			return
 		}
 	}

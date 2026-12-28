@@ -370,7 +370,7 @@ func TestAWantedImageThatChangesBackEndsTheHold(t *testing.T) {
 
 	f.goesOn(n)
 	f.toldOfTheHoldAlone()
-	eq(t, 1, f.logged("no longer wait for the end of its node mirror"), f.logs.all())
+	eq(t, 1, f.logged("release steps no longer wait for its node mirror, 0s after they were told to"), f.logs.all())
 
 	// and a later replacement has its whole time
 	f.goOn(nodemirror.IdleWait)
@@ -470,7 +470,7 @@ func TestADockerThatIsSilentKeepsTheHoldForItsTimeOnly(t *testing.T) {
 	eq(t, "", f.a.ReleaseWaits())
 	silent = false
 	f.on(bumped())
-	f.holds(n)
+	f.goesOn(n) // no second drain follows
 }
 
 func TestAPassThatHangsEndsItsHoldByTheClock(t *testing.T) {
@@ -597,4 +597,101 @@ func TestTheCheckSaysWhatTheMirrorsEndWaitsFor(t *testing.T) {
 	for _, key := range []string{"hold", "replacement", "failedImage"} {
 		eq(t, nil, f.check(&m).Data[key], key)
 	}
+}
+
+// qits-5579: the look that is to end the drain takes longer than the hold, so a step may have started.
+func TestAMirrorIsNeverStoppedOnceItsHoldHasRunOut(t *testing.T) {
+	for _, ends := range []string{"", stepRuns} {
+		f, n, c := busy(t)
+		f.atTheLimit()
+		f.goOn(nodemirror.HoldMax - time.Second)
+		c.looks(func() { f.goOn(2 * time.Minute); c.set(ends) })
+
+		f.on(bumped())
+
+		eq(t, 0, len(f.fake.CallsOf("stop")), "then runs", ends)
+		f.goesOn(n)
+	}
+}
+
+// qits-5579: the old mirror serves, so the node works before it is drained again.
+func TestAfterADrainThatRanOutStepsGoOnForAWholeNewWait(t *testing.T) {
+	f, n, c := busy(t)
+	f.atTheLimit()
+	f.holds(n)
+	c.looks(func() { f.goOn(nodemirror.HoldMax + nodemirror.HoldGrace) })
+	f.on(bumped())
+	f.goesOn(n)
+	c.looks(nil)
+
+	f.on(bumped()) // the new wait begins
+	for range 2*4*60 - 1 {
+		f.goOn(15 * time.Second)
+		f.on(bumped())
+		f.goesOn(n)
+	}
+	f.goOn(15 * time.Second)
+	f.on(bumped())
+	f.holds(n)
+}
+
+// silentWhen has docker not answer the calls which names, while on.
+func (f *fixture) silentWhen(on *bool, which func(key string, args []string) bool) {
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		return fakedocker.Answer{Code: 1, Err: "Error response from daemon: context deadline exceeded"}, *on && which(fakedocker.Key(args), args)
+	})
+}
+
+// qits-5579: of the network, or of the wanted image.
+func TestOneInspectThatFailsEndsNoWaitAndTakesNoRoutingBack(t *testing.T) {
+	for what, key := range map[string]string{"network": "network-inspect", "image": "image-inspect"} {
+		f, n, _ := busy(t)
+		silent := false
+		f.silentWhen(&silent, func(k string, _ []string) bool { return k == key })
+		fails := func(m protocol.NodeMirror) {
+			t.Helper()
+			silent = true
+			f.on(m)
+			silent = false
+			eq(t, f.stamp(on(), gateway), n.runs(), what)
+			eq(t, routing, written(t, f.a.Written()), what)
+			eq(t, nodemirror.NodeGitURL(gateway), f.a.LeaseGit(), what)
+			f.a.PullEnded()
+			eq(t, 0, f.pulls(), what, "no needless pull")
+		}
+		fails(on()) // no replacement is wanted
+		f.untouched(n)
+
+		f.on(bumped())
+		f.goOn(nodemirror.IdleWait / 2)
+		fails(bumped())
+		f.untouched(n)
+		f.goOn(nodemirror.IdleWait / 2)
+		f.on(bumped())
+		f.holds(n) // the wait was not begun anew
+
+		f.goOn(time.Minute)
+		fails(bumped())
+		f.holds(n)
+		f.goOn(nodemirror.HoldMax - time.Minute)
+		f.on(bumped())
+		eq(t, f.stamp(bumped(), gateway), n.runs(), what, "nor was the drain")
+	}
+}
+
+func TestAnInspectOfTheBuildNetworkThatFailsTakesNoRoutingBack(t *testing.T) {
+	f, n := running(t)
+	n.images[mirrorImg] = true
+	f.on(gitAndImages())
+	f.on(gitAndImages())
+	eq(t, "", f.a.ReleaseWaits())
+	silent := true
+	f.silentWhen(&silent, func(k string, args []string) bool { return k == "network-inspect" && contains(args, buildNet) })
+	f.on(gitAndImages())
+	eq(t, "", f.a.ReleaseWaits())
+	silent = false
+	f.plane.answer = "docker did not answer"
+	f.on(gitAndImages())
+	eq(t, "", f.a.ReleaseWaits())
+	eq(t, routing, written(t, f.a.Written()))
 }

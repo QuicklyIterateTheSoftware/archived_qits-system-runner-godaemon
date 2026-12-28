@@ -239,3 +239,48 @@ func TestWhatAHelperThatTimedOutMayWriteLateIsWrittenOver(t *testing.T) {
 	}
 	eq(t, nodemirror.LeftHelperLooks, len(f.waitsTold()))
 }
+
+// qits-5579: until the file was emptied, not until the new container started.
+func TestTheLogSaysHowLongTheStepsWereToldToWait(t *testing.T) {
+	f, _, c := busy(t)
+	f.tick = 0
+	c.set("")
+	f.probe.answer(ready, refused)
+	f.on(bumped())
+	const line = "release steps no longer wait for its node mirror, "
+	eq(t, 0, f.logged("no longer wait"), f.logs.all())
+	f.goOn(21 * time.Second)
+	f.probe.answer(ready, nodemirror.ProbeAnswer{OK: true})
+	f.on(bumped())
+	eq(t, 1, f.logged(line+"21s after they were told to"), f.logs.all())
+	f.on(bumped())
+	eq(t, 1, f.logged("no longer wait"), "once", f.logs.all())
+}
+
+func TestTheLoggedTimeEndsWithTheFilesOwnAndAWriteThatFailsEndsNothing(t *testing.T) {
+	for late, want := range map[time.Duration]string{2 * time.Minute: "2m0s", 7 * time.Minute: "5m0s"} {
+		f, _, c := busy(t)
+		f.tick = 0
+		c.set("")
+		broken := false
+		f.breaks(&broken)
+		f.probe.answer(ready, refused)
+		f.on(bumped())
+		f.probe.answer(ready, nodemirror.ProbeAnswer{OK: true})
+		broken = true
+		f.on(bumped())
+		eq(t, 0, f.logged("no longer wait"), f.logs.all())
+		f.goOn(late)
+		broken = false
+		f.on(bumped())
+		eq(t, 1, f.logged("no longer wait for its node mirror, "+want+" after"), f.logs.all())
+	}
+}
+
+func TestARunnerThatDidNotTellTheStepsToWaitLogsNoEndOfIt(t *testing.T) {
+	f, _ := running(t)
+	f.a = f.area()
+	f.on(on())
+	eq(t, []string{""}, f.waitsTold())
+	eq(t, 0, f.logged("no longer wait"), f.logs.all())
+}
