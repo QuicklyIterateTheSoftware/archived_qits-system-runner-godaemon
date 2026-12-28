@@ -228,3 +228,81 @@ func TestAMarkerOfAUnifiedSessionBesideThePlaceholderIsRemoved(t *testing.T) {
 		})
 	}
 }
+
+// Somebody may sign in to agy between the read and the write: that login stays (qits-5626).
+func TestALoginMadeSinceTheReadIsNotTakenAway(t *testing.T) {
+	const held = `{"held":true,"usable":true,"idTokenEmail":"me@example.test"}`
+	const real = `{"auth_method":"consumer","token":{"access_token":"made-up","refresh_token":"made-up"}}`
+	standIn := agyPlaceholderFor(AgyCredential{idTokenEmail: "me@example.test"})
+	for name, c := range map[string]struct {
+		legacy        string // "" is no file
+		marked, there bool   // the marker, and a unified login, when it is read
+		wrote         bool
+	}{
+		"no file yet":                         {"", false, false, true},
+		"a marker beside the stand-in":        {standIn, true, false, true},
+		"a real login":                        {real, false, false, true},
+		"a real login beside the unified one": {real, true, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), ".gemini", "antigravity-cli")
+			put := func(name, text string) {
+				if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(mode string, env ...string) (string, int) {
+				cmd := exec.Command("bash", "-c", AgyCredentialScript, AgyCredentialScriptName, mode)
+				cmd.Env = append([]string{"HOME=" + filepath.Dir(filepath.Dir(dir)), "PATH=" + os.Getenv("PATH")}, env...)
+				out, _ := cmd.Output()
+				return string(out), cmd.ProcessState.ExitCode()
+			}
+			if c.legacy != "" {
+				put(AgyTokenLegacy, c.legacy)
+			}
+			if c.marked {
+				put(AgyUnifiedSession, "")
+			}
+			if c.there {
+				put(AgyTokenUnified, "new")
+			}
+			n := newNode(settings.ExternalVolumes{})
+			door := &fakeDoor{putStatus: 204, getStatus: 200, getBody: held}
+			h := NewAgyHandOver(n.docker, n.helpers, n.volumes, n.names, door, nil, nil, n.log)
+			out, code := run(ModeRead)
+			n.answerFor("run", ModeRead, code, out, "")
+			n.answerFor("run", ModeWrite, 0, "", "")
+			got := h.HandOver(context.Background(), testImage)
+			ran := strings.Join(n.fake.Joined(), "\n")
+			if wrote := strings.Contains(ran, AgyContentEnv+"={"); wrote != c.wrote {
+				t.Fatalf("wrote %v, %s", wrote, got)
+			}
+			if !c.wrote {
+				if got != KindUnfit || len(door.puts) != 0 {
+					t.Fatalf("%s, puts %d", got, len(door.puts))
+				}
+				return
+			}
+			if !strings.Contains(ran, AgyAloneEnv+"=1") {
+				t.Fatal("it writes whatever is there by now")
+			}
+			put(AgyTokenUnified, "new")
+			env := []string{AgyContentEnv + "=" + standIn, AgyAloneEnv + "=1"}
+			if c.legacy != "" {
+				env = append(env, AgyExpectEnv+"="+sha256Of(c.legacy))
+			}
+			if _, code := run(ModeWrite, env...); code != ChangedExit {
+				t.Fatalf("exit %d", code)
+			}
+			if there, _ := os.ReadFile(filepath.Join(dir, AgyTokenUnified)); string(there) != "new" {
+				t.Fatal("the new login is gone")
+			}
+			if there, _ := os.ReadFile(filepath.Join(dir, AgyTokenLegacy)); string(there) != c.legacy {
+				t.Fatal("the file changed")
+			}
+			if left, _ := filepath.Glob(filepath.Join(dir, "*.qits-egress.*")); len(left) != 0 {
+				t.Fatal(left)
+			}
+		})
+	}
+}

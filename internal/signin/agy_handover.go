@@ -40,8 +40,10 @@ const (
 	AgyContentEnv           = "QITS_AGY_CREDENTIAL"
 	AgyFileEnv              = "QITS_AGY_CREDENTIAL_FILE"
 	AgyExpectEnv            = "QITS_AGY_CREDENTIAL_SHA256"
-	AgyTokenUnified         = "antigravity-oauth-token-unified"
-	AgyTokenLegacy          = "antigravity-oauth-token"
+	// AgyAloneEnv: write only while no unified login is there, as none was when the file was read.
+	AgyAloneEnv     = "QITS_AGY_CREDENTIAL_ALONE"
+	AgyTokenUnified = "antigravity-oauth-token-unified"
+	AgyTokenLegacy  = "antigravity-oauth-token"
 	// AgyUnifiedSession is an empty file that agy leaves beside its token for the newer, unified sign-in. While it is
 	// there agy reads AgyTokenUnified alone, so with a placeholder in AgyTokenLegacy it starts signed out (agy 1.6.4).
 	AgyUnifiedSession    = "antigravity-oauth-token-unified-session"
@@ -55,6 +57,8 @@ const (
 const (
 	agyMarked = "unified-session" // AgyUnifiedSession is there
 	agyBeside = "unified-login"   // AgyTokenUnified is there and not empty
+
+	agyLooksUnified = "agy looks for a unified login, as " + AgyUnifiedSession + " is there"
 )
 
 // AgyCredentialScript reads or atomically rewrites the Antigravity OAuth token
@@ -87,6 +91,9 @@ var AgyCredentialScript = strings.Join([]string{
 	`        rm -f "$t"; echo "$0: $f changed since it was read" >&2; exit ` + strconv.Itoa(ChangedExit),
 	`      fi`,
 	`    fi`,
+	`    if [ -n "${` + AgyAloneEnv + `:-}" ] && [ -s "$dir/` + AgyTokenUnified + `" ]; then`,
+	`      rm -f "$t"; echo "$0: somebody signed in beside $f since it was read" >&2; exit ` + strconv.Itoa(ChangedExit),
+	`    fi`,
 	`    if mv -f "$t" "$f"; then`,
 	`      rm -f "$dir/` + AgyTokenUnified + `" "$dir/` + AgyUnifiedSession + `" || exit 1`,
 	`      exit 0`,
@@ -112,7 +119,8 @@ type AgyCredential struct {
 	authMethod   string
 	idTokenEmail string
 	unfit        string // why agy does not read a placeholder
-	keep         bool   // somebody signed in beside the placeholder: a rewrite would take that login away
+	beside       bool   // a unified login is there too
+	keep         bool   // and agy reads that one: a rewrite would take it away
 }
 
 func (c AgyCredential) String() string   { return "AgyCredential[" + string(c.Kind) + "]" }
@@ -147,6 +155,9 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 	case KindMissing:
 		return h.join(ctx, image, volume)
 	case KindReal:
+		if file.keep {
+			return h.leave(volume)
+		}
 	default:
 		return file.Kind
 	}
@@ -182,6 +193,9 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 			}
 			return now.Kind
 		}
+		if now.keep {
+			return h.leave(volume)
+		}
 		if now.tokens() != sent.tokens() {
 			if status, ok := h.put(ctx, ModeReplace, now, volume); !ok || status != 204 {
 				return KindReal
@@ -190,7 +204,7 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 			how = "replaced after a refresh"
 			continue
 		}
-		written := h.write(ctx, image, volume, now.fileName, agyPlaceholderFor(now), now.fileSHA)
+		written := h.write(ctx, image, volume, now.fileName, agyPlaceholderFor(now), now.fileSHA, !now.beside)
 		if written.OK() {
 			h.log.Info(fmt.Sprintf("system-runner handed the agy login on %s to qits-egress (%s); the volume holds"+
 				" the placeholder", volume, how))
@@ -217,7 +231,7 @@ func (h *AgyHandOver) join(ctx context.Context, image, volume string) Kind {
 	if presence != protocol.LoginPresent {
 		return KindMissing
 	}
-	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), "")
+	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), "", true)
 	if !written.OK() {
 		h.log.Warn(fmt.Sprintf("qits-egress holds an agy login, but the placeholder could not be written to %s (exit %d): %s",
 			volume, written.ExitCode, names.Brief(written.Stderr)))
@@ -231,9 +245,7 @@ func (h *AgyHandOver) join(ctx context.Context, image, volume string) Kind {
 // in the log names no value of the file.
 func (h *AgyHandOver) mend(ctx context.Context, image, volume string, file AgyCredential) Kind {
 	if file.keep {
-		h.log.Warn("system-runner leaves the agy placeholder on " + volume + " as it is, though agy does not read it: " + file.unfit +
-			", and there is a unified login beside it. Sign in to agy anew on this target")
-		return KindUnfit
+		return h.leave(volume)
 	}
 	presence, held := h.held(ctx)
 	why := file.unfit
@@ -243,7 +255,7 @@ func (h *AgyHandOver) mend(ctx context.Context, image, volume string, file AgyCr
 	if why == "" || (presence != protocol.LoginPresent && file.unfit == "") {
 		return KindPlaceholder
 	}
-	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), file.fileSHA)
+	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), file.fileSHA, !file.beside)
 	if written.OK() {
 		h.log.Info("system-runner rewrote the agy placeholder on " + volume + ": " + why)
 		return KindPlaceholder
@@ -254,6 +266,13 @@ func (h *AgyHandOver) mend(ctx context.Context, image, volume string, file AgyCr
 		return KindUnfit
 	}
 	return KindPlaceholder
+}
+
+// leave touches nothing: agy reads the unified login that lies there, whoever made it, and not the file for qits-egress.
+func (h *AgyHandOver) leave(volume string) Kind {
+	h.log.Warn("system-runner leaves the agy login on " + volume + " as it is: " + agyLooksUnified +
+		", and there is one. Sign in to agy anew on this target")
+	return KindUnfit
 }
 
 // Replace reads a fresh sign-in's AGY login off the throwaway volume home, hands it to
@@ -277,7 +296,7 @@ func (h *AgyHandOver) Replace(ctx context.Context, image, home string, ended fun
 	}
 	volume := h.volumes.Credential()
 	fileName := AgyTokenLegacy
-	written := h.write(ctx, image, volume, fileName, agyPlaceholderFor(login), "")
+	written := h.write(ctx, image, volume, fileName, agyPlaceholderFor(login), "", false)
 	if !written.OK() {
 		return fmt.Sprintf("qits-egress holds the new agy login, but the placeholder could not be written to %s (exit %d): %s",
 			volume, written.ExitCode, names.Brief(written.Stderr))
@@ -384,7 +403,7 @@ func (h *AgyHandOver) put(ctx context.Context, mode string, login AgyCredential,
 }
 
 func (h *AgyHandOver) read(ctx context.Context, image, volume string) AgyCredential {
-	r := h.run(ctx, image, volume, ModeRead, "", "", "")
+	r := h.run(ctx, image, volume, ModeRead, "", "", "", false)
 	if !r.TimedOut && r.ExitCode == MissingExit {
 		return AgyCredential{Kind: KindMissing}
 	}
@@ -408,9 +427,13 @@ func (h *AgyHandOver) read(ctx context.Context, image, volume string) AgyCredent
 		return AgyCredential{Kind: KindUnreadable}
 	}
 	file := ParseAgyCredential(parts[2], h.log)
-	if marks := strings.Fields(beside); file.Kind == KindPlaceholder && slices.Contains(marks, agyMarked) {
-		file.unfit = "agy looks for a unified login, as " + AgyUnifiedSession + " is there"
-		file.keep = slices.Contains(marks, agyBeside)
+	marks := strings.Fields(beside)
+	file.beside = slices.Contains(marks, agyBeside)
+	if slices.Contains(marks, agyMarked) {
+		file.keep = file.beside
+		if file.Kind == KindPlaceholder {
+			file.unfit = agyLooksUnified
+		}
 	}
 	file.fileName = fileName
 	file.fileSHA = sha
@@ -509,11 +532,11 @@ func agyPlaceholderFor(login AgyCredential) string {
 	return string(raw)
 }
 
-func (h *AgyHandOver) write(ctx context.Context, image, volume, fileName, content, expectSHA string) runner.DockerResult {
-	return h.run(ctx, image, volume, ModeWrite, fileName, content, expectSHA)
+func (h *AgyHandOver) write(ctx context.Context, image, volume, fileName, content, expectSHA string, alone bool) runner.DockerResult {
+	return h.run(ctx, image, volume, ModeWrite, fileName, content, expectSHA, alone)
 }
 
-func (h *AgyHandOver) run(ctx context.Context, image, volume, mode, fileName, content, expectSHA string) runner.DockerResult {
+func (h *AgyHandOver) run(ctx context.Context, image, volume, mode, fileName, content, expectSHA string, alone bool) runner.DockerResult {
 	b := h.helpers.Removed(image, h.helpers.Name(h.names.AgyCredential())).
 		User(ProbeUser).
 		Entrypoint("bash").
@@ -526,6 +549,9 @@ func (h *AgyHandOver) run(ctx context.Context, image, volume, mode, fileName, co
 		}
 		if expectSHA != "" {
 			b.Env(AgyExpectEnv, expectSHA)
+		}
+		if alone {
+			b.Env(AgyAloneEnv, "1")
 		}
 	}
 	spec := b.Args("-c", AgyCredentialScript, AgyCredentialScriptName, mode).Build()
