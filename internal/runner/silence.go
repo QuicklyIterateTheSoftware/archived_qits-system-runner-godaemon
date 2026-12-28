@@ -12,7 +12,7 @@ import (
 // Whether a docker call that failed says anything at all about what it was
 // asked (qits-4383). A docker that did not answer, or is still busy with an
 // earlier call for the same thing, does not: such a call is made again, and
-// never fails a lease. Read off the words, like Absent, since a failure reaches
+// never fails a lease. Read off the words, like Answer, since a failure reaches
 // an area as the reason a volume, a network or the builder is not there, with
 // docker's words at its end. Java: DockerSilence.
 

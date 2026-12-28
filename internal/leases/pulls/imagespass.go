@@ -144,8 +144,19 @@ func (p *ImagesPass) SweepSoon(ctx context.Context, image string) {
 	}()
 }
 
-// Sweep is the pass itself; it answers how many images it removed.
+// Sweep is the pass itself; it answers how many images it removed. It lists
+// first, then reads what to keep: an image whose pull ends meanwhile is either
+// not listed or known as named (qits-5560). A named image docker could not look
+// up keeps every image of its repository; a docker that does not answer keeps all.
 func (p *ImagesPass) Sweep(ctx context.Context) int {
+	if p.scope().Empty() {
+		return 0
+	}
+	listed := p.docker.Run(ctx, p.docker.Argv.ImageLsFormat("{{.Repository}}:{{.Tag}}|{{.ID}}"))
+	if !listed.OK() || listed.StdoutTruncated {
+		p.log.Warn(fmt.Sprintf("system-runner could not list the node's images: %s", listed.Detail()))
+		return 0
+	}
 	now := p.scope()
 	if now.Empty() {
 		return 0
@@ -156,6 +167,7 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 	}
 	sort.Strings(keep)
 	var keepIDs []string
+	unread := map[string]bool{} // the repositories of the named images docker could not look up
 	for _, image := range keep {
 		argv, err := p.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
 		if err != nil {
@@ -163,14 +175,17 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 			continue
 		}
 		r := p.docker.Run(ctx, argv)
-		if r.OK() && strings.TrimSpace(r.Stdout) != "" {
-			keepIDs = append(keepIDs, strings.TrimSpace(r.Stdout))
+		switch id := strings.TrimSpace(r.Stdout); {
+		case r.OK() && id != "":
+			keepIDs = append(keepIDs, id)
+		case runner.Absent(r):
+		case r.Answer() == runner.AnswerNone:
+			p.log.Warn(fmt.Sprintf("system-runner removes no old platform image: docker did not say which image %s is: %s", image, r.Detail()))
+			return 0
+		default:
+			unread[Repository(image)] = true
+			p.log.Warn(fmt.Sprintf("system-runner keeps every image of %s: it could not look up %s: %s", Repository(image), image, r.Detail()))
 		}
-	}
-	listed := p.docker.Run(ctx, p.docker.Argv.ImageLsFormat("{{.Repository}}:{{.Tag}}|{{.ID}}"))
-	if !listed.OK() || listed.StdoutTruncated {
-		p.log.Warn(fmt.Sprintf("system-runner could not list the node's images: %s", listed.Detail()))
-		return 0
 	}
 	type row struct{ ref, id string }
 	var rows []row
@@ -192,7 +207,7 @@ func (p *ImagesPass) Sweep(ctx context.Context) int {
 	removed := 0
 	for _, r := range rows {
 		repository := r.ref[:strings.LastIndex(r.ref, ":")]
-		if repository == "<none>" || !now.Covers(repository) {
+		if repository == "<none>" || !now.Covers(repository) || unread[repository] {
 			continue
 		}
 		if now.Keep[r.ref] || anySame(r.id, keepIDs) {

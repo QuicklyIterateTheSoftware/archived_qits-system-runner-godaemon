@@ -6,7 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/qits-integrations-golib/docker"
+
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
 // Java: LeaseImagesPassTest (the scope and the pass; the domain's window
@@ -153,4 +156,63 @@ func TestRepositoryAndSameImage(t *testing.T) {
 	if !SameImage("sha256:abcd", "abc") || SameImage("", "x") || SameImage("sha256:ab", "sha256:cd") {
 		t.Fatal("same image")
 	}
+}
+
+// qits-5560: only docker's "No such image" means that a named image is not here.
+func TestAFailedLookupKeepsTheNamedImage(t *testing.T) {
+	named := registry + "workspace@" + id('9')
+	agentOld := registry + "project-agent:1"
+	for words, want := range map[string][][]string{
+		"failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon" +
+			" is running: dial unix /var/run/docker.sock: connect: no such file or directory": nil,
+		"Error response from daemon: context deadline exceeded":                 nil,
+		"Error response from daemon: content digest " + id('9') + ": not found": {{"image", "rm", agentOld}},
+		"Error response from daemon: No such image: " + named:                   {{"image", "rm", id('a')}, {"image", "rm", agentOld}},
+	} {
+		f := fakedocker.New()
+		f.AnswerFor("image-inspect", named, 1, "", words)
+		f.Answer("image-ls", 0, registry+"workspace:<none>|"+id('a')+"\n"+agentOld+"|"+id('b')+"\n", "")
+		p := NewImagesPass(func() Scope { return ScopeOf([]string{named}, slotPrefixes, nil) }, f.Docker(10*time.Second), nil)
+		p.Sweep(context.Background())
+		eq(t, want, removals(f))
+	}
+}
+
+// The pull of a named image ends, or an estate names a new one, while the pass
+// is between its two reads: the listing comes first, so what it holds is known.
+func TestAnImagePulledDuringTheSweepStays(t *testing.T) {
+	named := registry + "workspace@" + id('9')
+	here := false
+	var removed []string
+	d := runner.NewFakeDocker("docker", 10*time.Second, func(_ context.Context, argv []string, _ time.Duration) docker.Separated {
+		pulled := here
+		here = true // it ends right after the pass's first call
+		switch {
+		case argv[1] == "image" && argv[2] == "inspect" && !pulled:
+			return docker.Separated{ExitCode: 1, StderrTail: "Error response from daemon: No such image: " + named}
+		case argv[1] == "image" && argv[2] == "inspect":
+			return docker.Separated{Stdout: id('a') + "\n"}
+		case argv[1] == "image" && argv[2] == "ls" && pulled:
+			return docker.Separated{Stdout: registry + "workspace:<none>|" + id('a') + "\n"}
+		case argv[1] == "image" && argv[2] == "rm":
+			removed = append(removed, argv[len(argv)-1])
+		}
+		return docker.Separated{}
+	})
+	p := NewImagesPass(func() Scope { return ScopeOfCurrent([]string{named}) }, d, nil)
+	eq(t, 0, p.Sweep(context.Background()))
+	eq(t, 0, len(removed))
+
+	// and the scope is read after the listing
+	f := fakedocker.New()
+	f.AnswerFor("image-inspect", wsImage, 0, id('a')+"\n", "")
+	f.AnswerFor("image-inspect", oldTag, 1, "", "Error response from daemon: No such image: "+oldTag)
+	f.Answer("image-ls", 0, wsImage+"|"+id('a')+"\n", "")
+	p = NewImagesPass(func() Scope {
+		if len(f.Calls()) == 0 {
+			return ScopeOfCurrent([]string{oldTag})
+		}
+		return ScopeOfCurrent([]string{wsImage})
+	}, f.Docker(10*time.Second), nil)
+	eq(t, 0, p.Sweep(context.Background()))
 }

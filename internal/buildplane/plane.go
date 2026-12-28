@@ -602,7 +602,7 @@ func (p *Plane) ensure(ctx context.Context) string {
 		p.log.Info(fmt.Sprintf("system-runner replaces its builder: stamp %s, configured %s, changed %s",
 			b.Stamp, stamp, p.Changes(b.Stamp, dns, p.Running(ctx))))
 		argv, err := p.docker.Argv.Rm(p.names.Builder)
-		if gone := p.run(ctx, argv, err); !gone.OK() && !runner.Absent(gone.Detail()) {
+		if gone := p.run(ctx, argv, err); !gone.OK() && !runner.Absent(gone) {
 			return "could not replace " + p.names.Builder + ": " + gone.Detail()
 		}
 	case Absent:

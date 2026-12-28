@@ -804,3 +804,18 @@ func TestAnUnknownOpIsRefusedAndNeverReachesDocker(t *testing.T) {
 	equal(t, protocol.StatusRefused, f.ask(protocol.DockerOp("PRUNE_EVERYTHING"), nil).Status)
 	equal(t, 0, len(f.fake.lines()))
 }
+
+// qits-5560: a docker that is down prints "[]" and "connect: no such file or
+// directory"; neither means that a volume, or its containers, are not there.
+func TestAVolumeADeadSocketHidesIsFailedNotNotFound(t *testing.T) {
+	f := newOpsFixture()
+	f.fake.answerWith("docker volume inspect", 1, "[]\n", socketGone)
+	equal(t, protocol.StatusFailed, f.ask(protocol.DockerInspectVolume, ptr(doVolume)).Status)
+
+	f = newOpsFixture()
+	f.adoptedLease()
+	f.fake.answerWith("docker inspect --type container "+doLegacyID, 1, "[]\n", socketGone)
+	equal(t, protocol.StatusFailed, f.ask(protocol.DockerInspectVolume, ptr("postgres-data")).Status)
+	f.fake.answerWith("docker inspect --type container "+doLegacyID, 1, "[]\n", "Error response from daemon: No such container: x")
+	equal(t, protocol.StatusNotFound, f.ask(protocol.DockerInspectVolume, ptr("postgres-data")).Status)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,10 @@ func newCleanupFixture() *cleanupFixture {
 	f := &cleanupFixture{fake: newFake(), scope: ScopeNode, builder: hcBuilder}
 	c := NewHostCleanup(hcTarget, f.fake.docker())
 	c.Scope = func() Scope { return f.scope }
-	c.Protected = func(context.Context) []string { return []string{"registry.qits.example/qits/workspace:1"} }
+	c.Protected = func(context.Context) ([]string, bool) {
+		return []string{"registry.qits.example/qits/workspace:1"}, true
+	}
+	f.fake.before = f.names
 	c.OwnBuilder = func(context.Context) (string, bool) { return f.builder, f.builder != "" }
 	c.CleanBuilder = func(_ context.Context, dryRun bool, pins []string) (int64, string, string) {
 		f.cleaned = append(f.cleaned, fmt.Sprintf("dryRun=%t pins=%v", dryRun, pins))
@@ -96,6 +100,20 @@ func (f *cleanupFixture) bigAndSmall() {
 		idBig + "|<none>|<none>|" + hcOld + "|13.4GB",
 		idSmall + "|<none>|<none>|" + hcOld + "|5MB",
 	}, "\n"))
+}
+
+// names lets an image have the tags it was listed with when it is read again.
+func (f *cleanupFixture) names(argv []string) {
+	if !slices.Contains(argv, ImageNamesFormat) {
+		return
+	}
+	tags := []string{}
+	for _, i := range docker.ReadImages(f.fake.answers["docker image ls --all --no-trunc"].Stdout) {
+		if i.ID == argv[len(argv)-1] {
+			tags = i.Tags
+		}
+	}
+	f.fake.answer(strings.Join(argv, " "), encode([][]string{tags, {}}))
 }
 
 func imageReasons(outcomes []ImageOutcome) map[string]string {
@@ -711,7 +729,7 @@ func TestTheSummaryIsOneLineWithTheCounts(t *testing.T) {
 	equal(t, `scope=NODE dryRun examined=5 removed=2 removedByReason={"ANONYMOUS_UNUSED":2} keptByReason={"IN_USE":1,"NAMED":1,"TOO_YOUNG":1} failed=0`,
 		f.cleanup.Volumes(ctx, true, time.Hour).Summary())
 	f.node()
-	equal(t, "scope=NODE examined=7 removed=2 bytesReclaimed=11000000 kept=5 failed=0",
+	equal(t, "scope=NODE examined=7 removed=2 bytesReclaimed=11000000 kept=5 failed=0 unreadable=0",
 		f.cleanup.Images(ctx, false, 2*time.Hour, pins, pinPrefix).Summary())
 	equal(t, "scope=NODE builders=1 reclaimedBytes=0 errors=0", f.cleanup.BuildCache(ctx, false, 1, 1).Summary())
 }
