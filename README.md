@@ -124,7 +124,9 @@ image is unpacked once for the node (qits-5447).
 
 - **Who uses it:** a release step that builds an image (qits-5338, `internal/leases/imagebuilds.go`). qits-release asks with an
   `image-build` frame before it gives the step to the step daemon of the container. The runner connects the container to the
-  build network. Without an address the step uses its request's own BuildKit.
+  build network, with a gateway priority below the lease network's, so its default route does not move (qits-5521). Docker
+  before 28 cannot do that: the build runs all the same, and the runner's log says so once. Without an address the step uses
+  its request's own BuildKit.
 - **The frames:** `BEGIN` is answered with the address, or with why there is none
   (`OK` without an address), or `REFUSED`: wait and ask again, as for a short disk or a node mirror that is about to go.
   Asked again for a build that has not ended, it answers the address again, also during such a wait. `END` says that the

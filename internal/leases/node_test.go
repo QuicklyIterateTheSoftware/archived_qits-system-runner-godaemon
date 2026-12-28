@@ -263,14 +263,14 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 	case "ps":
 		return fakedocker.Answer{Out: n.ps(plain[1:])}, true
 	case "network-connect":
-		c := n.find(last)
+		c, network := n.find(last), plain[len(plain)-2]
 		if c == nil {
 			return noSuch(last), true
 		}
-		if slices.Contains(c.networks, plain[2]) {
-			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: endpoint with name " + c.name + " already exists in network " + plain[2] + "\n"}, true
+		if slices.Contains(c.networks, network) {
+			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: endpoint with name " + c.name + " already exists in network " + network + "\n"}, true
 		}
-		c.networks = append(c.networks, plain[2])
+		c.networks = append(c.networks, network)
 		return fakedocker.Answer{}, true
 	case "network-disconnect":
 		c := n.find(last)

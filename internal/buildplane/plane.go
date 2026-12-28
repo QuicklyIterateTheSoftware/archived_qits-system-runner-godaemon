@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
@@ -626,11 +628,13 @@ func (p *Plane) ensure(ctx context.Context) string {
 }
 
 // shared is the state every plane of one base carries: Ensure's one-at-a-time
-// slot and the stale pairs logged or raised in place.
+// slot, the stale pairs logged or raised in place, and whether docker's gateway
+// priority has been looked at.
 type shared struct {
 	flight     chan struct{}
 	deferred   string
 	capInPlace string
+	gwChecked  atomic.Bool
 }
 
 // Users is the running containers on the build network besides the builder;
@@ -862,14 +866,58 @@ func (p *Plane) RunArgv(stamp string, dns []string) ([]string, error) {
 		Build())
 }
 
-// Connect joins a lease container to the build network; "already exists" is joined.
+// gwPriorityEngine is the first docker Engine that knows a network's gateway
+// priority (API 1.48). An older one ignores it and says nothing.
+const gwPriorityEngine = 28
+
+// Connect joins a lease container to the build network; "already exists" is
+// joined. The build network's gateway priority is below every other network's
+// 0, so the container's default route stays where it is. By docker's rule for
+// equal priorities it would go to the network whose name sorts first, the build
+// network; what the container then connects to dies without a word when it
+// leaves the build network (qits-5521).
 func (p *Plane) Connect(ctx context.Context, container string) string {
-	argv, err := p.docker.Argv.NetworkConnect(p.names.Network, container)
+	plain, err := p.docker.Argv.NetworkConnect(p.names.Network, container)
+	argv := plain
+	if err == nil {
+		argv = slices.Insert(slices.Clone(plain), len(plain)-2, "--gw-priority", "-1")
+	}
 	joined := p.run(ctx, argv, err)
+	refused := !joined.OK() && strings.Contains(joined.Detail(), "unknown flag: --gw-priority")
+	if refused {
+		joined = p.run(ctx, plain, nil)
+	}
 	if !joined.OK() && !strings.Contains(joined.Detail(), "already exists") {
 		return "could not connect " + container + " to " + p.names.Network + ": " + joined.Detail()
 	}
+	p.checkGwPriority(ctx, refused)
 	return ""
+}
+
+// checkGwPriority logs once that docker does not keep the default route of the
+// containers on the build network: its CLI refused the flag, or its Engine is
+// too old for it. The Engine is asked until it has answered once.
+func (p *Plane) checkGwPriority(ctx context.Context, refused bool) {
+	why := "its CLI does not know --gw-priority"
+	if !refused {
+		if p.shared.gwChecked.Load() {
+			return
+		}
+		major := p.docker.ReadEngineMajor(ctx, p.InspectDeadline())
+		if major == nil {
+			return
+		}
+		if *major >= gwPriorityEngine {
+			p.shared.gwChecked.Store(true)
+			return
+		}
+		why = "its Engine is version " + strconv.Itoa(*major)
+	}
+	if !p.shared.gwChecked.Swap(true) {
+		p.log.Warn("system-runner cannot keep the default route of a container that joins the build network: " + why +
+			", and docker " + strconv.Itoa(gwPriorityEngine) + " is needed. A connection the container opens during an image " +
+			"build can go silent when the build ends (qits-5521)")
+	}
 }
 
 // Builder is the builder's presence, stamp and state: read-only, one inspect,

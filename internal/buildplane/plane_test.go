@@ -321,8 +321,9 @@ func TestALeaseIsJoinedToTheBuildNetworkAndAlreadyJoinedCountsAsJoined(t *testin
 	if why := f.plane.Connect(f.ctx, lease); why != "" {
 		t.Fatal(why)
 	}
-	if !f.has("network", "connect", network, lease) {
-		t.Errorf("no connect: %v", f.docker.Calls())
+	// Below the lease network's 0, so the lease keeps its default route (qits-5521).
+	if !f.has("network", "connect", "--gw-priority", "-1", network, lease) {
+		t.Errorf("no connect below the lease network's gateway priority: %v", f.docker.Calls())
 	}
 	f.docker.Answer("network-connect", 1, "", "Error: endpoint with name x already exists in network")
 	if why := f.plane.Connect(f.ctx, lease); why != "" {
@@ -331,6 +332,82 @@ func TestALeaseIsJoinedToTheBuildNetworkAndAlreadyJoinedCountsAsJoined(t *testin
 	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
 	if why := f.plane.Connect(f.ctx, lease); why == "" {
 		t.Error("a failed connect passed")
+	}
+}
+
+// connects is every docker network connect, without the binary.
+func (f *fixture) connects() (out [][]string) {
+	for _, c := range f.docker.CallsOf("network") {
+		if c = fakedocker.WithoutConfig(c); c[1] == "connect" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestADockerCliThatRefusesTheGatewayPriorityStillJoinsTheLeaseAndIsNamedOnce(t *testing.T) {
+	f := newFixture(t)
+	f.docker.Func(func(argv []string) (fakedocker.Answer, bool) {
+		// The answer of docker's CLI before 28.
+		return fakedocker.Answer{Code: 125, Err: "unknown flag: --gw-priority\n\nUsage:  docker network connect [OPTIONS] NETWORK CONTAINER\n"},
+			slices.Contains(argv, "--gw-priority")
+	})
+	lease := "qits-system-runner-lease-l1-r1"
+	for range 2 {
+		if why := f.plane.Connect(f.ctx, lease); why != "" {
+			t.Fatal(why)
+		}
+	}
+	if !f.has("network", "connect", network, lease) {
+		t.Errorf("not joined without the flag: %v", f.docker.Calls())
+	}
+	if said := f.log.containing("its CLI does not know --gw-priority"); len(said) != 1 {
+		t.Errorf("said %d times, want once: %v", len(said), f.log.all())
+	}
+	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
+	if why := f.plane.Connect(f.ctx, lease); !strings.Contains(why, "No such container") {
+		t.Errorf("a failed connect without the flag: %q", why)
+	}
+}
+
+func TestAnyOtherRefusedConnectIsNotTriedAgain(t *testing.T) {
+	f := newFixture(t)
+	f.docker.Answer("network-connect", 1, "", "Error: No such container: x")
+	if why := f.plane.Connect(f.ctx, "qits-system-runner-lease-l1-r1"); why == "" {
+		t.Error("a failed connect passed")
+	}
+	if n := len(f.connects()); n != 1 {
+		t.Errorf("%d connects, want 1: %v", n, f.docker.Calls())
+	}
+}
+
+// An Engine before 28 takes the request, ignores the priority and says nothing.
+func TestAnEngineThatIgnoresTheGatewayPriorityIsNamedOnce(t *testing.T) {
+	const line = "cannot keep the default route"
+	for version, want := range map[string]int{"27.5.1": 1, "28.0.0": 0, "29.8.1": 0} {
+		t.Run(version, func(t *testing.T) {
+			f := newFixture(t)
+			connect := func() {
+				t.Helper()
+				if why := f.plane.Connect(f.ctx, "qits-system-runner-lease-l1-r1"); why != "" {
+					t.Fatal(why)
+				}
+			}
+			f.docker.Answer("version", 1, "", "Cannot connect to the Docker daemon")
+			connect()
+			if said := f.log.containing(line); len(said) != 0 {
+				t.Errorf("said without knowing the version: %v", said)
+			}
+			f.docker.Answer("version", 0, version+"\n", "")
+			connect()
+			connect()
+			if said := f.log.containing(line); len(said) != want {
+				t.Errorf("said %d times, want %d: %v", len(said), want, f.log.all())
+			}
+			if n := len(f.docker.CallsOf("version")); n != 2 {
+				t.Errorf("asked for the version %d times, want until it is known: 2", n)
+			}
+		})
 	}
 }
 
