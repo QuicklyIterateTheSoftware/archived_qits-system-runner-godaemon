@@ -200,8 +200,13 @@ func (p *Probe) agyState(ctx context.Context, image string, handOver bool) proto
 		} else {
 			kind = p.agyHandOver.OnVolume(ctx, image)
 		}
-		if kind == KindPlaceholder {
+		switch kind {
+		case KindPlaceholder:
 			return p.agyHandOver.EgressPresence(ctx)
+		case KindUnfit, KindEmpty: // the file is there, but agy starts signed out
+			return protocol.LoginAbsent
+		case KindUnreadable:
+			return protocol.LoginUnknown
 		}
 	}
 	return Agy(p.runProbe(ctx, p.agySpec, image))

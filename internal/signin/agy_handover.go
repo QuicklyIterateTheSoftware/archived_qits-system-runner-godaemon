@@ -42,6 +42,9 @@ const (
 	AgyTokenUnified         = "antigravity-oauth-token-unified"
 	AgyTokenLegacy          = "antigravity-oauth-token"
 	AgyPlaceholderExpiry    = "2100-01-01T00:00:00Z"
+	// AgyAuthMethod is the one auth_method with which agy takes a file that holds nothing but the token. With "gcp"
+	// it wants a chosen plan too, and any other that was tried it does not know: then it starts signed out (agy 1.6.4).
+	AgyAuthMethod = "consumer"
 )
 
 // AgyCredentialScript reads or atomically rewrites the Antigravity OAuth token
@@ -96,6 +99,7 @@ type AgyCredential struct {
 	expiresAt    *int64 // epoch millis
 	authMethod   string
 	idTokenEmail string
+	unfit        string // why agy does not read a placeholder
 }
 
 func (c AgyCredential) String() string { return "AgyCredential[" + string(c.Kind) + "]" }
@@ -126,7 +130,7 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 	file := h.read(ctx, image, volume)
 	switch file.Kind {
 	case KindPlaceholder:
-		return KindPlaceholder
+		return h.mend(ctx, image, volume, file)
 	case KindMissing:
 		return h.join(ctx, image, volume)
 	case KindReal:
@@ -196,16 +200,41 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 // join writes the placeholder on a volume without a login once qits-egress holds
 // one: a sign-in on one target is for all of them.
 func (h *AgyHandOver) join(ctx context.Context, image, volume string) Kind {
-	if h.EgressPresence(ctx) != protocol.LoginPresent {
+	presence, held := h.held(ctx)
+	if presence != protocol.LoginPresent {
 		return KindMissing
 	}
-	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(AgyCredential{}), "")
+	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), "")
 	if !written.OK() {
 		h.log.Warn(fmt.Sprintf("qits-egress holds an agy login, but the placeholder could not be written to %s (exit %d): %s",
 			volume, written.ExitCode, names.Brief(written.Stderr)))
 		return KindMissing
 	}
 	h.log.Info("system-runner wrote the agy placeholder on " + volume + ": qits-egress holds the login")
+	return KindPlaceholder
+}
+
+// mend rewrites a placeholder that agy does not read, or that names another account than qits-egress holds. The reason
+// in the log names no value of the file.
+func (h *AgyHandOver) mend(ctx context.Context, image, volume string, file AgyCredential) Kind {
+	presence, held := h.held(ctx)
+	why := file.unfit
+	if why == "" && held.idTokenEmail != "" && held.idTokenEmail != file.idTokenEmail {
+		why = "it does not name the account of the login"
+	}
+	if why == "" || (presence != protocol.LoginPresent && file.unfit == "") {
+		return KindPlaceholder
+	}
+	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(held), file.fileSHA)
+	if written.OK() {
+		h.log.Info("system-runner rewrote the agy placeholder on " + volume + ": " + why)
+		return KindPlaceholder
+	}
+	h.log.Warn(fmt.Sprintf("system-runner could not rewrite the agy placeholder on %s (%s; exit %d): %s",
+		volume, why, written.ExitCode, names.Brief(written.Stderr)))
+	if file.unfit != "" {
+		return KindUnfit
+	}
 	return KindPlaceholder
 }
 
@@ -243,17 +272,29 @@ func (h *AgyHandOver) Replace(ctx context.Context, image, home string, ended fun
 func (h *AgyHandOver) OnVolume(ctx context.Context, image string) Kind {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.read(ctx, image, h.volumes.Credential()).Kind
+	file := h.read(ctx, image, h.volumes.Credential())
+	if file.unfit != "" {
+		return KindUnfit
+	}
+	return file.Kind
 }
 
 // EgressPresence asks GET /egress/api/agy-credential for the AGY login state.
 func (h *AgyHandOver) EgressPresence(ctx context.Context) protocol.LoginPresence {
+	presence, _ := h.held(ctx)
+	return presence
+}
+
+// held is EgressPresence, and what qits-egress says of the login it holds: its account, never a token.
+func (h *AgyHandOver) held(ctx context.Context) (protocol.LoginPresence, AgyCredential) {
 	answer, err := h.door.Get(ctx)
 	if err != nil {
 		h.log.Warn("system-runner could not ask qits-egress for the agy login: " + err.Error())
-		return protocol.LoginUnknown
+		return protocol.LoginUnknown, AgyCredential{}
 	}
-	return AgyPresence(answer, h.log)
+	status, _ := jsonObject(answer.Body)
+	email, _ := status["idTokenEmail"].(string)
+	return AgyPresence(answer, h.log), AgyCredential{idTokenEmail: strings.TrimSpace(email)}
 }
 
 // AgyPresence interprets GET /egress/api/agy-credential's response.
@@ -367,9 +408,12 @@ func ParseAgyCredential(text string, log *slog.Logger) AgyCredential {
 	authMethod, _ := jsonString(top, "auth_method")
 	email, _ := jsonString(top, "id_token_email")
 
-	tokObj := top
+	tokObj, unfit := top, "its token is not nested"
 	if nested, ok := rawObject(top["token"]); ok {
-		tokObj = nested
+		tokObj, unfit = nested, ""
+	}
+	if unfit == "" && authMethod != AgyAuthMethod {
+		unfit = "its auth_method is not " + AgyAuthMethod
 	}
 	access, _ := jsonString(tokObj, "access_token")
 	refresh, _ := jsonString(tokObj, "refresh_token")
@@ -380,6 +424,7 @@ func ParseAgyCredential(text string, log *slog.Logger) AgyCredential {
 			refreshToken: refresh,
 			authMethod:   authMethod,
 			idTokenEmail: email,
+			unfit:        unfit,
 		}
 	}
 	if strings.TrimSpace(access) == "" || strings.TrimSpace(refresh) == "" {
@@ -425,12 +470,8 @@ func AgyBody(login AgyCredential) string {
 }
 
 func agyPlaceholderFor(login AgyCredential) string {
-	authMethod := login.authMethod
-	if authMethod == "" {
-		authMethod = "consumer"
-	}
 	out := map[string]any{
-		"auth_method": authMethod,
+		"auth_method": AgyAuthMethod,
 		"token": map[string]any{
 			"access_token":  Placeholder,
 			"refresh_token": Placeholder,
