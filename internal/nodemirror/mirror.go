@@ -310,6 +310,9 @@ type Area struct {
 	noRoom        bool // there was no room to copy oldVolume
 	told          told
 	pulling       *pulling
+	damaged       damaged
+	// decided: this process has once decided the routing. Until then the files are the runner's before it (route, tellWaits).
+	decided bool
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -793,6 +796,7 @@ func (a *Area) unroute(ctx context.Context) string {
 	a.leaseGit = ""
 	written, arts := a.written, a.writtenArts
 	a.mu.Unlock()
+	a.decided = true
 	a.tellWaits(ctx, false) // before the stop: from here on it does not serve, also where no hold said so
 	if a.helper(ctx) != "" {
 		if written == nil || *written != "" {
@@ -988,6 +992,7 @@ func (a *Area) settle() {
 	a.mu.Lock()
 	a.kept = nil
 	a.mu.Unlock()
+	a.damaged = damaged{}
 	if a.pulling != nil {
 		a.pulling.cancel()
 		a.pulling = nil

@@ -342,3 +342,216 @@ func TestAnInspectThatFailsAtTheChangeKeepsTheOldMirrorsRouting(t *testing.T) {
 	truth(t, !first)
 	f.untouched(n)
 }
+
+// qits-5623: docker has an image, and cannot read it.
+const damaged = "Error response from daemon: content digest sha256:aa: not found"
+
+// inspects has docker answer err about image, while on.
+func (f *fixture) inspects(on *bool, image, err string) {
+	f.fake.Func(func(args []string) (fakedocker.Answer, bool) {
+		return fakedocker.Answer{Code: 1, Err: err}, *on && fakedocker.Key(args) == "image-inspect" && args[len(args)-1] == image
+	})
+}
+
+// looksAt is a pass for m after d, and the end of a pull it began.
+func (f *fixture) looksAt(m protocol.NodeMirror, d time.Duration) {
+	f.goOn(d)
+	f.on(m)
+	f.a.PullEnded()
+}
+
+func TestTheThirdErrorInARowAMinuteAfterTheFirstPullsADamagedImage(t *testing.T) {
+	for what, after := range map[string][]time.Duration{
+		"looks 15 s apart": {0, 15 * time.Second, 15 * time.Second, 15 * time.Second, 15 * time.Second},
+		"looks 2 s apart":  {0, 2 * time.Second, 2 * time.Second, 2 * time.Second, 54 * time.Second},
+		"slow looks":       {0, 2 * time.Minute, time.Second},
+	} {
+		f, n, _ := busy(t)
+		f.tick = 0
+		broken := true
+		f.inspects(&broken, newImg, damaged)
+		for i, d := range after {
+			eq(t, 0, f.pulls(), what, i)
+			f.looksAt(bumped(), d)
+			f.untouched(n)
+		}
+		eq(t, 1, f.pulls(), what)
+		eq(t, len(after)-1, f.logged("does not know whether"), what, f.logs.all())
+		eq(t, 1, f.logged("cannot read the one it has"), what, f.logs.all())
+
+		broken = false // the pull repaired it
+		f.on(bumped())
+		f.untouched(n)
+		f.goOn(nodemirror.IdleWait)
+		f.on(bumped())
+		f.holds(n)
+	}
+}
+
+func TestADamagedImageIsPulledAgainFiveMinutesAfterTheEndOfTheLastPull(t *testing.T) {
+	for _, why := range []string{"", "manifest unknown"} {
+		f, n, _ := busy(t)
+		f.tick = 0
+		n.refuse(why)
+		broken := true
+		f.inspects(&broken, newImg, damaged)
+		for range 5 {
+			f.looksAt(bumped(), 15*time.Second)
+		}
+		eq(t, 1, f.pulls())
+		for pulls := 1; pulls < 5; pulls++ {
+			f.looksAt(bumped(), 15*time.Second) // sees its end
+			f.looksAt(bumped(), nodemirror.DamagedPause-time.Second)
+			eq(t, pulls, f.pulls(), why)
+			f.looksAt(bumped(), time.Second)
+			eq(t, pulls+1, f.pulls(), why)
+		}
+		f.untouched(n)
+		eq(t, 4, f.logged("does not know whether"), f.logs.all())
+		eq(t, 1, f.logged("could not pull"), f.logs.all())
+		eq(t, 1, f.logged("tries again every 5 min"), f.logs.all())
+	}
+}
+
+func TestAPullOfADamagedImageThatTakesLongIsNotFollowedByAnotherMeanwhile(t *testing.T) {
+	f, n, _ := busy(t)
+	f.tick = 0
+	broken := true
+	f.inspects(&broken, newImg, damaged)
+	f.fake.Hang("pull", time.Minute)
+	for range 40 {
+		f.on(bumped())
+		f.untouched(n)
+		f.goOn(15 * time.Second)
+	}
+	f.pulled(1)
+	eq(t, 1, f.pulls())
+	f.fake.Hang("pull", 0)
+	f.a.PullEnded()
+	f.looksAt(bumped(), 0)
+	f.looksAt(bumped(), nodemirror.DamagedPause-time.Second)
+	eq(t, 1, f.pulls(), "from its end, not its start")
+	f.looksAt(bumped(), time.Second)
+	eq(t, 2, f.pulls())
+}
+
+// An image that was repaired and is damaged once more has no pause to wait for.
+func TestAnImageDamagedAnewIsPulledAfterAMinuteAgain(t *testing.T) {
+	f, n, _ := busy(t)
+	f.tick = 0
+	broken := true
+	f.inspects(&broken, newImg, damaged)
+	for pulls := 1; pulls <= 2; pulls++ {
+		broken = true
+		for range 5 {
+			f.looksAt(bumped(), 15*time.Second)
+		}
+		eq(t, pulls, f.pulls())
+		broken = false
+		f.looksAt(bumped(), 15*time.Second)
+	}
+	f.untouched(n)
+}
+
+func TestSilenceAboutAnImageStartsNoPullAndBeginsTheCountAnew(t *testing.T) {
+	for _, silence := range []string{"Cannot connect to the Docker daemon", "Error response from daemon: context deadline exceeded"} {
+		f, n, _ := busy(t)
+		f.tick = 0
+		silent := true
+		f.inspects(&silent, newImg, silence)
+		for range 4 * 60 { // an hour
+			f.looksAt(bumped(), 15*time.Second)
+		}
+		eq(t, 0, f.pulls(), silence)
+		f.untouched(n)
+
+		broken := false
+		f.inspects(&broken, newImg, damaged)
+		for range 3 { // four errors, and silence: never a minute of errors in a row
+			broken = true
+			for range 4 {
+				f.looksAt(bumped(), 15*time.Second)
+			}
+			broken = false
+			f.looksAt(bumped(), 15*time.Second)
+		}
+		eq(t, 0, f.pulls(), silence)
+		broken = true
+		for range 5 {
+			f.looksAt(bumped(), 15*time.Second)
+		}
+		eq(t, 1, f.pulls(), silence)
+	}
+}
+
+// Of two images the errors are not added up, nor those of a replacement that was not wanted meanwhile.
+func TestTheErrorsOfAnotherImageOrOfAnEarlierChangeDoNotCount(t *testing.T) {
+	third := on()
+	third.Image = p(newImg + "-2")
+	for what, between := range map[string]protocol.NodeMirror{"another": third, "none": on()} {
+		f, _, _ := busy(t)
+		f.tick = 0
+		broken := true
+		f.inspects(&broken, newImg, damaged)
+		f.inspects(&broken, *third.Image, damaged)
+		for range 3 {
+			for _, m := range []protocol.NodeMirror{bumped(), bumped(), between} {
+				f.looksAt(m, time.Minute)
+			}
+		}
+		eq(t, 0, f.pulls(), what)
+	}
+}
+
+// The wait goes on until the error has lasted; then it begins when the image can be read again.
+func TestAnImageDamagedDuringTheWaitIsPulledAndTheWaitBeginsAnew(t *testing.T) {
+	f, n, _ := busy(t)
+	f.tick = 0
+	broken := false
+	f.inspects(&broken, newImg, damaged)
+	f.on(bumped())
+	f.goOn(nodemirror.IdleWait / 2)
+	broken = true
+	for range 4 {
+		f.looksAt(bumped(), 15*time.Second)
+	}
+	m := bumped()
+	truth(t, f.check(&m).Data["replacement"] != nil, "the wait goes on")
+	eq(t, 0, f.pulls())
+	f.looksAt(bumped(), 15*time.Second)
+	eq(t, 1, f.pulls())
+	eq(t, nil, f.check(&m).Data["replacement"])
+
+	broken = false
+	f.on(bumped())
+	f.goOn(nodemirror.IdleWait - time.Second)
+	f.on(bumped())
+	f.untouched(n)
+	f.goOn(time.Second)
+	f.on(bumped())
+	f.holds(n)
+}
+
+// Nothing is refused for an image that cannot be had: the drain ends once the error has lasted.
+func TestAnImageDamagedDuringTheHoldEndsItAndIsPulled(t *testing.T) {
+	f, n, _ := busy(t)
+	f.tick = 0
+	broken := false
+	f.inspects(&broken, newImg, damaged)
+	f.atTheLimit()
+	broken = true
+	for range 4 {
+		f.looksAt(bumped(), 15*time.Second)
+		f.holds(n)
+	}
+	eq(t, 0, f.pulls())
+
+	f.looksAt(bumped(), 15*time.Second)
+
+	eq(t, 1, f.pulls())
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
+	broken = false
+	f.on(bumped())
+	f.goesOn(n) // no second drain follows
+}

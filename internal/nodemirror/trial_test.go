@@ -253,3 +253,28 @@ func TestABadImageThatStartedUnseenIsTakenBackToo(t *testing.T) {
 
 	f.serves(n, on())
 }
+
+// qits-5623: nothing serves meanwhile, so the steps would be refused for good.
+func TestADamagedImageToGoBackToIsPulledAndServesInPlaceOfTheSickOne(t *testing.T) {
+	f, n := idle(t)
+	f.tick = 0
+	n.sick[newImg] = true
+	broken := false
+	f.inspects(&broken, mirrorImg, damaged)
+	f.on(bumped())
+	broken = true
+	f.looksAt(bumped(), nodemirror.TrialMax)
+	for range 3 {
+		f.looksAt(bumped(), 15*time.Second)
+	}
+	eq(t, 0, f.pulls())
+	eq(t, f.stamp(bumped(), gateway), n.runs(), "it may serve yet")
+	truth(t, f.a.ReleaseWaits() != "")
+	f.looksAt(bumped(), 15*time.Second)
+	eq(t, [][]string{{"pull", mirrorImg}}, f.fake.CallsOf("pull"))
+
+	broken = false // the pull repaired it
+	f.on(bumped())
+
+	f.serves(n, on())
+}

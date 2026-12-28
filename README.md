@@ -195,7 +195,17 @@ have in their environment from their start.
 - **The limit of the wait** is 2 hours when only the image changes (`IdleWait`), else 10 minutes (`ChangeWait`), as the old
   mirror may have a client that is gone. Measured on 2026-12-27 over 24 hours on three nodes: the longest time without an idle moment was 41
   minutes. A restart of the runner begins the wait anew. A docker that does not answer changes nothing: the next look goes on,
-  and the routing stays. Only its word "no such image" has the runner pull the new image (qits-5579).
+  and the routing stays (qits-5579).
+- **When an image is pulled:** the new one, or the old one to go back to, at docker's word "no such image", then at every look
+  until it is there. An error of docker's own about it, as "content digest … not found", means a damaged image once it came
+  three times in a row, the first at least a minute ago (`DamagedLooks`, `DamagedFor`): it is pulled too, and again 5 minutes after the last pull
+  ended (`DamagedPause`) while the error stays. A docker that is silent, busy or not reachable never starts a pull while a
+  mirror stands, and begins that count anew (qits-5623).
+- **A restarted runner** leaves the routing and `release-waits` as the runner before left them until it has once decided the
+  routing itself (qits-5623). So the steps go on when its first looks fail beside a healthy mirror, or docker does not say how
+  the mirror is; a reason left in `release-waits` ends by its own `until`. When docker says that the mirror does not serve,
+  the routing goes empty and the steps wait. When no mirror is wanted, or its configuration is refused, both files go empty. New
+  release containers and image builds wait for the first good look all the same, as the runner has no address to give them.
 - **The hold** is for the swap alone: no release step starts, as its step daemon is told (see below), and no build of the shared
   image builder (`REFUSED`, which qits-release reads as a wait). It begins when a look finds nothing running; a second look
   follows, and what has started in between keeps its mirror and ends the hold. This hold lasts a minute at most (`SwapMax`), whatever

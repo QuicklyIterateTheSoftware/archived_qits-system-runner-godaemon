@@ -191,6 +191,48 @@ type pulling struct {
 	why  string
 	// said is the causes logged for this image.
 	said map[string]bool
+	// seen is when a pass first saw the end of a damaged image's pull.
+	seen time.Time
+}
+
+func (p *pulling) over() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	// DamagedLooks is how many errors of docker's own in a row, the first at least DamagedFor ago, have an
+	// image count as not here: the looks are 2 s apart after a swap, so neither is enough alone.
+	DamagedLooks = 3
+	DamagedFor   = time.Minute
+	// DamagedPause is the time from the end of such an image's pull to its next one, while the error stays.
+	DamagedPause = 5 * time.Minute
+)
+
+// damaged counts docker's own errors about one image, as "content digest … not found" (qits-5623).
+type damaged struct {
+	image string
+	since time.Time // the first one
+	looks int
+}
+
+// lasts is whether answer about image is one more such error, and they have
+// lasted. Any other answer begins the count anew, silence too.
+func (d *damaged) lasts(image string, answer runner.Answer, clock func() time.Time) bool {
+	if answer != runner.AnswerError {
+		*d = damaged{}
+		return false
+	}
+	now := clock()
+	if d.image != image {
+		*d = damaged{image: image, since: now}
+	}
+	d.looks++
+	return d.looks >= DamagedLooks && now.Sub(d.since) >= DamagedFor
 }
 
 // clientPort is the runner's own port in a network error, another one at every attempt.
@@ -199,17 +241,22 @@ var clientPort = regexp.MustCompile(`:[0-9]+->`)
 // replacementHere is whether cfg's image is on the node, asked before the old
 // mirror is touched (qits-5049). While it is not, one pull of it runs beside
 // the passes, started again by the first pass after it failed; a pull of an
-// image no longer wanted ends. Never waits for a pull. Only docker's word that
-// there is no such image starts one: any other failure changes nothing (qits-5579).
+// image no longer wanted ends. Never waits for a pull. What starts one is
+// docker's word that there is no such image, or an error of its own that lasts:
+// the image is damaged, and its pull is repeated after DamagedPause only
+// (qits-5623). Until it has lasted, and whenever docker is silent, nothing
+// changes (qits-5579).
 func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) bool {
 	image, last := str(cfg.Image), a.pulling
 	if last != nil && last.image != image {
 		last.cancel()
 		a.pulling, last = nil, nil
 	}
+	over := last != nil && last.over() // before docker is asked, so that its answer is of after the pull
 	argv, err := a.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
 	asked := a.run(ctx, argv, err)
-	if !asked.OK() && !runner.Absent(asked) {
+	lasts := a.damaged.lasts(image, asked.Answer(), a.env.Clock)
+	if !asked.OK() && !runner.Absent(asked) && !lasts {
 		a.unanswered()
 		a.log.Warn(fmt.Sprintf("system-runner does not know whether its node mirror's image %s is here: %s", image, names.Brief(asked.Detail())))
 		return false
@@ -218,27 +265,47 @@ func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) boo
 		if last != nil && len(last.said) > 0 {
 			a.log.Info(fmt.Sprintf("system-runner has its node mirror's image %s now", image))
 		}
+		if over {
+			a.pulling = nil // it did its work: a damage that comes later has its own
+		}
 		return true
 	}
 	said := map[string]bool{}
-	if last == nil {
+	again := "at every look"
+	if lasts {
+		again = "every " + minutes(DamagedPause)
+	}
+	switch {
+	case last == nil && lasts:
+		a.log.Info(fmt.Sprintf("system-runner pulls its node mirror's image %s, as docker cannot read the one it has; the mirror that runs stays until it can: %s",
+			image, names.Brief(asked.Detail())))
+	case last == nil:
 		a.log.Info(fmt.Sprintf("system-runner pulls its node mirror's image %s; the mirror that runs stays until it is here", image))
-	} else {
-		select {
-		case <-last.done:
-		default:
-			return false
-		}
+	case !over:
+		return false
+	default:
 		said = last.said
 		why := last.why
 		if why == "" {
 			why = "docker does not have it after its pull"
+			if lasts {
+				why = "docker cannot read it after its pull: " + asked.Detail()
+			}
 		}
 		why = names.Brief(redact(why, cfg))
 		if cause := clientPort.ReplaceAllString(why, "->"); !said[cause] {
 			said[cause] = true
 			a.log.Warn(fmt.Sprintf("system-runner could not pull its node mirror's image %s, so the mirror that runs stays"+
-				" and it tries again at every look: %s", image, why))
+				" and it tries again %s: %s", image, again, why))
+		}
+		if lasts {
+			now := a.env.Clock()
+			if last.seen.IsZero() {
+				last.seen = now
+			}
+			if now.Sub(last.seen) < DamagedPause {
+				return false
+			}
 		}
 	}
 	a.pulling = a.startPull(image, said)

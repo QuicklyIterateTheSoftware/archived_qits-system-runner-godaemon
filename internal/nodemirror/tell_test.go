@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/qits-system-golib/protocol"
+
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 )
@@ -283,4 +285,102 @@ func TestARunnerThatDidNotTellTheStepsToWaitLogsNoEndOfIt(t *testing.T) {
 	f.on(on())
 	eq(t, []string{""}, f.waitsTold())
 	eq(t, 0, f.logged("no longer wait"), f.logs.all())
+}
+
+// qits-5623: the file is the runner's before until the routing is decided, but for a hold of this one.
+func TestAHoldOfANewRunnerIsTakenBackAlsoBeforeItsFirstGoodLook(t *testing.T) {
+	for _, fails := range []bool{false, true} { // the write of the hold, which may have reached the file
+		f, n, c := busy(t)
+		silent, broken := false, fails
+		f.restarted(c, &silent, func(key string, args []string) bool { return key == "inspect" && args[len(args)-1] == mirrorName })
+		f.breaks(&broken)
+		c.set("")
+		looks := 0
+		c.looks(func() {
+			if looks++; looks == 1 {
+				c.set(stepRuns) // Busy answers what ran before its look
+			} else {
+				silent, broken = true, false
+			}
+		})
+
+		f.on(bumped())
+
+		eq(t, 2, looks)
+		eq(t, []string{heldUntil1801, ""}, f.waitsTold(), fails)
+		eq(t, 0, len(f.wrote()), "the routing is not decided")
+		eq(t, f.stamp(on(), gateway), n.runs())
+		f.on(bumped())
+		eq(t, 2, len(f.waitsTold()), "once")
+	}
+}
+
+// qits-5623
+func TestAResetsHoldOfANewRunnerIsTakenBackAlsoBeforeItsFirstGoodLook(t *testing.T) {
+	f, _, c := busy(t)
+	silent := true
+	f.restarted(c, &silent, ofNetworks)
+	c.reads("a step that publishes")
+	f.asksReset()
+	eq(t, []string{heldUntil1811}, f.waitsTold())
+
+	f.on(on()) // it is asked for no more
+
+	eq(t, []string{heldUntil1811, ""}, f.waitsTold())
+	eq(t, 0, len(f.wrote()), "the routing is not decided")
+}
+
+// qits-5579: each end is logged with its own time.
+func TestASecondSwapOfOneRunnerIsLoggedWithItsOwnTime(t *testing.T) {
+	f, _ := idle(t)
+	f.tick = 0
+	swap := func(m protocol.NodeMirror, took time.Duration) {
+		f.probe.answer(ready, refused)
+		f.on(m)
+		f.goOn(took)
+		f.probe.answer(ready, nodemirror.ProbeAnswer{OK: true})
+		f.on(m)
+	}
+	swap(bumped(), 21*time.Second)
+	f.goOn(time.Hour)
+	swap(on(), 33*time.Second)
+	for _, took := range []string{"21s", "33s"} {
+		eq(t, 1, f.logged("no longer wait for its node mirror, "+took+" after they were told to"), f.logs.all())
+	}
+}
+
+// qits-5579: the reason is written more than once meanwhile, and the time counts from the first.
+func TestTheLoggedTimeOfADrainIsTheWholeOfIt(t *testing.T) {
+	f, _, c := busy(t)
+	f.tick = 0
+	f.atTheLimit()
+	for range 16 {
+		f.goOn(15 * time.Second)
+		f.on(bumped())
+	}
+	c.set("")
+	f.probe.answer(ready, refused)
+	f.on(bumped())
+	f.goOn(20 * time.Second)
+	f.probe.answer(ready, nodemirror.ProbeAnswer{OK: true})
+	f.on(bumped())
+	truth(t, len(f.waitsTold()) > 2, f.waitsTold())
+	eq(t, 1, f.logged("no longer wait for its node mirror, 4m20s after they were told to"), f.logs.all())
+}
+
+// qits-5623: a first look that takes the mirror away has decided the routing.
+func TestARestartedRunnerThatReplacesASickMirrorAtItsFirstLookTellsTheStepsBeforeTheStop(t *testing.T) {
+	f, n, c := busy(t)
+	f.tick = 0
+	silent := false
+	f.restarted(c, &silent, ofNetworks)
+	f.sick(n)
+
+	f.on(bumped())
+
+	eq(t, f.stamp(bumped(), gateway), n.runs(), "replaced in the same pass")
+	calls := f.since(0)
+	wait, stop := indexOf(calls, tells(notServed+`2026-12-24T18:05:00Z"}`)), indexOf(calls, stops)
+	truth(t, 0 <= wait && wait < stop, wait, stop)
+	eq(t, "", f.waitsTold()[len(f.waitsTold())-1])
 }

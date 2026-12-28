@@ -91,12 +91,17 @@ func HTTPProbe(ctx context.Context, target string) ProbeAnswer {
 
 // route brings both routing files and the RELEASE values to what the mirror
 // can serve now: one inspect when the mirror should run, none when not.
+//
+// A process that has not decided it yet leaves the files of the one before
+// alone while the mirror is healthy but docker did not say which one is wanted
+// (qits-5623): the steps go on through it. A mirror that docker says does not
+// serve is unrouted all the same.
 func (a *Area) route(ctx context.Context, cfg protocol.NodeMirror) {
 	a.mu.Lock()
 	now := a.built
 	a.mu.Unlock()
 	var seen *Seen
-	if cfg.Any() && Refusal(cfg) == "" && now != nil {
+	if cfg.Any() && Refusal(cfg) == "" && (now != nil || !a.decided) {
 		s := a.Mirror(ctx)
 		seen = &s
 		a.mu.Lock()
@@ -108,6 +113,10 @@ func (a *Area) route(ctx context.Context, cfg protocol.NodeMirror) {
 		a.log.Warn("system-runner does not know how its node mirror is: " + seen.Detail)
 		return
 	}
+	if now == nil && seen != nil && seen.Healthy() {
+		return // reconcile has said what docker did not answer
+	}
+	a.decided = true
 	serving := a.serving(cfg, now, seen)
 	git := a.desiredRouting(ctx, cfg, now, serving)
 	artifacts := a.desiredArtifacts(ctx, cfg, now, serving)

@@ -695,3 +695,44 @@ func TestAnInspectOfTheBuildNetworkThatFailsTakesNoRoutingBack(t *testing.T) {
 	eq(t, "", f.a.ReleaseWaits())
 	eq(t, routing, written(t, f.a.Written()))
 }
+
+// qits-5579: each inspect of the lease network alone; the second asks for its gateway.
+func TestOneInspectOfTheLeaseNetworkThatFailsEndsNoWait(t *testing.T) {
+	for nth := 1; nth <= 2; nth++ {
+		f, n, _ := busy(t)
+		silent, seen := false, 0
+		f.silentWhen(&silent, func(key string, _ []string) bool {
+			if key == "network-inspect" {
+				seen++
+			}
+			return key == "network-inspect" && seen == nth
+		})
+		f.on(bumped())
+		f.goOn(nodemirror.IdleWait / 2)
+		silent, seen = true, 0
+		f.on(bumped())
+		silent = false
+		truth(t, seen >= nth, seen)
+		f.untouched(n)
+		f.goOn(nodemirror.IdleWait / 2)
+		f.on(bumped())
+		f.holds(n) // the wait was not begun anew
+	}
+}
+
+// qits-5579: else a busy node might never come to its drain.
+func TestAShortHoldThatAStepEndsDoesNotBeginTheWaitAnew(t *testing.T) {
+	f, n, c := busy(t)
+	f.on(bumped())
+	f.goOn(nodemirror.IdleWait / 2)
+	c.set("")
+	c.looks(func() { c.set(stepRuns) }) // Busy answers what ran before its look
+	f.on(bumped())
+	c.looks(nil)
+	f.goesOn(n)
+	f.toldOfTheHoldAlone()
+
+	f.goOn(nodemirror.IdleWait / 2)
+	f.on(bumped())
+	f.holds(n)
+}

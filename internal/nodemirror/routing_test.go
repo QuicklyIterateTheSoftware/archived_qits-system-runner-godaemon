@@ -788,3 +788,101 @@ func TestTheHTTPProbeIsOkOnA2xxRefusedOtherwiseAndTimedOutWhenSilent(t *testing.
 	got = nodemirror.HTTPProbe(short, srv.URL+"/ready/artifacts")
 	truth(t, !got.OK && got.TimedOut, got)
 }
+
+// restarted is busy's node under a new runner, whose docker does not answer the calls which names while on.
+func (f *fixture) restarted(c *readers, on *bool, which func(key string, args []string) bool) {
+	f.a = f.area()
+	f.a.UseReaders(c)
+	f.silentWhen(on, which)
+}
+
+func ofNetworks(key string, _ []string) bool { return key == "network-inspect" }
+
+// wrote is every content written to the git routing by the runners since busy.
+func (f *fixture) wrote() []string {
+	var out []string
+	for _, c := range f.writes() {
+		out = append(out, envOf(c, nodemirror.ContentEnv))
+	}
+	return out
+}
+
+// qits-5623: the routing and release-waits of the runner before stay, and the steps go on.
+func TestAFirstLookWithOneFailedInspectBesideAHealthyMirrorTakesNothingFromTheSteps(t *testing.T) {
+	for what, which := range map[string]func(networks int, key string, args []string) bool{
+		"the network": func(n int, key string, _ []string) bool { return key == "network-inspect" && n == 1 },
+		"its gateway": func(n int, key string, _ []string) bool { return key == "network-inspect" && n == 2 },
+		"the mirror": func(_ int, key string, args []string) bool {
+			return key == "inspect" && args[len(args)-1] == mirrorName
+		},
+		"every network":  func(_ int, key string, _ []string) bool { return key == "network-inspect" },
+		"docker is gone": func(int, string, []string) bool { return true },
+	} {
+		f, n, c := busy(t)
+		silent, networks := true, 0
+		f.restarted(c, &silent, func(key string, args []string) bool {
+			if key == "network-inspect" {
+				networks++
+			}
+			return which(networks, key, args)
+		})
+		for range 3 { // as long as the fault lasts
+			networks = 0
+			f.on(on())
+			eq(t, 0, len(f.fake.CallsOf("run")), what, f.fake.Calls())
+			f.goOn(15 * time.Second)
+		}
+		truth(t, f.a.ReleaseWaits() != "", what, "the runner has no address for an image build yet")
+
+		silent = false
+		f.on(on())
+		f.goesOn(n)
+		eq(t, []string{routing}, f.wrote(), what)
+		eq(t, []string{""}, f.waitsTold(), what)
+	}
+}
+
+// qits-5623: what docker says of the mirror counts, also when it does not say which one is wanted.
+func TestAFirstLookThatFindsTheMirrorNotServingHasTheStepsWait(t *testing.T) {
+	for what, ends := range map[string]func(f *fixture, n *node){
+		"absent":    func(_ *fixture, n *node) { n.stamp = "" },
+		"exited":    func(_ *fixture, n *node) { n.status = "exited" },
+		"starting":  func(_ *fixture, n *node) { n.sick[mirrorImg] = true },
+		"unhealthy": func(f *fixture, n *node) { f.sick(n) },
+	} {
+		for _, later := range []bool{false, true} { // it was healthy at the first look
+			f, n, c := busy(t)
+			f.tick = 0
+			silent := true
+			f.restarted(c, &silent, ofNetworks)
+			if later {
+				f.on(on())
+				eq(t, 0, len(f.fake.CallsOf("run")), what)
+			}
+			ends(f, n)
+
+			f.on(on())
+
+			eq(t, []string{""}, f.wrote(), what, later)
+			eq(t, "", written(t, f.a.WrittenArtifacts()), what, later)
+			eq(t, []string{notServed + `2026-12-24T18:05:00Z"}`}, f.waitsTold(), what, later)
+		}
+	}
+}
+
+// qits-5623
+func TestWithNoMirrorWantedASilentDockerLeavesBothFilesEmpty(t *testing.T) {
+	refused := on()
+	refused.ClientID = nil
+	for what, m := range map[string]protocol.NodeMirror{"off": off(), "refused": refused} {
+		f, _, c := busy(t)
+		silent := true
+		f.restarted(c, &silent, func(key string, _ []string) bool { return key == "network-inspect" || key == "inspect" })
+
+		f.on(m)
+
+		eq(t, []string{""}, f.wrote(), what)
+		eq(t, "", written(t, f.a.WrittenArtifacts()), what)
+		eq(t, []string{""}, f.waitsTold(), what)
+	}
+}

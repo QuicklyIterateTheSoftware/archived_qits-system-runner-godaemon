@@ -46,7 +46,9 @@ var (
 // told is what this process last wrote to ReleaseWaitsFile; a pass's own.
 type told struct {
 	// known: the last write worked, so the file says reason and until.
-	known  bool
+	known bool
+	// tried: this process wrote it, or may have: a write that failed too.
+	tried  bool
 	reason string
 	until  time.Time
 	// since is when a reason was first written, until the file is emptied.
@@ -58,9 +60,12 @@ type told struct {
 // releaseWaitsUntil is ReleaseWaits, and until when a step waits for it at
 // most: the hold's end by the clock, or NotServedFor from now while the mirror
 // does not serve. Both hold once a hold has the mirror unrouted; the later one counts.
+// Before the routing is decided it is not known that the mirror does not serve, so only a hold counts.
 func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time) {
-	if reason = a.ReleaseWaitsFor(a.current()); reason != "" {
-		until = now.Add(NotServedFor)
+	if a.decided {
+		if reason = a.ReleaseWaitsFor(a.current()); reason != "" {
+			until = now.Add(NotServedFor)
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -82,6 +87,8 @@ func (a *Area) releaseWaitsUntil(now time.Time) (reason string, until time.Time)
 // tellWaits brings ReleaseWaitsFile to what holds now: written when the reason
 // changed, or when the file has less than half of the time there is to give:
 // so also right before the stop, as the swap may take longer than its hold. The end of a pass also writes over what a helper that timed out may write late.
+// Before the routing is decided only a hold of this process is told, and taken back: what the runner
+// before left there ends by its own until (qits-5623).
 // Once it is empty again the log says how long the steps were told to wait (qits-5579).
 func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	now := a.env.Clock()
@@ -90,6 +97,9 @@ func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 	again := passEnds && a.writeAgain[ReleaseWaitsFile] > 0
 	a.mu.Unlock()
 	t := &a.told
+	if reason == "" && !a.decided && !t.tried {
+		return
+	}
 	fresh := reason == "" || t.until.Sub(now) >= until.Sub(now)/2
 	if t.known && t.reason == reason && fresh && !again {
 		return
@@ -102,6 +112,7 @@ func (a *Area) tellWaits(ctx context.Context, passEnds bool) {
 		}{reason, until.UTC().Format(time.RFC3339)})
 		content = string(wire)
 	}
+	t.tried = true
 	t.known = a.tell(ctx, ReleaseWaitsTold, content)
 	if !t.known {
 		return
