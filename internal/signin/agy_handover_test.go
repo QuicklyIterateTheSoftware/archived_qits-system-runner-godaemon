@@ -104,3 +104,62 @@ func TestAgyHandOverOnATargetWithoutALogin(t *testing.T) {
 		})
 	}
 }
+
+// A placeholder that agy does not read is rewritten, on whatever node it lies, and until then the login does not read
+// PRESENT (qits-5626). The forms are those with which agy 1.6.4 started signed out, or in.
+func TestAPlaceholderThatAgyDoesNotReadIsMended(t *testing.T) {
+	const token = `{"access_token":"` + Placeholder + `","refresh_token":"` + Placeholder + `","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}`
+	const held = `{"held":true,"usable":true,"authMethod":"gcp","idTokenEmail":"me@example.test","lastRefreshError":null}`
+	for name, c := range map[string]struct {
+		file, door string
+		write      int
+		writes     bool
+		want       protocol.LoginPresence
+	}{
+		"good":                  {`{"auth_method":"consumer","id_token_email":"me@example.test","token":` + token + `}`, held, 0, false, protocol.LoginPresent},
+		"flat":                  {token, held, 0, true, protocol.LoginPresent},
+		"no auth_method":        {`{"token":` + token + `}`, held, 0, true, protocol.LoginPresent},
+		"another auth_method":   {`{"auth_method":"unified","token":` + token + `}`, held, 0, true, protocol.LoginPresent},
+		"not to be written":     {`{"auth_method":"unified","token":` + token + `}`, held, 1, true, protocol.LoginAbsent},
+		"egress holds none":     {`{"auth_method":"unified","token":` + token + `}`, `{"held":false}`, 0, true, protocol.LoginAbsent},
+		"no email":              {`{"auth_method":"consumer","token":` + token + `}`, held, 0, true, protocol.LoginPresent},
+		"no email, not written": {`{"auth_method":"consumer","token":` + token + `}`, held, 1, true, protocol.LoginPresent},
+		"no email known":        {`{"auth_method":"consumer","token":` + token + `}`, `{"held":true}`, 0, false, protocol.LoginPresent},
+		"holds no token":        {`{"auth_method":"consumer","token":{}}`, held, 0, false, protocol.LoginAbsent},
+		"cannot be read":        {`{"auth_method":`, held, 0, false, protocol.LoginUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(settings.ExternalVolumes{})
+			door := &fakeDoor{getStatus: 200, getBody: c.door}
+			p := n.probe(nil, handOverNow)
+			p.SetAgyHandOver(NewAgyHandOver(n.docker, n.helpers, n.volumes, n.names, door, nil, nil, n.log))
+			n.answerFor("run", ModeRead, 0, agyReadOutput(AgyTokenLegacy, c.file), "")
+			n.answerFor("run", ModeWrite, c.write, "", "")
+			if got := p.agyState(context.Background(), testImage, true); got != c.want {
+				t.Errorf("agy reads %s, want %s", got, c.want)
+			}
+			ran := strings.Join(n.fake.Joined(), "\n")
+			wrote := strings.Contains(ran, AgyContentEnv+"={")
+			if wrote != c.writes || len(door.puts) != 0 {
+				t.Fatalf("wrote %v, puts %d", wrote, len(door.puts))
+			}
+			if wrote && (!strings.Contains(ran, `"auth_method":"consumer"`) || !strings.Contains(ran, AgyExpectEnv+"="+sha256Of(c.file))) {
+				t.Fatalf("wrote another form, or over a changed file: %s", ran)
+			}
+			if wrote && c.door == held && !strings.Contains(ran, `"id_token_email":"me@example.test"`) {
+				t.Fatalf("wrote no account: %s", ran)
+			}
+		})
+	}
+}
+
+// The sign-in asks without mending: a placeholder that agy does not read is no login, so it goes on.
+func TestASignInDoesNotStopAtAPlaceholderThatAgyDoesNotRead(t *testing.T) {
+	n := newNode(settings.ExternalVolumes{})
+	p := n.probe(nil, handOverNow)
+	p.SetAgyHandOver(NewAgyHandOver(n.docker, n.helpers, n.volumes, n.names, &fakeDoor{getStatus: 200, getBody: `{"held":true}`}, nil, nil, n.log))
+	n.answerFor("run", ModeRead, 0, agyReadOutput(AgyTokenLegacy, `{"token":{"access_token":"`+Placeholder+`"}}`), "")
+	if got := p.AgyState(context.Background(), testImage); got != protocol.LoginAbsent {
+		t.Fatalf("agy reads %s", got)
+	}
+}

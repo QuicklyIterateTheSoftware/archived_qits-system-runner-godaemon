@@ -90,6 +90,8 @@ const (
 	KindReal Kind = "REAL"
 	// KindPlaceholder is the placeholder: qits-egress holds the login.
 	KindPlaceholder Kind = "PLACEHOLDER"
+	// KindUnfit is a placeholder in a form that its harness does not read, so it starts signed out (qits-5626).
+	KindUnfit Kind = "UNFIT"
 	// KindUnreadable is a file docker could not read, or not JSON: nothing is decided on it.
 	KindUnreadable Kind = "UNREADABLE"
 )
