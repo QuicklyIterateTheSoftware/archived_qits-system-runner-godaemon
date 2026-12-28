@@ -245,6 +245,12 @@ func TestASwapStaysWithinItsLimitsWheneverDockerIsSilent(t *testing.T) {
 	one("a step of 6 h: limit, drain, cut", 160*m, []time.Duration{long}, nil)
 	one("bad image, never healthy", 30*m, nil, func(s *sim) { delete(s.ready, newImg) })
 	one("slow image, healthy after 85 s", 30*m, nil, func(s *sim) { s.ready[newImg] = 85 * time.Second })
+	// the old mirror served, and is down when the new image takes its place (qits-5645)
+	down := func(s *sim) {
+		s.f.on(on())
+		s.n.set("exited")
+	}
+	one("old mirror down at the swap, bad image", 50*m, nil, func(s *sim) { down(s); delete(s.ready, newImg) })
 
 	// docker silent for 5 minutes from a moment on
 	from := func(s *sim, key string, after time.Duration) {
@@ -304,6 +310,19 @@ func TestASwapStaysWithinItsLimitsWheneverDockerIsSilent(t *testing.T) {
 			delete(s.ready, newImg)
 			from(s, "create", 0)
 		})
+		for _, bad := range []string{newImg, mirrorImg} { // the one that is never healthy
+			for _, at := range []struct {
+				key   string
+				after time.Duration
+			}{{"rm", 0}, {"create", 0}, {"start", 0}, {"", 15 * time.Second}, {"rm", m}, {"create", m}, {"start", m}, {"", 2 * m}, {"", 4 * m}} {
+				one(fmt.Sprintf("old mirror down at the swap, %s bad, silent at %q after %v, %s", bad[len(bad)-6:], at.key, at.after, mode.name), 160*m, nil, func(s *sim) {
+					set(s)
+					down(s)
+					delete(s.ready, bad)
+					from(s, at.key, at.after)
+				})
+			}
+		}
 		one("silent at the create, bad image, "+mode.name, 60*m, nil, func(s *sim) {
 			set(s)
 			delete(s.ready, newImg)

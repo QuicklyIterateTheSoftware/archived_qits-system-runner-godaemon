@@ -223,7 +223,16 @@ have in their environment from their start.
   seconds (`TrialMax`), goes, and the old image runs again. The image cleanups keep the old image meanwhile. If it is not on
   the node all the same, the new one stays until the old one is pulled. The new one is tried again after an hour, or at once when another image is
   wanted. The 90 seconds of one whose start docker reported as failed begin when a look finds it (qits-5579). A change
-  of more than the image has no way back, nor has a swap in whose 90 seconds the runner itself restarts.
+  of more than the image has no way back.
+  - The old image is the one whose mirror was last seen healthy (qits-5645), so there is a way back also when that mirror is
+    down or gone at the swap. It is kept in `node-mirror-served` of the state directory (`<image> <stamp>`), so also over
+    a restart of the runner: one in the 90 seconds begins them anew. An image that never served is no way back. A file
+    that is missing or damaged, or of another configuration, means that there is none.
+  - An old image whose mirror was down at the swap, or of which a restarted runner does not know that, has 90 seconds to be
+    healthy too. If it is not, the new one runs again, now for an hour, then the old one gets its next 90 seconds. After three such tries
+    (`BackTries`) the old image is forgotten and the new one stays. The time in which docker says nothing does not count for it.
+  - In the log: "did not serve … it is not tried again before" when the old image runs again, and "has no image that serves" each
+    time it does not serve either.
 - **What counts as running:** read from outside with one `docker top` for each running release container, the preparer among
   them, so it is right after a restart of the runner too (`internal/leases/steps.go`). This look enters no container.
   - A step of the container's step daemon (qits-5338): a child process of `qits-release-service step-daemon`. A container whose

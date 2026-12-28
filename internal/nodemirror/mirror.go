@@ -296,6 +296,8 @@ type Area struct {
 	hold    hold
 	wait    wait
 	trial   trial
+	served  served // a pass's own, as is unsaved: ServedFile does not have it
+	unsaved bool
 	made    time.Time // when the mirror was last started
 	// resetWaits is each reset that is asked for and not done, by option.
 	resetWaits map[string]resetWait
@@ -335,6 +337,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 		askAgain: o.AskAgain, asked: map[string]*asking{}, waited: map[needs]bool{}, leaseArtifacts: map[string]string{},
 		writeAgain: map[string]int{}, resetWaits: map[string]resetWait{}, tries: map[string]*resetTry{}, timedOutHelpers: map[string]bool{},
 		copyWithin: o.CopyWithin, gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
+	a.served = a.readServed()
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
 		a.helper = own.get
@@ -838,6 +841,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	seen := a.Mirror(ctx)
 	if seen.Presence == buildplane.Unknown {
 		a.unanswered()
+		a.moreTime()
 	}
 	if !cfg.Any() || why != "" {
 		a.settle()
@@ -878,10 +882,9 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			return
 		}
 	}
-	cfg = a.imageToRun(cfg)
+	cfg = a.imageToRun(cfg, seen)
 	built := a.Desired(cfg, gateway, buildGateway)
 	a.setBuilt(&built)
-	before := "" // the image that a new one is tried in the place of
 	switch seen.Presence {
 	case buildplane.Unknown:
 		a.log.Warn(fmt.Sprintf("system-runner could not inspect its node mirror %s: %s", a.container, seen.Detail))
@@ -895,8 +898,9 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		return
 	case buildplane.Present:
 		a.foreignWarned = false
+		learned := a.learn(ctx, str(cfg.Image), built, seen)
 		if built.Stamp == seen.Stamp {
-			failed := a.tried(seen)
+			failed := a.tried(cfg, seen, gateway, buildGateway)
 			if failed == "" {
 				a.settle()
 			} else if a.replacementHere(ctx, a.back(cfg)) { // else it stays, and may serve yet
@@ -919,13 +923,12 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			a.startStopped(ctx, seen)
 			return
 		}
-		var known bool
-		if before, known = a.imageBefore(ctx, cfg, seen, gateway, buildGateway); !known {
+		if !learned {
 			a.unanswered() // neither its patience nor its way back is known: the next look has both
 			return
 		}
 		patience := ChangeWait
-		if before != "" {
+		if a.wayBack(cfg, gateway, buildGateway) != "" {
 			patience = IdleWait
 		}
 		if a.mayStop(ctx, seen, patience) != "" {
@@ -944,7 +947,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.foreignWarned = false
 		a.settle()
 	}
-	a.tryOut(ctx, cfg, built, before, gateway, buildGateway)
+	a.tryOut(ctx, cfg, built, a.wayBack(cfg, gateway, buildGateway), !seen.Healthy(), gateway, buildGateway)
 }
 
 func up(seen Seen) bool { return seen.Status == "running" || seen.Status == "restarting" }
