@@ -8,28 +8,34 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 )
 
-// A lease resolving through the node tunnel where the node has one
-// (qits-2068): off the platform host, where the node tunnel's DNS at
-// 100.96.0.1 answers, a lease keeps its run network and gets --dns 100.96.0.1
+// A lease resolving through the shared network or old node tunnel where the
+// node has one (qits-2068, qits-5669): off the platform host, where the shared
+// network's DNS at 10.231.0.1 answers (or, falling back, the old VPN tunnel's
+// DNS at 100.96.0.1), a lease keeps its run network and gets --dns <server>
 // followed by the runner's own upstreams. Asked at every create, after
 // PlatformDNS, never cached: a spec that already has resolvers (the overlay
 // won) is returned unchanged without a probe; else one UDP A query for the
-// host of the runner's server URL to 100.96.0.1:53 within a second (only a
-// NOERROR answer with the query's id counts); then the upstreams from the
-// runner's resolv.conf without 100.96.0.1 (none: the spec unchanged, with a
-// WARN). Resolvers answers the same list without a spec, for the successor
-// and the builder. Never panics. Java: NodeTunnel.
+// host of the runner's server URL to 10.231.0.1:53 within a second, falling
+// back to 100.96.0.1:53 if 10.231.0.1 does not answer (only a NOERROR answer
+// with the query's id counts); then the upstreams from the runner's
+// resolv.conf without 10.231.0.1 or 100.96.0.1 (none: the spec unchanged,
+// with a WARN). Resolvers answers the same list without a spec, for the
+// successor and the builder. Never panics. Java: NodeTunnel.
 
 const (
-	// TunnelDNSAddress is the tunnel's DNS address: qits-gateway's own tunnel address.
+	// NodesDNSAddress is the qits-private shared network's DNS address, served
+	// by nodes-agent (relaying to qits-dns). Probed before TunnelDNSAddress.
+	NodesDNSAddress = "10.231.0.1"
+	// TunnelDNSAddress is the old VPN tunnel's DNS address: qits-gateway's own tunnel address.
 	TunnelDNSAddress = "100.96.0.1"
-	// TunnelDNSPort is the port of TunnelDns's bind.
+	// TunnelDNSPort is the port of the DNS bind.
 	TunnelDNSPort = 53
 	// ProbeTimeout is how long the probe waits for the answer.
 	ProbeTimeout = time.Second
@@ -42,7 +48,10 @@ type Probe func(server netip.AddrPort, name string, timeout time.Duration) bool
 // NeverProbe never hears an answer: a node without the tunnel.
 func NeverProbe(netip.AddrPort, string, time.Duration) bool { return false }
 
-// TunnelDNS is the tunnel's DNS server address and port.
+// NodesDNS is the shared network's DNS server address and port.
+var NodesDNS = netip.AddrPortFrom(netip.MustParseAddr(NodesDNSAddress), TunnelDNSPort)
+
+// TunnelDNS is the old VPN tunnel's DNS server address and port.
 var TunnelDNS = netip.AddrPortFrom(netip.MustParseAddr(TunnelDNSAddress), TunnelDNSPort)
 
 // NodeTunnel decides a lease's resolvers off the platform host.
@@ -67,6 +76,7 @@ func NewNodeTunnel(probe Probe, probeHost, resolvConf string, log *slog.Logger) 
 
 type tunnelLookup struct {
 	answers bool
+	server  string
 	dns     []string
 }
 
@@ -76,17 +86,26 @@ func (t *NodeTunnel) lookup() (out tunnelLookup, err error) {
 			out, err = tunnelLookup{}, fmt.Errorf("%v", r)
 		}
 	}()
-	if !t.probe(TunnelDNS, t.probeHost, ProbeTimeout) {
+	server := ""
+	switch {
+	case t.probe(NodesDNS, t.probeHost, ProbeTimeout):
+		server = NodesDNSAddress
+	case t.probe(TunnelDNS, t.probeHost, ProbeTimeout):
+		server = TunnelDNSAddress
+	default:
 		return tunnelLookup{}, nil
 	}
-	upstreams := UpstreamsBesides(t.resolvConf, TunnelDNSAddress, nil, t.log)
+	upstreams := slices.DeleteFunc(UpstreamsBesides(t.resolvConf, server, nil, t.log), func(s string) bool {
+		return s == NodesDNSAddress || s == TunnelDNSAddress
+	})
 	if len(upstreams) == 0 {
-		return tunnelLookup{answers: true}, nil
+		return tunnelLookup{answers: true, server: server}, nil
 	}
-	return tunnelLookup{answers: true, dns: append([]string{TunnelDNSAddress}, upstreams...)}, nil
+	return tunnelLookup{answers: true, server: server, dns: append([]string{server}, upstreams...)}, nil
 }
 
-// Apply is spec with 100.96.0.1 first among its resolvers, or spec itself.
+// Apply is spec with the answering DNS server (10.231.0.1, else 100.96.0.1)
+// first among its resolvers, or spec itself.
 func (t *NodeTunnel) Apply(spec docker.ContainerSpec, name string) docker.ContainerSpec {
 	if len(spec.DNS) > 0 {
 		return spec
@@ -97,11 +116,12 @@ func (t *NodeTunnel) Apply(spec docker.ContainerSpec, name string) docker.Contai
 		t.log.Warn(fmt.Sprintf("system-runner runs %s off the node tunnel: %s", name, err))
 		return spec
 	case !l.answers:
-		t.log.Debug(fmt.Sprintf("system-runner runs %s off the node tunnel: %s does not answer", name, TunnelDNSAddress))
+		t.log.Debug(fmt.Sprintf("system-runner runs %s off the node tunnel: neither %s nor %s answers",
+			name, NodesDNSAddress, TunnelDNSAddress))
 		return spec
 	case len(l.dns) == 0:
 		t.log.Warn(fmt.Sprintf("system-runner runs %s off the node tunnel although %s answers: no upstream resolver in %s",
-			name, TunnelDNSAddress, t.resolvConf))
+			name, l.server, t.resolvConf))
 		return spec
 	}
 	t.log.Debug(fmt.Sprintf("system-runner puts %s on the node tunnel: resolvers %s", name, javaList(l.dns)))
@@ -109,8 +129,8 @@ func (t *NodeTunnel) Apply(spec docker.ContainerSpec, name string) docker.Contai
 }
 
 // Choice is the resolver this node would put first on a lease off the
-// overlay created now: 100.96.0.1 when the probe answers and an upstream
-// follows it, else "". Logged at DEBUG only.
+// overlay created now: 10.231.0.1 (else 100.96.0.1) when the probe answers
+// and an upstream follows it, else "". Logged at DEBUG only.
 func (t *NodeTunnel) Choice() string {
 	l, err := t.lookup()
 	if err != nil {
@@ -118,7 +138,7 @@ func (t *NodeTunnel) Choice() string {
 		return ""
 	}
 	if len(l.dns) == 0 {
-		why := TunnelDNSAddress + " does not answer"
+		why := fmt.Sprintf("neither %s nor %s answers", NodesDNSAddress, TunnelDNSAddress)
 		if l.answers {
 			why = "no upstream resolver in " + t.resolvConf
 		}
@@ -128,9 +148,9 @@ func (t *NodeTunnel) Choice() string {
 	return l.dns[0]
 }
 
-// Resolvers is the node tunnel's resolvers as of now: 100.96.0.1 followed by
-// the runner's own upstreams, nil when the probe hears nothing or no upstream
-// is left. Asked afresh each time (qits-2090).
+// Resolvers is the answering DNS server (10.231.0.1, else 100.96.0.1) followed
+// by the runner's own upstreams, nil when neither probe hears an answer or no
+// upstream is left. Asked afresh each time (qits-2090).
 func (t *NodeTunnel) Resolvers() []string {
 	l, err := t.lookup()
 	switch {
@@ -138,10 +158,11 @@ func (t *NodeTunnel) Resolvers() []string {
 		t.log.Warn("system-runner runs its own containers off the node tunnel: " + err.Error())
 		return nil
 	case !l.answers:
-		t.log.Debug(fmt.Sprintf("system-runner runs its own containers off the node tunnel: %s does not answer", TunnelDNSAddress))
+		t.log.Debug(fmt.Sprintf("system-runner runs its own containers off the node tunnel: neither %s nor %s answers",
+			NodesDNSAddress, TunnelDNSAddress))
 	case len(l.dns) == 0:
 		t.log.Warn(fmt.Sprintf("system-runner runs its own containers off the node tunnel although %s answers: no upstream resolver in %s",
-			TunnelDNSAddress, t.resolvConf))
+			l.server, t.resolvConf))
 	}
 	return l.dns
 }
@@ -159,8 +180,11 @@ func HostOf(raw string) string {
 	return u.Hostname()
 }
 
-// OnTunnel reports whether dns is the node tunnel's: 100.96.0.1 first.
-func OnTunnel(dns []string) bool { return len(dns) > 0 && dns[0] == TunnelDNSAddress }
+// OnTunnel reports whether dns is the shared network's (10.231.0.1) or the old
+// node tunnel's (100.96.0.1) first.
+func OnTunnel(dns []string) bool {
+	return len(dns) > 0 && (dns[0] == NodesDNSAddress || dns[0] == TunnelDNSAddress)
+}
 
 // UDPAnswers is the production probe: one "<name> A IN" query, recursion
 // desired, to server; true only for a reply from that server carrying the

@@ -131,7 +131,7 @@ func render(t *testing.T, kmsg, kvm bool) string {
 	for k, v := range map[string]string{
 		"IMAGE": installImage, "ENV_PREFIX": "QITS_SYSTEM_RUNNER_", "NAME_PREFIX": "qits-system-runner",
 		"LABEL_ROOT": "qits.system.runner", "STATE_DIR": "/var/lib/qits-system-runner",
-		"PAGE": "the System UI's Targets page", "NETWORK_ACCESS_URL": "",
+		"PAGE":        "the System UI's Targets page",
 		"TUNING":      "QITS_SYSTEM_RUNNER_DOCKER_TIMEOUT QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME",
 		"HOST_CGROUP": "    -v " + HostCgroupBind + " \\\n",
 		"KERNEL_LOG":  strings.ReplaceAll(kernelLogBlock, "[ -c /dev/kmsg ]", answer(kmsg)),

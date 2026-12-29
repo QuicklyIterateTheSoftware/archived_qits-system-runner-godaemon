@@ -137,8 +137,8 @@ func TestOffThePlatformHostTheSuccessorGetsTheTunnelsResolversOrNone(t *testing.
 	f := newAreaFixture(t)
 	eq(t, runner.SuccessorNetworking{None: true}, f.area.SuccessorNetworking(bg))
 	f.answers.Store(true)
-	eq(t, runner.SuccessorNetworking{DNS: []string{"100.96.0.1", "192.168.188.1"}}, f.area.SuccessorNetworking(bg))
-	check(t, strings.Contains(f.log.String(), "system-runner starts its successor via the node tunnel, resolvers [100.96.0.1, 192.168.188.1]"), f.log)
+	eq(t, runner.SuccessorNetworking{DNS: []string{"10.231.0.1", "192.168.188.1"}}, f.area.SuccessorNetworking(bg))
+	check(t, strings.Contains(f.log.String(), "system-runner starts its successor via the node tunnel, resolvers [10.231.0.1, 192.168.188.1]"), f.log)
 }
 
 // --- a lease's create (the leases area's port) -------------------------------------------------
@@ -148,7 +148,7 @@ func TestALeaseIsNetworkedByQitsDnsFirstAndTheTunnelOtherwise(t *testing.T) {
 	f.answers.Store(true)
 	spec, refusal := f.area.ApplyNetworking(bg, leaseSpec(), leaseName)
 	eq(t, "", refusal)
-	eq(t, []string{"100.96.0.1", "192.168.188.1"}, spec.DNS)
+	eq(t, []string{"10.231.0.1", "192.168.188.1"}, spec.DNS)
 
 	f.fake.answer(networkInspect, netID+"\n")
 	f.fake.answer(serviceLs, "")
@@ -181,7 +181,7 @@ func TestResolversNeverWaitAndAreAskedOnTheAreasOwnGoroutine(t *testing.T) {
 	check(t, time.Since(started) < 500*time.Millisecond, "Resolvers waited on docker")
 	close(release)
 	waitFor(t, func() bool { return len(f.area.Resolvers(bg)) > 0 })
-	eq(t, []string{"100.96.0.1", "192.168.188.1"}, f.area.Resolvers(bg))
+	eq(t, []string{"10.231.0.1", "192.168.188.1"}, f.area.Resolvers(bg))
 	eq(t, 1, len(f.fake.callsWith("network inspect")), "asked once, then kept a minute")
 }
 

@@ -162,6 +162,21 @@ func TestALeaseCreatedWhileTheTunnelWasSilentIsReportedStaleOnceAndRecreatedOnly
 	}
 }
 
+func TestStaleWarningLabelsNodesNetworkResolverAccurately(t *testing.T) {
+	r := &resolvers{}
+	fx := newFixture(t, withResolvers(r))
+	fx.node.image(wsImage)
+	fx.converge(workspace(l1, h1))
+	r.set(nodesDNS, "192.168.188.1")
+	if rep := fx.look()[l1]; !rep.ResolversStale {
+		t.Fatalf("%+v", rep)
+	}
+	warned := "system-runner's lease " + l1 + " runs without the nodes network resolver although 10.231.0.1 answers"
+	if strings.Count(fx.logs.String(), warned) != 1 {
+		t.Fatal(fx.logs)
+	}
+}
+
 func TestAContainerWithoutAGenerationLabelIsNotRecreatedForAnEntryOfGenerationZero(t *testing.T) {
 	fx := newFixture(t)
 	fx.node.image(wsImage)

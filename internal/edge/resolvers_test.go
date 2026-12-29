@@ -64,7 +64,7 @@ func TestTheNodeIsAskedOncePerMinuteAndTheAnswerKeptInBetween(t *testing.T) {
 	eq(t, 0, len(f.resolvers.Choice(bg)))
 	eq(t, 1, f.tunnelAsked)
 
-	f.tunnel = []string{TunnelDNSAddress, "192.168.188.1"}
+	f.tunnel = []string{NodesDNSAddress, "192.168.188.1"}
 	f.clock.advance(59 * time.Second)
 	check(t, !f.resolvers.Due())
 	eq(t, 0, len(f.resolvers.Choice(bg)), "still the cached answer")
@@ -72,8 +72,8 @@ func TestTheNodeIsAskedOncePerMinuteAndTheAnswerKeptInBetween(t *testing.T) {
 	eq(t, 1, f.tunnelAsked)
 
 	f.clock.advance(time.Second)
-	eq(t, TunnelDNSAddress, first(f.resolvers.Choice(bg)))
-	eq(t, []string{TunnelDNSAddress, "192.168.188.1"}, f.resolvers.Last())
+	eq(t, NodesDNSAddress, first(f.resolvers.Choice(bg)))
+	eq(t, []string{NodesDNSAddress, "192.168.188.1"}, f.resolvers.Last())
 	eq(t, 2, f.tunnelAsked)
 	f.resolvers.Choice(bg)
 	f.resolvers.Choice(bg)
