@@ -243,6 +243,9 @@ func TestAResetThatKeepsFailingHoldsAnIdleNodeForTenMinutesOnly(t *testing.T) {
 		truth(t, tries > 30 && tries <= 41, option, "tries", tries)
 		eq(t, stops, len(f.fake.CallsOf("stop")), "the mirror runs on in the pause")
 		eq(t, 2, f.logged("could not reset its node"), "the failure, and the pause")
+		eq(t, 1, f.logged("INFO system-runner could not reset its node"), "the failure retries at INFO")
+		eq(t, 1, f.logged("WARN system-runner could not reset its node"), "the pause warns")
+		eq(t, 1, f.logged("and paused it; check Docker and the containers holding the volume on this node:"), "actionable pause warning")
 		f.goOn(nodemirror.ResetPause)
 		broken = false
 		f.converge(&cfg, asked)
@@ -276,8 +279,9 @@ func TestEachNewReasonOfAResetIsLoggedOnce(t *testing.T) {
 		c.never = []string{"container somebodys"}
 		f.asksReset()
 	}
-	eq(t, 1, f.logged("yet (generation 1), it tries again at the next look: it waits for the end of workspace lease l9"))
-	eq(t, 1, f.logged("yet (generation 1), it tries again at the next look: it waits for the end of container somebodys"))
+	eq(t, 1, f.logged("INFO system-runner could not reset its node git mirror yet (generation 1), it tries again at the next look: it waits for the end of workspace lease l9"))
+	eq(t, 1, f.logged("INFO system-runner could not reset its node git mirror yet (generation 1), it tries again at the next look: it waits for the end of container somebodys"))
+	eq(t, 0, f.logged("WARN system-runner could not reset its node"), "normal waits never warn")
 	eq(t, 1, f.logged("resets its node git mirror"))
 }
 
@@ -293,6 +297,8 @@ func TestAFailureThatPassesIsTriedAgainBeforeTheReleasesAreBack(t *testing.T) {
 	f.asksReset()
 	eq(t, *resets(1, 0, 0), f.a.Applied())
 	eq(t, "", releaseWaits(f))
+	eq(t, 1, f.logged("INFO system-runner could not reset its node"), "transient failure logs INFO")
+	eq(t, 0, f.logged("WARN system-runner could not reset its node"), "transient failure never warns")
 }
 
 func TestAResetWaitsForAStepItMustNotInterrupt(t *testing.T) {
@@ -361,6 +367,8 @@ func TestAResetThatDoesNotGetDoneInterruptsAgainOnlyAfterAnHour(t *testing.T) {
 	eq(t, f.stamp(on(), gateway), n.runs())
 	eq(t, 0, len(f.fake.CallsOf("stop")))
 	truth(t, strings.Contains(f.waitsFor("git"), "is not tried again before 2026-12-24T19:11:00Z"), f.waitsFor("git"))
+	eq(t, 1, f.logged("INFO system-runner could not reset its node git mirror yet (generation 1), it tries again at the next look: it interrupts"), "interruption wait logs INFO")
+	eq(t, 1, f.logged("WARN system-runner could not reset its node git mirror (generation 1) and paused it; check Docker and the containers holding the volume on this node:"), "entering ResetPause logs actionable WARN")
 	f.goOn(nodemirror.ResetPause)
 	f.asksReset()
 	eq(t, 2, c.interrupted)

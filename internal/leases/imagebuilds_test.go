@@ -273,6 +273,16 @@ func TestABuildThatCannotHaveTheSharedBuilderIsToldWhy(t *testing.T) {
 	b.takes(release(l1, h1))
 	b.begins(step, protocol.StatusOK, "", "no image builder")
 
+	out := b.logs.String()
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "with its request's own builder") && !strings.Contains(line, "level=INFO") {
+			t.Errorf("expected INFO for own-builder fallback, got: %s", line)
+		}
+	}
+	if n := strings.Count(out, "with its request's own builder"); n != 2 {
+		t.Errorf("expected 2 own-builder fallback logs, got %d:\n%s", n, out)
+	}
+
 	b.takes(workspace(l1, h1))
 	b.begins(step, protocol.StatusNotFound, "", "no running RELEASE lease")
 	b.takes(b.entry)

@@ -89,7 +89,7 @@ func (d *Domain) beginBuild(ctx context.Context, r protocol.SharedImageBuild) (a
 	}
 	// Never in silence: a build that keeps to its own builder looks like any other.
 	if address == "" {
-		d.log.Warn(fmt.Sprintf("system-runner's image build %s in lease %s builds %s with its request's own builder: %s", r.BuildID, r.LeaseID, image, why))
+		d.log.Info(fmt.Sprintf("system-runner's image build %s in lease %s builds %s with its request's own builder: %s", r.BuildID, r.LeaseID, image, why))
 		return "", protocol.StatusOK, names.Brief(why)
 	}
 	d.log.Info(fmt.Sprintf("system-runner's image build %s in lease %s builds %s with the shared builder", r.BuildID, r.LeaseID, image))

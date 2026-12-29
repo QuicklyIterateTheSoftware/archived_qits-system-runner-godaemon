@@ -716,8 +716,13 @@ func (a *Area) resetOption(ctx context.Context, option, volume string, generatio
 	a.resetIs(option, generation, notDone)
 	if notDone != "" {
 		if t.news(notDone) {
-			a.log.Warn(fmt.Sprintf("system-runner could not reset its node %s yet (generation %d), it tries again"+
-				" at the next look: %s", option, generation, notDone))
+			if !t.until.IsZero() && notDone == t.pause() {
+				a.log.Warn(fmt.Sprintf("system-runner could not reset its node %s (generation %d) and paused it; check Docker and the containers holding the volume on this node: %s",
+					option, generation, notDone))
+			} else {
+				a.log.Info(fmt.Sprintf("system-runner could not reset its node %s yet (generation %d), it tries again"+
+					" at the next look: %s", option, generation, notDone))
+			}
 		}
 		return
 	}
