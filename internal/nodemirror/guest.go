@@ -27,6 +27,9 @@ import (
 //     release steps nothing (tell.go), which the agent does. It goes on routing
 //     its leases to the mirror that runs, and keeps its own wanted image here,
 //     for the way back.
+//   - The routing files of the workspaces are the agent's too when the claim has
+//     RoutesLabel (nodes-80): it empties them before it stops the mirror. An agent
+//     from before does not write them, so a guest goes on with it there.
 //   - The answer is the volume GuestPurpose, whose labels name this runner's
 //     version and the claim. The agent touches this runner's mirror only after
 //     it: a pass that began before the claim is over then.
@@ -41,6 +44,8 @@ import (
 const (
 	// AgentLabel is on each mirror container of the agent, its value what the container was made as.
 	AgentLabel = "qits.nodes.mirror"
+	// RoutesLabel is on the same containers of an agent that writes the routing files.
+	RoutesLabel = "qits.nodes.mirror.routes"
 	// AgentNext and AgentBefore end the names of the one that is to come, and of the one that was.
 	AgentNext, AgentBefore = "-next", "-before"
 	GuestPurpose           = "mirror-guest"
@@ -58,6 +63,8 @@ const (
 // guest is what this runner knows of an agent that has the mirror. on is under Area.mu, the rest is a pass's own.
 type guest struct {
 	on bool
+	// routes: the agent writes the routing files.
+	routes bool
 	// looked: docker has said once whose the mirror is.
 	looked bool
 	// stamp is the mirror last seen.
@@ -72,26 +79,34 @@ func (a *Area) isGuest() bool {
 	return a.guest.on
 }
 
+// agentRoutes is whether the agent writes the routing files, and not this runner.
+func (a *Area) agentRoutes() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.guest.on && a.guest.routes
+}
+
 // claim is the ID of the agent's container that asks for an answer: the one to come before the one that
-// runs, "" for none. known is false when docker did not say.
-func (a *Area) claim(ctx context.Context) (id string, known bool) {
-	argv, err := a.docker.Argv.PsFiltered(true, []string{docker.LabelPresent(AgentLabel)}, "{{.ID}}|{{.Names}}")
+// runs, "" for none; routes whether its agent writes the routing files. known is false when docker did not say.
+func (a *Area) claim(ctx context.Context) (id string, routes, known bool) {
+	argv, err := a.docker.Argv.PsFiltered(true, []string{docker.LabelPresent(AgentLabel)}, "{{.ID}}|{{.Names}}|{{.Label \""+RoutesLabel+"\"}}")
 	asked := a.run(ctx, argv, err)
 	if !asked.OK() || asked.StdoutTruncated {
-		return "", false
+		return "", false, false
 	}
 	ids := map[string]string{}
 	for _, line := range strings.Split(asked.Stdout, "\n") {
-		if id, name, ok := strings.Cut(strings.TrimSpace(line), "|"); ok {
-			ids[name] = id
+		if f := strings.Split(strings.TrimSpace(line), "|"); len(f) > 1 {
+			ids[f[1]] = f[0]
+			routes = routes || len(f) > 2 && f[2] != "" && f[2] != "<no value>"
 		}
 	}
 	for _, name := range []string{a.container + AgentNext, a.container, a.container + AgentBefore} {
 		if ids[name] != "" {
-			return ids[name], true
+			return ids[name], routes, true
 		}
 	}
-	return "", true
+	return "", false, true
 }
 
 // unfinished is whether this runner is about to stop its mirror, or has just started another one: it ends that before it makes way.
@@ -103,7 +118,7 @@ func (a *Area) unfinished() bool {
 }
 
 // visits is a guest's pass, in the place of the reset and the reconcile.
-func (a *Area) visits(ctx context.Context, claim string, cfg protocol.NodeMirror, resets protocol.NodeMirrorResets) {
+func (a *Area) visits(ctx context.Context, claim string, routes bool, cfg protocol.NodeMirror, resets protocol.NodeMirrorResets) {
 	if !a.isGuest() {
 		a.log.Info("system-runner leaves the node mirror to the agent of nodes-control, which claimed it, and only routes its leases to it")
 		a.settle()
@@ -114,6 +129,12 @@ func (a *Area) visits(ctx context.Context, claim string, cfg protocol.NodeMirror
 		a.guest.on = true
 		a.mu.Unlock()
 	}
+	a.mu.Lock()
+	if a.guest.routes = routes; routes {
+		a.written, a.writtenArts = nil, nil // whoever has the mirror next writes them anew
+		clear(a.writeAgain)
+	}
+	a.mu.Unlock()
 	done := a.Applied()
 	for _, r := range []struct {
 		option       string
@@ -248,7 +269,7 @@ func (a *Area) agents(ctx context.Context) Seen {
 func (a *Area) guestTeardown(items []runner.TeardownItem) []runner.TeardownItem {
 	guest := a.isGuest()
 	if !guest { // also a process that has not looked yet
-		claim, known := a.claim(context.Background())
+		claim, _, known := a.claim(context.Background())
 		guest = claim != "" || !known
 	}
 	if !guest {

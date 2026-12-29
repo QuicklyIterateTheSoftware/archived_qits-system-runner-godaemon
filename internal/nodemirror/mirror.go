@@ -530,7 +530,7 @@ func (a *Area) convergeLocked(ctx context.Context) {
 		fn()
 	}
 	// nodes-18: before anything is changed, whose the mirror is
-	claim, known := a.claim(ctx)
+	claim, routes, known := a.claim(ctx)
 	a.guest.looked = a.guest.looked || known
 	switch {
 	case !known:
@@ -541,7 +541,7 @@ func (a *Area) convergeLocked(ctx context.Context) {
 			return // not even the routing: it may be the agent's
 		}
 	case claim != "" && !a.unfinished():
-		guard("leave its node mirror to the agent", func() { a.visits(ctx, claim, cfg, resets) })
+		guard("leave its node mirror to the agent", func() { a.visits(ctx, claim, routes, cfg, resets) })
 	default:
 		guard("take its node mirror back", func() { a.leaves(ctx) })
 		guard("reset its node mirror", func() { a.reset(ctx, resets) })

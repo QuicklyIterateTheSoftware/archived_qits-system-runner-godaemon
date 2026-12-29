@@ -206,3 +206,35 @@ func TestADecommissionLeavesTheAgentsMirror(t *testing.T) {
 		}, a.Teardown())
 	}
 }
+
+// nodes-80: the workspaces' files are the agent's when it says so, and the runner's own leases go to the mirror all the same.
+func TestAnAgentThatWritesTheRoutingIsTheOnlyOne(t *testing.T) {
+	f, n := guestOf(t)
+	eq(t, routing, written(t, f.a.Written()), "an agent from before does not write it")
+	writes := func() int { return len(f.fake.CallsOf("run")) }
+
+	f.fake.Reset()
+	n.has(agentOf{claims: strings.TrimSpace(taken) + "|agent\n", mirror: "a1|running|healthy"})
+	f.on(on())
+	for _, mirror := range []string{"a1|running|unhealthy", "a2|running|healthy"} {
+		n.has(agentOf{claims: strings.TrimSpace(taken) + "|agent\n", mirror: mirror})
+		f.on(on())
+	}
+	eq(t, 0, writes(), f.fake.Calls())
+	truth(t, f.a.LeaseGit() != "")
+	eq(t, "", f.a.ReleaseWaits())
+	eq(t, "mirror", f.check(nil).Data["routing"])
+
+	// also not a process that has written nothing yet
+	f.a = f.area()
+	f.on(on())
+	eq(t, 0, writes(), f.fake.Calls())
+
+	n.mu.Lock()
+	n.stamp = ""
+	n.mu.Unlock()
+	n.has(agentOf{})
+	f.on(on())
+	eq(t, routing, written(t, f.a.Written()), "its own again")
+	truth(t, writes() > 0)
+}
