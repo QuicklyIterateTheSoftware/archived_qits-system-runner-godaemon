@@ -6,7 +6,7 @@
 // Java classes this area ports (system-runner/src/main/java/.../systemrunner):
 // SlotPolicy, LeaseLauncher, LeaseContainers, LeaseNetwork,
 // TargetVolumes, ExternalVolumes (parsing already in internal/settings),
-// ImagePulls, PullRoom, UserNamespaceProfile, ReleaseWork, LeaseImagesPass,
+// ImagePulls, PullRoom, UserNamespaceProfile, ReleaseWork,
 // LegacyAdoption, TargetNames, NodeVolumeRecord (resolution already in
 // internal/settings). See docs/PORTING.md for the contract.
 package leases
@@ -101,8 +101,6 @@ type Leases interface {
 	StopAll(ctx context.Context)
 	// Teardown is the area's named objects for the decommission (the lease network).
 	Teardown() []runner.TeardownItem
-	// Passes is the area's housekeeping passes (LeaseImagesPass).
-	Passes() []runner.HousekeepingPass
 	// Close stops the area's goroutines.
 	Close()
 }

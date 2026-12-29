@@ -379,7 +379,6 @@ func TestTheImageTheMirrorMayGoBackToIsProtected(t *testing.T) {
 	}
 	got, _ := fx.d.ProtectedImages()
 	eq(t, []string{"registry.example/qits-system-runner:1", before, wsImage}, got)
-	eq(t, true, fx.d.imageScope().Keep[before])
 }
 
 // The Ack's background work is single-flight: while one runs, only the newest
@@ -430,15 +429,21 @@ func TestTheAcksBackgroundWorkIsCoalesced(t *testing.T) {
 	eq(t, 1, most)
 }
 
-// qits-5560: the old lease images' pass waits as the other image cleanups do.
-func TestNoImageIsInScopeWhileALeaseIsUnread(t *testing.T) {
+// qits-5496: also on a NODE target, where a pull once swept the images before it.
+func TestAPullRemovesNoImage(t *testing.T) {
 	fx := newFixture(t)
+	fx.node.image(wsImage)
 	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages})
-	unread := protocol.LeaseEntry{LeaseID: l2, SlotType: protocol.SlotRelease, Desired: protocol.DesiredRunning}
-	for _, leases := range [][]protocol.LeaseEntry{{workspace(l1, h1), unread}, {workspace(l1, h1)}} {
-		if err := fx.d.Estate(t.Context(), protocol.Estate{Leases: leases}); err != nil {
-			t.Fatal(err)
+	e := protocol.Estate{HostCleanup: str(protocol.HostCleanupNode), Leases: []protocol.LeaseEntry{next(l1, "ws-42")}}
+	if err := fx.d.Estate(t.Context(), e); err != nil {
+		t.Fatal(err)
+	}
+	fx.converge(next(l1, "ws-42"))
+	fx.awaitPulled(wsNext)
+	fx.d.Close()
+	for _, call := range fx.fake.Joined() {
+		if strings.HasPrefix(call, "image rm") || strings.HasPrefix(call, "image prune") || strings.HasPrefix(call, "rmi") {
+			t.Fatal(call)
 		}
-		eq(t, len(leases) == 2, fx.d.imageScope().Empty())
 	}
 }

@@ -100,73 +100,17 @@ func TestTheOnlineCpusAreCountedFromTheList(t *testing.T) {
 
 // --- RunnerImages ------------------------------------------------------------------------------
 
-const imagesRepo = "registry.qits.example/qits/qits-system-runner-go"
-
-func imagesFake() *fakeDocker {
+func TestTheRunnersOwnImageIsTheOneItsContainerRuns(t *testing.T) {
 	f := newFake()
-	f.fallback = docker.Separated{ExitCode: 1, StderrTail: "No such image"}
-	f.answer("docker image ls --no-trunc --format {{.Repository}}:{{.Tag}}|{{.ID}}", strings.Join([]string{
-		imagesRepo + ":2026.1.1|sha256:own",
-		"qits/qits-system-runner-go:latest|sha256:own",
-		imagesRepo + ":2026.1.0|sha256:old",
-		imagesRepo + ":2026.0.9|sha256:used",
-		"qits/qits-system-runner-go:<none>|sha256:dangling",
-		"alpine:3|sha256:alpine",
-		imagesRepo + "-other:1|sha256:other",
-		"registry.qits.example/qits/qits-system-runner:2026.1.0|sha256:java",
-		"registry.example:5000/qits/qits-ci-runner:2026.1.0|sha256:neighbour",
-		"",
-	}, "\n"))
 	f.answer("docker inspect --format {{.Image}} 0123456789ab", "sha256:own\n")
-	for ref, id := range map[string]string{imagesRepo + ":2026.1.1": "own", "qits/qits-system-runner-go:latest": "own",
-		imagesRepo + ":2026.1.0": "old", imagesRepo + ":2026.0.9": "used"} {
-		f.answer("docker image inspect --format {{.Id}} "+ref, "sha256:"+id+"\n")
-	}
-	f.answer("docker ps -a -q --filter ancestor=sha256:used", "cafebabe0000\n")
-	f.answer("docker ps -a -q --filter ancestor=", "")
-	f.answer("docker image rm", "")
-	return f
-}
-
-func TestTheLeftoverSweepRemovesOnlyUnusedRunnerImagesAndSparesTheRunningOne(t *testing.T) {
-	f := imagesFake()
-	equal(t, 1, NewRunnerImages(f.docker(), "0123456789ab", nil).SweepLeftovers(ctx))
-	equalSlices(t, []string{"docker image rm " + imagesRepo + ":2026.1.0"}, f.starting("docker image rm"))
-	equal(t, true, contains(f.lines(), "docker image ls --no-trunc --format {{.Repository}}:{{.Tag}}|{{.ID}}"))
-	for _, l := range f.lines() {
-		if strings.Contains(l, "qits-ci-runner") {
-			t.Fatal("a neighbouring runner's image is not even looked at")
-		}
-	}
-}
-
-func TestARunnerThatCannotTellItsOwnImageRemovesNothing(t *testing.T) {
-	f := imagesFake()
-	equal(t, 0, NewRunnerImages(f.docker(), "", nil).SweepLeftovers(ctx))
-	f2 := imagesFake()
-	f2.answerWith("docker inspect --format {{.Image}} 0123456789ab", 1, "", "No such container")
-	equal(t, 0, NewRunnerImages(f2.docker(), "0123456789ab", nil).SweepLeftovers(ctx))
-	equal(t, 0, len(f.starting("docker image")), "it does not even list them")
-	equal(t, 0, len(f2.starting("docker image")))
-}
-
-func TestARunnerRepositoryIsRecognisedUnderAnyRegistryAndNothingElseIs(t *testing.T) {
-	equal(t, true, IsRunnerRepository("qits/qits-system-runner-go"))
-	// The Java runner's images are its own housekeeping's, never this runner's (qits-4294).
-	equal(t, false, IsRunnerRepository("qits/qits-system-runner"))
-	equal(t, false, IsRunnerRepository("registry.qits.example/qits/qits-system-runner"))
-	equal(t, true, IsRunnerRepository(imagesRepo))
-	equal(t, false, IsRunnerRepository(imagesRepo+"-x"))
-	equal(t, false, IsRunnerRepository("registry.qits.example/other/qits-system-runner2"))
-	equal(t, false, IsRunnerRepository("registry.qits.example/qits/qits-ci-runner"))
-}
-
-func TestTheRunnerImagesPassIsTheLeftoverSweep(t *testing.T) {
-	f := imagesFake()
-	p := RunnerImagesPass{Images: NewRunnerImages(f.docker(), "0123456789ab", nil)}
-	equal(t, "runner-images", p.Name())
-	equal(t, true, p.Run(ctx) == nil)
-	equal(t, 1, len(f.starting("docker image rm")))
+	id, ok := NewRunnerImages(f.docker(), "0123456789ab", nil).OwnImageID(ctx)
+	equal(t, true, ok)
+	equal(t, "sha256:own", id)
+	_, ok = NewRunnerImages(f.docker(), "", nil).OwnImageID(ctx)
+	equal(t, false, ok)
+	f.answerWith("docker inspect --format {{.Image}} 0123456789ab", 1, "", "No such container")
+	_, ok = NewRunnerImages(f.docker(), "0123456789ab", nil).OwnImageID(ctx)
+	equal(t, false, ok)
 }
 
 // --- SelfContainer ------------------------------------------------------------------------------
@@ -181,10 +125,6 @@ func TestTheFullIdComesFromTheFilesDockerMountsIntoTheContainer(t *testing.T) {
 	equal(t, "137a7ce88caa", SelfFrom("", "137a7ce88caa"))
 	equal(t, "", SelfFrom("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n", "buildhost"))
 	equal(t, "", SelfFrom("", ""))
-	equal(t, true, SameImage(selfID, "137a7ce88caa"))
-	equal(t, true, SameImage("137a7ce88caa", selfID))
-	equal(t, false, SameImage(selfID, "aaaaaaaaaaaa"))
-	equal(t, false, SameImage("", selfID))
 }
 
 // --- OwnResources ------------------------------------------------------------------------------

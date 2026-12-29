@@ -41,12 +41,12 @@ func newLeases(env runner.Env, areas ...any) leases.Leases {
 	return l
 }
 
-func newHousekeeping(env runner.Env, l leases.Leases, passes []runner.HousekeepingPass) housekeeping.Housekeeping {
-	return housekeeping.New(env, passes, housekeepingOptions(l))
+func newHousekeeping(env runner.Env, l leases.Leases) housekeeping.Housekeeping {
+	return housekeeping.New(env, housekeepingOptions(l))
 }
 
 // housekeepingOptions is what housekeeping takes from the leases area: its work
-// volumes, and what its old lease images' pass keeps, so the host image cleanup
+// volumes, and the images the node is told to use, so the ordered image cleanup
 // never removes the node mirror's or the sign-in probe's image (Java:
 // SystemRunnerDomain.protectedImages).
 func housekeepingOptions(l leases.Leases) housekeeping.Options {
@@ -219,7 +219,7 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	useReaders(nm, l)
 	areas := dispatch.Areas{
 		Leases:       l,
-		Housekeeping: newHousekeeping(env, l, l.Passes()),
+		Housekeeping: newHousekeeping(env, l),
 		BuildPlane:   bp,
 		NodeMirror:   nm,
 		Edge:         e,
@@ -286,7 +286,7 @@ func (l lifecycle) Upgrade(ctx context.Context, u protocol.Upgrade, intake runne
 func (l lifecycle) Retire(ctx context.Context, r protocol.Retire) bool { return l.su.Retire(ctx, r) }
 func (l lifecycle) Leave(ctx context.Context)                          { l.su.Leave(ctx) }
 
-// FirstAck sweeps the predecessors first, so the leftover-image sweep finds them gone.
+// FirstAck removes the predecessors, then starts the housekeeping.
 func (l lifecycle) FirstAck(ctx context.Context) {
 	l.su.RemovePredecessors(ctx)
 	l.hk.Start(ctx)

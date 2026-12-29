@@ -242,7 +242,7 @@ constructor to replace is in `internal/wiring/wiring.go`.
 | ImagePulls, PullRoom (Reserve parsing done: `settings.Reserve`) | pulls.go |
 | UserNamespaceProfile | userns.go |
 | ReleaseWork | releasework.go |
-| LeaseImagesPass | imagespass.go (returned by `Passes()`) |
+| LeaseImagesPass | ended with qits-5496 |
 | LegacyAdoption (entry.Adopt) | adoption.go |
 | TargetNames | names.go |
 | NodeVolumeRecord (resolution done: `settings.ResolveVolumes`) | — |
@@ -260,7 +260,6 @@ constructor to replace is in `internal/wiring/wiring.go`.
         SharesBuilder() bool
         StopAll(ctx)
         Teardown() []runner.TeardownItem
-        Passes() []runner.HousekeepingPass
         Close()
     }
     type Outcome struct { State protocol.LeaseState; Running, Failed bool; Detail *string }
@@ -285,10 +284,10 @@ TargetVolumes, UserNamespaceProfile, LegacyAdoption, EstateReconcile tests.
 | Java | Go file |
 |---|---|
 | Housekeeping, HousekeepingPass | housekeeping.go (passes: `runner.HousekeepingPass`) |
-| HostCleanup, HostCleanupPass (settings parsed: `settings.HostCleanup`) | hostcleanup.go |
+| HostCleanup (settings parsed: `settings.HostCleanup`) | hostcleanup.go |
 | HostUsage | usage.go |
 | DockerOperations | docker.go |
-| RunnerImagesPass, DanglingImagesPass | passes.go |
+| RunnerImagesPass, DanglingImagesPass, HostCleanupPass | ended with qits-5496; the builder's part is `BuilderPass` in passes.go |
 | OwnResources | own.go |
 | estate purges (SystemRunnerDomain.purge) | purge.go (what no estate names: `leases/leftovers.go`, qits-5464) |
 
@@ -301,9 +300,8 @@ TargetVolumes, UserNamespaceProfile, LegacyAdoption, EstateReconcile tests.
         Usage(ctx) *protocol.Usage
     }
 
-Constructor: `newHousekeeping(env, passes)`; passes are `Leases.Passes()`.
-Checklist: [ ] pass order RunnerImages, DanglingImages, given passes,
-HostCleanupPass, interval as Java [ ] every DockerOp, GC ops with `gc` null
+Constructor: `newHousekeeping(env, leases)`.
+Checklist: [ ] BuilderPass, interval as Java [ ] every DockerOp, GC ops with `gc` null
 meaning defaults, bounded output, REFUSED/NOT_FOUND as Java [ ] `hostCleanup`
 OWN/NODE [ ] purge never removes a volume the estate still holds [ ] Usage
 from files only, never docker [ ] port DockerOperationsTest, HostCleanupTest,
@@ -422,7 +420,7 @@ adds it behind the redaction to every logger), `Stop(ctx)` flushes.
 ## Cross-area dependencies
 
 Only through constructor parameters in `internal/wiring`: leases receives edge
-(resolvers) and facts; housekeeping receives `Leases.Passes()`; selfupdate
+(resolvers) and facts; selfupdate
 receives `Dispatcher.Quiescent` and `Dispatcher.SuccessorNetworking` (edge).
 Need another? Add a parameter to your own constructor in wiring and say so.
 

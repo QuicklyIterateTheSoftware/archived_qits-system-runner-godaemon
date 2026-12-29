@@ -141,3 +141,17 @@ func GiB(bytes int64) string { return fmt.Sprintf("%.1f GiB", float64(bytes)/flo
 func Spelled(r settings.Reserve) string {
 	return GiB(r.Bytes) + " or " + strconv.FormatFloat(r.Percent, 'f', -1, 64) + "%"
 }
+
+// Repository is registry/qits/workspace of registry/qits/workspace:<tag> (a digest dropped).
+func Repository(image string) string {
+	named := image
+	if at := strings.Index(image, "@"); at >= 0 {
+		named = image[:at]
+	}
+	colon := strings.LastIndex(named, ":")
+	slash := strings.LastIndex(named, "/")
+	if colon > slash {
+		return named[:colon]
+	}
+	return named
+}

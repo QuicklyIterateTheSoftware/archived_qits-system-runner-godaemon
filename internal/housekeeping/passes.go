@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,89 +12,34 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
-// RunnerImagesPass removes images of the runner's own repository that are not
-// the running image and that no container uses. Java: RunnerImagesPass.
-type RunnerImagesPass struct{ Images *RunnerImages }
-
-func (RunnerImagesPass) Name() string { return "runner-images" }
-func (p RunnerImagesPass) Run(ctx context.Context) error {
-	p.Images.SweepLeftovers(ctx)
-	return nil
-}
-
-// DanglingImagesPass removes the images without a tag that no container uses
-// and that nothing the node was told names (HostCleanup.DanglingImages), and
-// logs each. It was `docker image prune -f`, which also took the release image
-// (qits-5538). Java: DanglingImagesPass.
-type DanglingImagesPass struct {
+// BuilderPass cleans the runner's own builder by the pins it was given last
+// (qits-5447). It is all the runner removes on a schedule: the images are the
+// node's agent's (qits-5496).
+type BuilderPass struct {
 	Cleanup *HostCleanup
-	// Told waits until the runner knows what its node is told to use; false
-	// when it does not: then nothing is removed until the next pass.
-	Told func(ctx context.Context) bool
+	// Wait waits for the node's first estate: without the open release requests
+	// the builder deletes nothing, and the next pass is hours away. False when
+	// the runner stops meanwhile.
+	Wait func(ctx context.Context) bool
 	Log  *slog.Logger
 }
 
-func (DanglingImagesPass) Name() string { return "dangling-images" }
-func (p DanglingImagesPass) Run(ctx context.Context) error {
-	who := identity.LogName
-	if !p.Told(ctx) {
-		p.Log.Warn(who + " left the dangling images until the next pass: it does not know yet which images its node is told to use")
+func (BuilderPass) Name() string { return "builder" }
+func (p BuilderPass) Run(ctx context.Context) error {
+	if !p.Wait(ctx) {
 		return nil
 	}
-	r := p.Cleanup.DanglingImages(ctx)
-	if !r.OK() {
-		p.Log.Warn(fmt.Sprintf("%s could not remove dangling images: %s", who, r.Failure))
-		return nil
-	}
-	for _, i := range r.Images.Removed {
-		p.Log.Info(fmt.Sprintf("%s removed the dangling image %s", who, strings.Join(append([]string{i.ID}, i.Digests...), " ")))
-	}
-	for _, i := range r.Images.Failed {
-		p.Log.Warn(fmt.Sprintf("%s could not remove the dangling image %s: %s", who, i.ID, i.Error))
-	}
-	for _, name := range r.Images.Unreadable {
-		p.Log.Warn(fmt.Sprintf("%s could not look up the image %s, which its node is told to use: images of its digest stay", who, name))
-	}
-	if r.Images.Stopped != nil {
-		p.Log.Warn(fmt.Sprintf("%s stopped removing dangling images: %s", who, *r.Images.Stopped))
-	}
-	p.Log.Info(fmt.Sprintf("%s's scheduled dangling image cleanup: %s", who, r.Summary()))
+	r := p.Cleanup.BuildCache(ctx, false)
+	p.Log.Info(fmt.Sprintf("%s's scheduled clean-up of its builder: %s", identity.LogName, r.Summary()))
+	p.Log.Debug(fmt.Sprintf("%s's scheduled clean-up of its builder, report: %s", identity.LogName, r.Encode()))
 	return nil
-}
-
-// HostCleanupPass is the host cleanup's scheduled subset (qits-4261): the
-// build-cache prune at the default keep-storage on every target, and on NODE
-// the anonymous unused volumes older than an hour. It never runs the image
-// cleanup: tagged images go only on demand, with the caller's pins.
-// Java: HostCleanupPass.
-type HostCleanupPass struct {
-	Cleanup *HostCleanup
-	Log     *slog.Logger
-}
-
-func (HostCleanupPass) Name() string { return "host-cleanup" }
-func (p HostCleanupPass) Run(ctx context.Context) error {
-	p.log("build-cache prune", p.Cleanup.BuildCache(ctx, false, DefaultKeepStorage, DefaultKeepStorage))
-	if p.Cleanup.ScopeNow() == ScopeNode {
-		p.log("anonymous volume prune", p.Cleanup.Volumes(ctx, false, DefaultVolumeMinAge))
-	}
-	return nil
-}
-
-func (p HostCleanupPass) log(what string, r Report) {
-	if !r.OK() {
-		p.Log.Warn(fmt.Sprintf("system-runner's scheduled %s failed: %s", what, r.Failure))
-		return
-	}
-	p.Log.Info(fmt.Sprintf("system-runner's scheduled %s: %s", what, r.Summary()))
-	p.Log.Debug(fmt.Sprintf("system-runner's scheduled %s report: %s", what, r.Encode()))
 }
 
 // --- the schedule (Java: the toolkit's Housekeeping) --------------------------------------------
 
-// DefaultInterval is a pass every 6 h: often enough that a busy node never
-// gathers more than a few hours of dangling layers, rarely enough that a quiet
-// one is not woken for nothing.
+// DefaultInterval is a pass every 6 h: often enough that a busy builder never
+// gathers more than a few hours of layers, rarely enough that a quiet node is
+// not woken for nothing.
 const DefaultInterval = 6 * time.Hour
 
 // Schedule runs the passes once on Start and then every Interval after the

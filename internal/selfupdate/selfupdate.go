@@ -129,7 +129,8 @@ func WithSender(s runner.Sender) Option { return func(u *Updater) { u.sender = s
 //	Retire within the watch         -> Leave (docker update --restart=no self), exit 0
 //	no Retire within the watch      -> docker rm -f the successor, stay draining, retry later
 //
-// and, in the successor, after its first Ack: the predecessors go, then their images.
+// and, in the successor, after its first Ack: the predecessors go. Their images
+// are the node's agent's (qits-5496).
 //
 // All docker work of the rollover runs on one goroutine of its own, in order;
 // retries back off from 30 s to every ten minutes. There is one rollover at a
@@ -147,7 +148,6 @@ type Updater struct {
 	login      *RegistryLogin
 	quiescent  func() bool
 	networking func(context.Context) runner.SuccessorNetworking
-	images     *housekeeping.RunnerImages
 	sender     runner.Sender // UpgradeReady's way to the host: env.Session
 	log        *slog.Logger
 	swept      atomic.Bool
@@ -195,7 +195,6 @@ func New(env runner.Env, quiescent func() bool, networking func(context.Context)
 		u.sender = env.Session
 	}
 	u.login = NewRegistryLogin(u.docker, u.client, u.log)
-	u.images = housekeeping.NewRunnerImages(u.docker, u.self, u.log)
 	u.work = newWorker(u.log)
 	return u
 }
@@ -423,7 +422,7 @@ func (u *Updater) Leave(ctx context.Context) {
 // RemovePredecessors removes, once per process, this runner's containers of
 // any other version; a running one is given PredecessorWait to exit on its
 // own Retire first. Never this process's own container (its version, its
-// id). Then each removed predecessor's image, best-effort.
+// id), and no image.
 func (u *Updater) RemovePredecessors(ctx context.Context) {
 	if !u.swept.CompareAndSwap(false, true) {
 		return
@@ -441,8 +440,6 @@ func (u *Updater) RemovePredecessors(ctx context.Context) {
 		u.log.Warn(fmt.Sprintf("%s could not list its predecessors: %s", who, listed.Detail()))
 		return
 	}
-	var images []string
-	seen := map[string]bool{}
 	for _, line := range strings.Split(listed.Stdout, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "|")
 		if len(fields) < 3 || strings.TrimSpace(fields[0]) == "" {
@@ -464,18 +461,9 @@ func (u *Updater) RemovePredecessors(ctx context.Context) {
 		}
 		if gone := u.docker.Run(ctx, rm); gone.OK() {
 			u.log.Info(fmt.Sprintf("%s removed its predecessor %s (%s, %s)", who, id, version, state))
-			if len(fields) > 3 {
-				if image := strings.TrimSpace(fields[3]); image != "" && !seen[image] {
-					seen[image] = true
-					images = append(images, image)
-				}
-			}
 		} else {
 			u.log.Warn(fmt.Sprintf("%s could not remove its predecessor %s: %s", who, id, gone.Detail()))
 		}
-	}
-	for _, image := range images {
-		u.images.Remove(ctx, image, "its predecessor's image")
 	}
 }
 

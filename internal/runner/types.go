@@ -189,8 +189,7 @@ func (h HealthCheckFunc) Name() string                        { return h.CheckNa
 func (h HealthCheckFunc) Run(ctx context.Context) CheckResult { return h.Fn(ctx) }
 
 // HousekeepingPass is one pass of the periodic housekeeping. Java:
-// HousekeepingPass. An area that owns a pass (leases: LeaseImagesPass) hands it
-// to the housekeeping area at wiring time.
+// HousekeepingPass.
 type HousekeepingPass interface {
 	Name() string
 	Run(ctx context.Context) error

@@ -3,6 +3,7 @@ package housekeeping
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -148,7 +149,7 @@ func (w *workVolumes) ReleaseWorkPurged(_ context.Context, key string) {
 	w.mu.Unlock()
 }
 
-func newAreaFixture(passes []runner.HousekeepingPass, o Options) *areaFixture {
+func newAreaFixture(o Options) *areaFixture {
 	f := &areaFixture{fake: newFake(), now: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)}
 	env := runner.Env{
 		Settings: settings.Settings{RunnerID: "r1"},
@@ -170,7 +171,7 @@ func newAreaFixture(passes []runner.HousekeepingPass, o Options) *areaFixture {
 	if o.Sleep == nil {
 		o.Sleep = func(context.Context, time.Duration) error { return nil }
 	}
-	f.area = New(env, passes, o)
+	f.area = New(env, o)
 	return f
 }
 
@@ -182,38 +183,60 @@ func (f *areaFixture) advance(d time.Duration) {
 
 const leftoverListing = "docker ps -a --filter label=qits.system.runner=r1 --format {{.ID}}|{{.Label \"qits.system.runner.lease\"}}|{{.Label \"qits.system.runner.keeper\"}}"
 
-func TestThePassesRunInOrderOwnFirstTheOtherAreasNextTheHostCleanupLast(t *testing.T) {
-	var order []string
-	other := &pass{name: "lease-images", order: &order, runs: make(chan struct{}, 1)}
-	f := newAreaFixture([]runner.HousekeepingPass{other}, Options{})
-	names := []string{}
-	for _, p := range f.area.schedule.Passes() {
-		names = append(names, p.Name())
-	}
-	equalSlices(t, []string{"runner-images", "dangling-images", "lease-images", "host-cleanup"}, names)
+func TestTheBuildersPassIsTheOnlyOneOnTheSchedule(t *testing.T) {
+	passes := newAreaFixture(Options{}).area.schedule.Passes()
+	equal(t, 1, len(passes))
+	equal(t, "builder", passes[0].Name())
 }
 
-func TestTheScheduledPassFollowsTheEstatesScope(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
-	_ = f.area.Purge(ctx, protocol.Estate{})
-	f.fake.answer("docker volume ls", "")
-	f.area.HostCleanup(ctx, nil)
-	f.area.schedule.Pass(ctx)
-	equal(t, 0, len(f.fake.starting("docker volume ls")), "OWN: no volume is looked at")
-	equal(t, 1, len(f.fake.starting("docker image ls --all --no-trunc --filter dangling=true")))
-	equal(t, 0, len(f.fake.starting("docker image prune")), "qits-5538")
-	equal(t, 1, len(f.fake.starting("docker builder prune")))
-	equal(t, 0, len(f.fake.starting("docker image rm")), "never a tagged image on schedule")
+// qits-5496: whatever the scope, the schedule asks docker for the builder's name at most.
+func TestTheScheduleCleansTheBuilderWithTheLastPinsAndNothingElse(t *testing.T) {
+	for _, mode := range []string{protocol.HostCleanupOwn, protocol.HostCleanupNode} {
+		var cleaned []string
+		f := newAreaFixture(Options{CleanBuilder: func(_ context.Context, dryRun bool, pins []string) (int64, string, string) {
+			cleaned = append(cleaned, fmt.Sprintf("dryRun=%t pins=%d", dryRun, len(pins)))
+			return 5, "", ""
+		}})
+		_ = f.area.Purge(ctx, protocol.Estate{})
+		f.area.HostCleanup(ctx, ptr(mode))
+		f.area.schedule.Pass(ctx)
+		equalSlices(t, []string{"dryRun=false pins=0"}, cleaned, mode, "no pins: the last ones")
+		equalSlices(t, []string{"docker ps --filter label=qits.system.runner.buildkitd --format {{.Names}}"}, f.fake.lines(), mode)
+	}
+}
 
-	f.fake.clear()
-	f.area.HostCleanup(ctx, ptr(protocol.HostCleanupNode))
+// Without the estate the builder deletes nothing, and the next pass is hours away.
+func TestTheBuildersPassWaitsForTheFirstEstateAndEndsWithTheRunner(t *testing.T) {
+	known, looks, after, cleaned := false, 0, 3, 0
+	var f *areaFixture
+	f = newAreaFixture(Options{
+		ProtectedImages: func() ([]string, bool) { return nil, known },
+		CleanBuilder:    func(context.Context, bool, []string) (int64, string, string) { cleaned++; return 0, "", "" },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			equal(t, estatePoll, d)
+			equal(t, 0, cleaned)
+			looks++
+			known = looks == after
+			return nil
+		},
+	})
 	f.area.schedule.Pass(ctx)
-	equal(t, 1, len(f.fake.starting("docker volume ls --filter dangling=true")), "NODE: the anonymous volumes too")
-	equal(t, 1, len(f.fake.starting("docker ps -a --filter name=buildx_buildkit_")), "NODE: every builder")
+	equal(t, 3, looks)
+	equal(t, 1, cleaned, "cleaned once the estate came")
+
+	known, looks, after, cleaned = false, 0, -1, 0
+	f.area.schedule.Pass(ctx)
+	equal(t, int(estateWait/estatePoll), looks)
+	equal(t, 1, cleaned, "the builder decides itself then")
+
+	known, looks, cleaned = true, 0, 0
+	f.area.stopped.Store(true)
+	f.area.schedule.Pass(ctx)
+	equal(t, 0, cleaned, "the runner stops")
 }
 
 func TestReconcileHandsUnlistedLeasesToTheirLanesAndNeverKicksAll(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.answer(leftoverListing, "c1|l1\nc2|l2\nc3|l3\n")
 	equal(t, true, f.area.Reconcile(ctx, []runner.LeaseID{"l2"}) == nil)
 	f.area.left.wait()
@@ -228,7 +251,7 @@ func TestReconcileHandsUnlistedLeasesToTheirLanesAndNeverKicksAll(t *testing.T) 
 }
 
 func TestAHelperLeftBehindIsRemovedByLabelOnceItOutstaysTheStrayWindow(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.answer(leftoverListing, "helper1|\nc2|l2\n")
 	f.fake.answer("docker logs --tail 200 helper1", "last words\n")
 	f.fake.answer("docker rm -f", "")
@@ -251,7 +274,7 @@ func TestAHelperLeftBehindIsRemovedByLabelOnceItOutstaysTheStrayWindow(t *testin
 // qits-5028: the release work keeper belongs to no lease and stands for good;
 // it is no helper left behind, however long it is seen.
 func TestAStandingKeeperIsNeverTakenForAHelperLeftBehind(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.answer(leftoverListing, "keeper1||release-work\nhelper1||\n")
 	f.fake.answer("docker logs --tail 200 helper1", "")
 	f.fake.answer("docker rm -f", "")
@@ -265,7 +288,7 @@ func TestAStandingKeeperIsNeverTakenForAHelperLeftBehind(t *testing.T) {
 }
 
 func TestAHelperThatGoesByItselfIsForgottenAndAListingFailureRemovesNothing(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.answer(leftoverListing, "helper1|\n")
 	f.area.Reconcile(ctx, nil)
 	f.area.left.wait()
@@ -293,7 +316,7 @@ func TestTheStrayWindowIsAtLeastTwiceTheDockerDeadline(t *testing.T) {
 }
 
 func TestReconcileAfterStopDoesNothing(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.area.Stop()
 	f.area.Reconcile(ctx, nil)
 	f.area.left.wait()
@@ -319,7 +342,7 @@ func TestTheWorkVolumeNamesAreReadAsTheLeasesAreaWritesThem(t *testing.T) {
 
 func TestAPurgeRemovesWorkVolumesRefusesOthersAndKeepsOneARunningLeaseMounts(t *testing.T) {
 	wv := &workVolumes{of: map[string]string{"l1": "qits-system-runner-work-ws-1-r1"}}
-	f := newAreaFixture(nil, Options{WorkVolumes: wv})
+	f := newAreaFixture(Options{WorkVolumes: wv})
 	f.fake.answer("docker volume rm", "")
 	f.fake.answerWith("docker volume rm qits-system-runner-work-ws-3-r1", 1, "", "Error response from daemon: get qits-system-runner-work-ws-3-r1: no such volume")
 	e := protocol.Estate{
@@ -340,7 +363,7 @@ func TestAPurgeRemovesWorkVolumesRefusesOthersAndKeepsOneARunningLeaseMounts(t *
 }
 
 func TestAPurgeWithoutTheLeasesAreasWorkVolumesPurgesNothingAndSaysSo(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	err := f.area.Purge(ctx, protocol.Estate{Purges: []string{"qits-system-runner-work-ws-2-r1"}})
 	equal(t, true, errors.Is(err, ErrNoWorkVolumes))
 	equal(t, 0, len(f.fake.lines()))
@@ -348,7 +371,7 @@ func TestAPurgeWithoutTheLeasesAreasWorkVolumesPurgesNothingAndSaysSo(t *testing
 }
 
 func TestTheProtectedImagesAreTheEstatesTheBuildersAndTheOptions(t *testing.T) {
-	f := newAreaFixture(nil, Options{ProtectedImages: func() ([]string, bool) { return []string{"mirror:1"}, true }})
+	f := newAreaFixture(Options{ProtectedImages: func() ([]string, bool) { return []string{"mirror:1"}, true }})
 	f.area.env.Runner.Buildkit.Image = "moby/buildkit:v0.18"
 	_ = f.area.Purge(ctx, protocol.Estate{
 		Leases:     []protocol.LeaseEntry{{LeaseID: "l1", Spec: &protocol.LeaseSpec{Image: "app:1"}}},
@@ -360,17 +383,17 @@ func TestTheProtectedImagesAreTheEstatesTheBuildersAndTheOptions(t *testing.T) {
 }
 
 func TestBusyFollowsTheNewestEstateUnlessTheWiringSaysOtherwise(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	equal(t, false, f.area.buildRunning())
 	_ = f.area.Purge(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{{LeaseID: "b", SlotType: protocol.SlotImageBuild, Desired: protocol.DesiredRunning}}})
 	equal(t, true, f.area.buildRunning())
-	g := newAreaFixture(nil, Options{BuildRunning: func() bool { return false }})
+	g := newAreaFixture(Options{BuildRunning: func() bool { return false }})
 	_ = g.area.Purge(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{{LeaseID: "b", SlotType: protocol.SlotImageBuild, Desired: protocol.DesiredRunning}}})
 	equal(t, false, g.area.buildRunning())
 }
 
 func TestTheOwnBuilderIsTheRunningContainerUnderTheDerivedNameAndStampLabel(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.answer("docker ps --filter label=qits.system.runner.buildkitd", "qits-system-runner-buildkitd-r2\nqits-system-runner-buildkitd-r1\n")
 	name, ok := f.area.runningBuilder(ctx)
 	equal(t, true, ok)
@@ -387,7 +410,7 @@ func TestASlowDockerFrameHoldsNothingTheOtherCallsNeed(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{}, 4)
 	wv := &workVolumes{of: map[string]string{}}
-	f := newAreaFixture(nil, Options{WorkVolumes: wv})
+	f := newAreaFixture(Options{WorkVolumes: wv})
 	f.fake.answer("docker volume rm", "")
 	f.fake.before = func(argv []string) {
 		line := strings.Join(argv, " ")
@@ -423,7 +446,7 @@ func TestASlowDockerFrameHoldsNothingTheOtherCallsNeed(t *testing.T) {
 }
 
 func TestADockerFrameThatPanicsIsFailedNotACrash(t *testing.T) {
-	f := newAreaFixture(nil, Options{})
+	f := newAreaFixture(Options{})
 	f.fake.hook = func([]string) (docker.Separated, bool) { panic("docker exploded") }
 	r := f.area.Docker(ctx, protocol.Docker{RequestID: "a", Op: protocol.DockerListContainers})
 	equal(t, protocol.StatusFailed, r.Status)
@@ -439,7 +462,7 @@ func TestAPurgeThatDockerDidNotAnswerIsNotDone(t *testing.T) {
 		"Error response from daemon: volume qits-system-runner-work-rel-9-r1 not found":    1, // a swarm manager's
 	} {
 		wv := &workVolumes{}
-		f := newAreaFixture(nil, Options{WorkVolumes: wv})
+		f := newAreaFixture(Options{WorkVolumes: wv})
 		f.fake.answerWith("docker volume rm", 1, "", words)
 		_ = f.area.Purge(ctx, protocol.Estate{Purges: []string{"qits-system-runner-work-rel-9-r1"}})
 		equal(t, done, len(wv.released), words)

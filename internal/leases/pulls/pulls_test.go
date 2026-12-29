@@ -291,32 +291,6 @@ func TestZeroPausesTryAgainAtTheNextEstate(t *testing.T) {
 	eq(t, int32(2), r.calls.Load())
 }
 
-func TestEverySuccessfulPullWarmOnesIncludedTellsTheHookAndAFailedOneDoesNot(t *testing.T) {
-	r := newRig(t)
-	var mu sync.Mutex
-	var told []string
-	r.pulls.AfterEveryPull(func(i string) { mu.Lock(); told = append(told, i); mu.Unlock() })
-	ok := func(context.Context) string { return "" }
-	r.pulls.Status(image, ok)
-	r.settle()
-	r.pulls.Warm(image+"-warm", ok)
-	r.awaitIdle()
-	r.pulls.Status(image+"-failing", func(context.Context) string { return "no such image" })
-	r.settle()
-	mu.Lock()
-	defer mu.Unlock()
-	eq(t, []string{image, image + "-warm"}, told)
-}
-
-func TestAHookThatPanicsChangesNothingAboutThePull(t *testing.T) {
-	r := newRig(t)
-	r.pulls.AfterEveryPull(func(string) { panic("boom") })
-	ok := func(context.Context) string { return "" }
-	r.pulls.Status(image, ok)
-	r.settle()
-	eq(t, ReadyStatus, r.pulls.Status(image, ok))
-}
-
 // ---- the Go shape: bounded lease pulls, warm pulls one at a time, sharing ----
 
 func TestAtMostTwoLeasePullsRunAtOnceAndWarmPullsNeverTakeTheirSlots(t *testing.T) {

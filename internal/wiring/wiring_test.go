@@ -27,9 +27,8 @@ func (protectingLeases) ProtectedImages() ([]string, bool) {
 	return []string{"mirror:1", "probe:1"}, true
 }
 
-// Housekeeping's host image cleanup keeps what the leases area's old lease
-// images' pass keeps: the node mirror's and the sign-in probe's image among
-// them. Java: SystemRunnerDomain.protectedImages.
+// Housekeeping's ordered image cleanup keeps every image the leases area knows
+// the node needs: the node mirror's and the sign-in probe's among them. Java: SystemRunnerDomain.protectedImages.
 func TestHousekeepingProtectsTheLeasesAreasKeptImages(t *testing.T) {
 	opts := housekeepingOptions(protectingLeases{})
 	if opts.ProtectedImages == nil {

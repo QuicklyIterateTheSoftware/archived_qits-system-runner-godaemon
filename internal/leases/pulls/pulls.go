@@ -1,6 +1,5 @@
 // Package pulls is the node's image pulls (ImagePulls), whether a speculative
-// pull still fits on the disk (PullRoom, qits-4266) and the housekeeping pass
-// that removes platform images the node no longer needs (LeaseImagesPass).
+// pull still fits on the disk (PullRoom, qits-4266).
 //
 // The pulls run off every lease's convergence (qits-1543): a convergence only
 // asks (Status), the pull runs on a goroutine of its own and, when it
@@ -17,7 +16,7 @@
 //   - A pull that succeeded answers READY once.
 //
 // The Java guards all of this with the object's monitor; here one mutex,
-// held only for the bookkeeping and never across a pull or a hook, so one
+// held only for the bookkeeping and never across a pull, so one
 // lease's pull never holds another lease's convergence.
 package pulls
 
@@ -123,9 +122,6 @@ type Pulls struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 
-	hookMu sync.Mutex
-	hook   func(image string)
-
 	mu         sync.Mutex
 	closed     bool
 	running    map[string]bool
@@ -174,15 +170,6 @@ func New(c Config) *Pulls {
 	p.slots = make(chan struct{}, threads)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	return p
-}
-
-// AfterEveryPull runs hook with the image after every pull that succeeded, a
-// warm one's included, on the pull's goroutine and before Settled (qits-4266).
-// A hook that panics is logged and changes nothing.
-func (p *Pulls) AfterEveryPull(hook func(image string)) {
-	p.hookMu.Lock()
-	p.hook = hook
-	p.hookMu.Unlock()
 }
 
 // Close stops every pull (their ctx ends) and starts no more; it waits for them.
@@ -425,7 +412,6 @@ func (p *Pulls) pull(image string, pull Pull, lease bool) {
 		p.log.Warn(fmt.Sprintf("system-runner could not pull %s%s: %s; next pull after %s", warmWords, image, outcome, Instant(retryAt)))
 	} else {
 		p.log.Info(fmt.Sprintf("system-runner pulled %s%s in %s", warmWords, image, took))
-		p.runHook(image)
 	}
 	if warm || p.settled == nil {
 		return
@@ -447,21 +433,6 @@ func (p *Pulls) call(pull Pull) (outcome string) {
 		}
 	}()
 	return pull(p.ctx)
-}
-
-func (p *Pulls) runHook(image string) {
-	p.hookMu.Lock()
-	hook := p.hook
-	p.hookMu.Unlock()
-	if hook == nil {
-		return
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			p.log.Warn(fmt.Sprintf("system-runner could not act on the pull of %s: %v", image, r))
-		}
-	}()
-	hook(image)
 }
 
 // Took is how long a pull took: "83.4s".
