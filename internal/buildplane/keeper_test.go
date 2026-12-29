@@ -155,9 +155,10 @@ func TestABuildsLayersStayWhileItsRequestIsOpenAndTheLatestOfABaseAfterThat(t *t
 	}
 	f.Clean(context.Background(), false)
 	f.same(t, "both requests ended", "golang01", "layer002")
+	f.store.add("orphan01", "x", f.now.Add(-time.Hour))
 	f.Pin(nil)
 	f.Clean(context.Background(), false)
-	f.same(t, "empty pins change nothing", "golang01", "layer002")
+	f.same(t, "with empty pins the last ones still count", "golang01", "layer002")
 	f.Pin([]string{"golang:1.27"})
 	f.Clean(context.Background(), false)
 	f.same(t, "nothing is built on it any more", "golang01")

@@ -148,8 +148,9 @@ image is unpacked once for the node (qits-5447).
   holds it right now. The next build starts a new one (qits-5469).
 - **When the rest goes:** after every build, every 6 hours, and when `GC_BUILD_CACHE` brings the pins (`keepImages`).
   Without pins the last ones count.
-- **When nothing goes:** the runner has no pins or no estate yet, the builder does not list its store, or a container the
-  runner has no record of builds there.
+- **When nothing goes:** the runner has no pins, it has a build on record and no estate yet, the builder does not list its
+  store, or a container the runner has no record of builds there. With pins and no build on record it cleans without an
+  estate too: no open request has a layer there.
 - **A short disk:** with less free than the pull reserve, no build starts (`REFUSED`, which qits-release reads as a wait) and
   the runner cleans up. It deletes nothing that is in use to make room.
 - **Its memory** is the state file `shared-builds.json`: the pins, and the layers of each build, by

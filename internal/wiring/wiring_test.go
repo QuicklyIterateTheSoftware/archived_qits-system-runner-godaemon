@@ -1,6 +1,7 @@
 package wiring
 
 import (
+	"context"
 	"log/slog"
 	"slices"
 	"strings"
@@ -10,9 +11,11 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/housekeeping"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/selfupdate"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
 )
 
@@ -79,5 +82,32 @@ func TestTheMirrorsReplacementWaitsForTheReleaseSteps(t *testing.T) {
 	}
 	if n := len(fake.CallsOf("stop")); n != 0 {
 		t.Fatalf("the mirror was stopped under a release step: %v", fake.Calls())
+	}
+}
+
+// qits-5496: the builder's pass is housekeeping's only one; over the real leases area it has a builder to clean.
+func TestHousekeepingIsWiredToTheLeasesArea(t *testing.T) {
+	opts := housekeepingOptions(&leases.Domain{})
+	if opts.CleanBuilder == nil || opts.ProtectedImages == nil || opts.WorkVolumes == nil {
+		t.Fatalf("a seam of the leases area is not wired: %+v", opts)
+	}
+}
+
+// began writes down what the first Ack starts.
+type began struct {
+	selfupdate.SelfUpdate
+	housekeeping.Housekeeping
+	calls []string
+}
+
+func (b *began) RemovePredecessors(context.Context) { b.calls = append(b.calls, "predecessors") }
+func (b *began) Start(context.Context)              { b.calls = append(b.calls, "housekeeping") }
+
+// qits-5496: without the start the builder is never cleaned by itself.
+func TestTheFirstAckStartsTheHousekeepingAfterThePredecessorsAreGone(t *testing.T) {
+	b := &began{}
+	lifecycle{su: b, hk: b}.FirstAck(t.Context())
+	if !slices.Equal(b.calls, []string{"predecessors", "housekeeping"}) {
+		t.Fatalf("the first Ack started %v", b.calls)
 	}
 }
