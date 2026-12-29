@@ -82,7 +82,6 @@ func (s *Stub) ImageBuild(_ context.Context, r protocol.SharedImageBuild) protoc
 
 func (s *Stub) SharesBuilder() bool { return false }
 
-func (s *Stub) StopAll(context.Context)           { _ = s.warn("stopping the leases") }
-func (s *Stub) Teardown() []runner.TeardownItem   { return nil }
-func (s *Stub) Passes() []runner.HousekeepingPass { return nil }
-func (s *Stub) Close()                            {}
+func (s *Stub) StopAll(context.Context)         { _ = s.warn("stopping the leases") }
+func (s *Stub) Teardown() []runner.TeardownItem { return nil }
+func (s *Stub) Close()                          {}

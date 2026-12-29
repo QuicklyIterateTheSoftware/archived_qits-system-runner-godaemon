@@ -364,26 +364,22 @@ func TestAPinBackAtItsOwnVersionIsTooLateOnceTheSuccessorStarts(t *testing.T) {
 	equal(t, [2]int32{0, 0}, intake.counts())
 }
 
-func TestTheSuccessorRemovesItsPredecessorsImageOnceTheContainerIsGone(t *testing.T) {
+// qits-5496: the image of a predecessor is the node's agent's.
+func TestTheSuccessorRemovesItsPredecessorsContainerAndLeavesItsImage(t *testing.T) {
 	fake := newFakeDocker()
 	fake.answerFor("ps", "label=qits.system.runner.process=r1", 0,
 		selfID+"|"+ownVersion+"|running|registry.example:5000/qits/qits-system-runner:"+ownVersion+"\n"+
 			"aaaaaaaaaaaa|2026.1.0|exited|"+oldImage+"\n", "")
-	fake.answerFor("inspect", selfID, 0, "sha256:own\n", "")
-	fake.answerFor("image-inspect", oldImage, 0, "sha256:old\n", "")
 	fake.container("aaaaaaaaaaaa", map[string]string{"qits.system.runner.process": "r1"})
 	r := newRig(t, fake, selfID)
 	r.u.RemovePredecessors(context.Background())
 	r.u.RemovePredecessors(context.Background()) // once per process
 
 	calls := fake.allCalls()
-	removedContainer := index(calls, []string{"rm", "-f", "aaaaaaaaaaaa"})
-	removedImage := index(calls, []string{"image", "rm", oldImage})
-	check(t, removedContainer >= 0, calls)
-	check(t, removedImage > removedContainer, "the image goes after its container", calls)
-	check(t, index(calls, []string{"ps", "-a", "-q", "--filter", "ancestor=sha256:old"}) >= 0, calls)
+	check(t, index(calls, []string{"rm", "-f", "aaaaaaaaaaaa"}) >= 0, calls)
 	check(t, index(calls, []string{"rm", "-f", selfID}) < 0, "never itself")
-	equal(t, 1, len(fake.callsOf("ps"))-1, "listed once, asked once about the image")
+	equal(t, 1, len(fake.callsOf("ps")), "listed once")
+	equal(t, 0, len(fake.callsOf("image")), "no image is touched")
 }
 
 func TestARunningPredecessorIsGivenTimeToExitFirst(t *testing.T) {
@@ -396,30 +392,6 @@ func TestARunningPredecessorIsGivenTimeToExitFirst(t *testing.T) {
 	waited := index(calls, []string{"inspect", "--format", "{{.State.Status}}", "aaaaaaaaaaaa"})
 	check(t, waited >= 0 && waited < index(calls, []string{"rm", "-f", "aaaaaaaaaaaa"}), calls)
 	check(t, strings.Contains(r.said.String(), "removed its predecessor aaaaaaaaaaaa (2026.1.0, exited)"), r.said.String())
-}
-
-func TestAPredecessorImageDockerRefusesToRemoveIsLeftAndNothingFails(t *testing.T) {
-	fake := newFakeDocker()
-	fake.answerFor("ps", "label=qits.system.runner.process=r1", 0, "aaaaaaaaaaaa|2026.1.0|exited|"+oldImage+"\n", "")
-	fake.answerFor("inspect", selfID, 0, "sha256:own\n", "")
-	fake.answerFor("image-inspect", oldImage, 0, "sha256:old\n", "")
-	fake.answer("image-rm", 1, "", "conflict: unable to remove repository reference")
-	r := newRig(t, fake, selfID)
-	r.u.RemovePredecessors(context.Background())
-	check(t, index(fake.allCalls(), []string{"image", "rm", oldImage}) >= 0)
-}
-
-func TestAPredecessorOnTheRunningImageKeepsIt(t *testing.T) {
-	fake := newFakeDocker()
-	fake.answerFor("ps", "label=qits.system.runner.process=r1", 0, "aaaaaaaaaaaa|2026.1.0|exited|"+oldImage+"\n", "")
-	fake.answerFor("inspect", selfID, 0, "sha256:same\n", "")
-	fake.answerFor("image-inspect", oldImage, 0, "sha256:same\n", "")
-	r := newRig(t, fake, selfID)
-	r.u.RemovePredecessors(context.Background())
-	check(t, index(fake.allCalls(), []string{"rm", "-f", "aaaaaaaaaaaa"}) >= 0)
-	for _, c := range fake.callsOf("image") {
-		check(t, c[1] != "rm", "never the running image", c)
-	}
 }
 
 // runnerContainer is the runner's own container as docker answers its inspect:

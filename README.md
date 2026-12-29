@@ -146,14 +146,27 @@ image is unpacked once for the node (qits-5447).
 - **Cache mounts** (`RUN --mount=type=cache`, such as Go's build and module caches) are the exception: every build of the
   node writes into the same one, and nothing says which files are still used. Each goes once it is a day old, unless a step
   holds it right now. The next build starts a new one (qits-5469).
-- **When the rest goes:** after every build, and when `GC_BUILD_CACHE` brings the pins (`keepImages`). `GC_BUILD_CACHE`
-  without pins uses the last ones.
-- **When nothing goes:** the runner has no pins or no estate yet, the builder does not list its store, or a container the
-  runner has no record of builds there.
+- **When the rest goes:** after every build, every 6 hours, and when `GC_BUILD_CACHE` brings the pins (`keepImages`).
+  Without pins the last ones count.
+- **When nothing goes:** the runner has no pins, it has a build on record and no estate yet, the builder does not list its
+  store, or a container the runner has no record of builds there. With pins and no build on record it cleans without an
+  estate too: no open request has a layer there.
 - **A short disk:** with less free than the pull reserve, no build starts (`REFUSED`, which qits-release reads as a wait) and
   the runner cleans up. It deletes nothing that is in use to make room.
 - **Its memory** is the state file `shared-builds.json`: the pins, and the layers of each build, by
   `<lease>/build/<build id>`. A `<lease>/<exec id>` there is from a runner before qits-5338; it ends with its container.
+
+## What the runner cleans up
+
+The agent of the node cleans up its images (nodes-16). The runner does only this (qits-5496):
+
+- **By itself:** the containers and work volumes of its own leases, and the store of its own builder (above). It removes no
+  image by itself, not that of its predecessor either.
+- **`GC_IMAGES`** is for a person whose disk is full (`qits targets docker gc images`), as the agent cannot be told to clean up
+  now. Only a request with `"dryRun": false` removes images. qits-system also asks for a dry run every few minutes, to
+  learn which images are in use: the registry's clean-up needs that answer.
+- **`GC_BUILD_CACHE`** cleans the runner's own builder. The row `host` of its report stays for its readers, always with 0 bytes.
+- **Not at all:** Docker's own build cache, other builders, and volumes that are not its own. `GC_VOLUMES` is refused.
 
 ## Release steps
 
@@ -224,7 +237,7 @@ have in their environment from their start.
   stopped any more: a step may have started. The old mirror serves on and the whole wait begins again, 2 hours or 10
   minutes, so the node works before the next drain. The same follows a drain whose stop failed (qits-5579).
 - **A new image that does not serve** (`internal/nodemirror/trial.go`): one that cannot be started, or is not healthy after 90
-  seconds (`TrialMax`), goes, and the old image runs again. The image cleanups keep the old image meanwhile. If it is not on
+  seconds (`TrialMax`), goes, and the old image runs again. `GC_IMAGES` keeps the old image meanwhile. If it is not on
   the node all the same, the new one stays until the old one is pulled. The new one is tried again after an hour, or at once when another image is
   wanted. The 90 seconds of one whose start docker reported as failed begin when a look finds it (qits-5579). A change
   of more than the image has no way back.

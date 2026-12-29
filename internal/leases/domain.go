@@ -30,7 +30,7 @@ const ShrinkRetryEvery = 15 * time.Second
 
 // Domain is the leases area: the lease-related half of the Java
 // SystemRunnerDomain over LeaseLauncher, ImagePulls, PullRoom,
-// LeaseImagesPass, ReleaseWork, TargetVolumes and LeaseContainers.
+// ReleaseWork, TargetVolumes and LeaseContainers.
 //
 // Its shared state (the latest Ack and estate, the image digests, the warned
 // sets) is kept under one short mutex, never across a docker call: the
@@ -47,7 +47,6 @@ type Domain struct {
 	releaseWork *volumes.ReleaseWork
 	pulls       *pulls.Pulls
 	room        *pulls.Room
-	images      *pulls.ImagesPass
 	launcher    *Launcher
 	deps        Deps
 	own         *ownImage
@@ -131,8 +130,6 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	if d.room == nil {
 		d.room = pulls.RoomOf(env.Docker, env.Settings.StateDir, env.Runner.PullReserve, log)
 	}
-	d.images = pulls.NewImagesPass(d.imageScope, env.Docker, log)
-	d.pulls.AfterEveryPull(d.afterPull)
 	userns := seams.UserNamespaces
 	if userns == nil {
 		userns = slots.NewUserNamespaceProfile(env.Settings.StateDir)
@@ -660,9 +657,6 @@ func (d *Domain) StopAll(ctx context.Context) {
 // Teardown is the lease network, after every container that may still be on it.
 func (d *Domain) Teardown() []runner.TeardownItem { return []runner.TeardownItem{d.network.Teardown()} }
 
-// Passes is the old lease images' pass.
-func (d *Domain) Passes() []runner.HousekeepingPass { return []runner.HousekeepingPass{d.images} }
-
 // Close stops the area's goroutines and waits for them.
 func (d *Domain) Close() {
 	if d.closed.Swap(true) {
@@ -676,38 +670,6 @@ func (d *Domain) Close() {
 }
 
 // --- images -------------------------------------------------------------------------------------
-
-// afterPull: on the platform host (hostCleanup NODE) the superseded platform
-// images go now, not at the next housekeeping (qits-4266).
-func (d *Domain) afterPull(image string) {
-	e := d.latest()
-	if d.closed.Load() || e == nil || e.HostCleanup == nil || *e.HostCleanup != protocol.HostCleanupNode {
-		return
-	}
-	d.images.SweepSoon(d.ctx, image)
-}
-
-// imageScope is what the old lease images' pass looks at (qits-3545): the
-// current images, every slot type's prefix and the node mirror's and the
-// runner's own images. Nothing until an estate has been taken (qits-2513), and
-// while a lease that should run could not be read: its image is not known (qits-5560).
-func (d *Domain) imageScope() pulls.Scope {
-	if _, known := d.ProtectedImages(); !known {
-		return pulls.NoScope
-	}
-	current := d.currentImages()
-	if len(current) == 0 {
-		return pulls.NoScope
-	}
-	d.mu.Lock()
-	ack := d.ack
-	d.mu.Unlock()
-	var prefixes []string
-	for _, t := range protocol.SlotTypes() {
-		prefixes = append(prefixes, deref(ack.SlotImages.Of(t)))
-	}
-	return pulls.ScopeOf(current, prefixes, d.platformImages())
-}
 
 // platformImages is the node mirror's image of the Ack, the one it may go back to and the runner's own.
 func (d *Domain) platformImages() []string {

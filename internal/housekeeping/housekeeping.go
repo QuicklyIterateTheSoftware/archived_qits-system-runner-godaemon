@@ -2,10 +2,10 @@
 // the server's docker operations on the target.
 //
 // Java classes this area ports: Housekeeping, HousekeepingPass (the interface
-// is runner.HousekeepingPass), HostCleanup, HostCleanupPass,
-// HostCleanupSettings (parsing already in internal/settings), HostUsage,
-// DockerOperations, RunnerImagesPass, DanglingImagesPass, OwnResources, and the
-// estate's purges (SystemRunnerDomain.purge).
+// is runner.HousekeepingPass), HostCleanup, HostCleanupSettings (parsing
+// already in internal/settings), HostUsage, DockerOperations, OwnResources, and
+// the estate's purges (SystemRunnerDomain.purge). Its image passes ended with
+// qits-5496: the node's agent cleans the images.
 package housekeeping
 
 import (
@@ -28,9 +28,7 @@ import (
 // goroutine per request; Purge on its own lane after the estate's leases are
 // converged; the rest on the node lane, quickly.
 type Housekeeping interface {
-	// Start runs the passes after the first Ack, then on their interval:
-	// RunnerImagesPass, DanglingImagesPass, the passes given at construction
-	// (LeaseImagesPass), HostCleanupPass.
+	// Start runs the BuilderPass after the first Ack, then on its interval.
 	Start(ctx context.Context)
 	// Stop ends the passes; a pass in flight finishes.
 	Stop()
@@ -96,10 +94,8 @@ type Area struct {
 
 var _ Housekeeping = (*Area)(nil)
 
-// New is the area for env; passes are the other areas' housekeeping passes
-// (Leases.Passes), run after the runner images and dangling images passes and
-// before the host cleanup's.
-func New(env runner.Env, passes []runner.HousekeepingPass, o Options) *Area {
+// New is the area for env.
+func New(env runner.Env, o Options) *Area {
 	log := env.Logger(area)
 	a := &Area{env: env, log: log, opts: o}
 	a.scope.Store(ScopeOwn)
@@ -143,15 +139,9 @@ func New(env runner.Env, passes []runner.HousekeepingPass, o Options) *Area {
 	a.own = NewOwnResources(id, d, log)
 	a.purger = &Purger{runnerID: id, docker: d, volumes: o.WorkVolumes, log: log}
 	a.left = newLeftovers(a.own, d, log, env.Clock, env.Kick, a.stopped.Load)
-	all := []runner.HousekeepingPass{RunnerImagesPass{Images: a.images}, DanglingImagesPass{Cleanup: a.cleanup, Told: a.told, Log: log}}
-	all = append(all, passes...)
-	all = append(all, HostCleanupPass{Cleanup: a.cleanup, Log: log})
-	a.schedule = NewSchedule(all, o.Interval, log)
+	a.schedule = NewSchedule([]runner.HousekeepingPass{BuilderPass{Cleanup: a.cleanup, Wait: a.awaitEstate, Log: log}}, o.Interval, log)
 	return a
 }
-
-// Images is the runner-images sweep, for the self-update's predecessor image removal.
-func (a *Area) Images() *RunnerImages { return a.images }
 
 // Start runs the passes after the first Ack, then every interval, on the area's own goroutine.
 func (a *Area) Start(ctx context.Context) {
@@ -274,29 +264,28 @@ func (a *Area) imagesKnown() bool {
 	return a.estate.Load() != nil
 }
 
-// How long a pass waits for the node's first estate, and how often it looks.
+// How long the pass waits for the node's first estate, and how often it looks.
 // qits-system sends one after every Ack and every 30 s.
 const (
-	toldWait = 5 * time.Minute
-	toldPoll = 5 * time.Second
+	estateWait = 5 * time.Minute
+	estatePoll = 5 * time.Second
 )
 
-// told waits until the runner knows every image its node is told to use
-// (qits-5538): the first pass starts with the first Ack, before the estate. It
-// runs on the passes' own goroutine and holds no lane.
-func (a *Area) told(ctx context.Context) bool {
+// awaitEstate waits until the runner knows what its node is told to run, at
+// most estateWait: the first pass starts with the first Ack, before the estate.
+// After that the builder decides itself whether it knows enough. False when the
+// runner stops. It runs on the passes' own goroutine and holds no lane.
+func (a *Area) awaitEstate(ctx context.Context) bool {
 	sleep := a.opts.Sleep
 	if sleep == nil {
 		sleep = sleepCtx
 	}
-	for waited := time.Duration(0); ; waited += toldPoll {
-		if a.imagesKnown() {
-			return true
-		}
-		if waited >= toldWait || a.stopped.Load() || sleep(ctx, toldPoll) != nil {
+	for waited := time.Duration(0); waited < estateWait && !a.imagesKnown(); waited += estatePoll {
+		if a.stopped.Load() || sleep(ctx, estatePoll) != nil {
 			return false
 		}
 	}
+	return !a.stopped.Load() && ctx.Err() == nil
 }
 
 // runningBuilder is the runner's own buildkitd while it runs: a listing of

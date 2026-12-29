@@ -33,7 +33,7 @@ func newPurging(t *testing.T, opts ...option) *purging {
 	fx := &purging{fixture: newFixture(t, opts...), dir: t.TempDir()}
 	fx.fake.Volume(releaseWork, nil)
 	fx.fake.Shell(releaseKeeper, "/work", fx.dir)
-	fx.hk = housekeeping.New(fx.d.env, nil, housekeeping.Options{WorkVolumes: fx.d})
+	fx.hk = housekeeping.New(fx.d.env, housekeeping.Options{WorkVolumes: fx.d})
 	return fx
 }
 

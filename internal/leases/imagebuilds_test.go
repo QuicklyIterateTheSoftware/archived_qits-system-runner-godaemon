@@ -297,3 +297,46 @@ func TestABuildThatCannotHaveTheSharedBuilderIsToldWhy(t *testing.T) {
 	eq(t, protocol.StatusOK, none.d.ImageBuild(context.Background(),
 		protocol.SharedImageBuild{Op: protocol.ImageBuildEnd, LeaseID: l1, BuildID: step}).Status)
 }
+
+// qits-5496: the pins of a request outlive the runner, and the next one deletes
+// nothing by them before its estate says which requests are open.
+func TestTheBuilderIsCleanedByTheLastPinsOnceTheEstateIsThere(t *testing.T) {
+	b := newBuildFixture(t)
+	estate := protocol.Estate{Leases: []protocol.LeaseEntry{b.entry}, WorkVolumes: []string{rr}}
+	if err := b.d.Estate(context.Background(), estate); err != nil {
+		t.Fatal(err)
+	}
+	b.begins(step, protocol.StatusOK, builderAt, "")
+	b.ends(step)
+	b.fake.Func(func(argv []string) (fakedocker.Answer, bool) {
+		return fakedocker.Answer{Out: `[{"id":"golang01","size":1,"createdAt":"2020-01-01T00:00:00Z","description":"pulled from docker.io/library/golang:1.27@sha256:a"},` +
+			`{"id":"orphan01","size":7,"createdAt":"2020-01-01T00:00:00Z","description":"x"}]`}, slices.Contains(argv, "du")
+	})
+	cleans := func(what string, dryRun bool, pins []string, want ...string) {
+		t.Helper()
+		before := len(b.fake.Joined())
+		if _, _, failure := b.d.CleanBuilder(context.Background(), dryRun, pins); failure != "" {
+			t.Fatal(what, failure)
+		}
+		gone := map[string]bool{}
+		for _, call := range b.fake.Joined()[before:] {
+			if _, id, ok := strings.Cut(call, "buildctl prune --all --filter id=="); ok {
+				gone[strings.Fields(id)[0]] = true
+			} else if strings.Contains(call, "prune") {
+				t.Fatal(what, call)
+			}
+		}
+		eq(t, len(want), len(gone))
+		for _, id := range want {
+			eq(t, true, gone[id])
+		}
+	}
+	cleans("never given pins", false, nil)
+	cleans("a dry run brings the pins", true, []string{"golang:1.27"})
+	b.restart()
+	cleans("no estate yet", false, nil)
+	if err := b.d.Estate(context.Background(), estate); err != nil {
+		t.Fatal(err)
+	}
+	cleans("the estate is there", false, nil, "orphan01")
+}

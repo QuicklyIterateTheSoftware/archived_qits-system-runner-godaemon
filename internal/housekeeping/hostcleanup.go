@@ -18,22 +18,19 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
 )
 
-// The host cleanups (qits-4261): the GC_IMAGES, GC_VOLUMES and GC_BUILD_CACHE
-// docker ops and the scheduled HostCleanupPass. Java: HostCleanup.
+// The host cleanups (qits-4261): the GC_IMAGES and GC_BUILD_CACHE docker ops
+// and the scheduled BuilderPass. Java: HostCleanup.
 //
-// These, and DanglingImages of the scheduled DanglingImagesPass, are the only
-// node-wide removals the runner makes, so each is bounded twice: by its own
-// rule and by the target's Scope.
+// GC_IMAGES is the only node-wide removal the runner makes, and only when it is
+// ordered: the node's agent cleans its images by itself (qits-5496). It is
+// bounded twice: by its own rule and by the target's Scope.
 //
 //   - images: every image no container names or runs on by id (qits-4367), not
 //     PROTECTED, not pinned, older than minAge (integrations-golib's
 //     ImageKeepRules). Dangling by id, tagged by every tag, never forced. On OWN
 //     only a DANGLING one goes; an UNPINNED one is kept OUT_OF_SCOPE.
-//   - volumes: an anonymous volume no container mounts, older than minAge; on
-//     OWN nothing goes.
-//   - build cache: docker's builder cache down to keepStorageBytes, on NODE
-//     each buildx_buildkit_* builder's too; the runner's own buildkitd's by the
-//     pins (qits-5447).
+//   - build cache: the runner's own buildkitd's, by the pins (qits-5447).
+//     Docker's cache and other builders are not touched (qits-5496).
 //
 // A missing value is never the destructive one: no request or dryRun is a dry
 // run, no minAge is the default age.
@@ -98,21 +95,15 @@ func ScopeOf(value *string) Scope {
 
 // The cleanup's constants, as the Java's.
 const (
-	GCDeadline          = 600 * time.Second
-	DefaultImageMinAge  = 6 * time.Hour
-	DefaultVolumeMinAge = time.Hour
-	DefaultKeepStorage  = int64(10) * 1024 * 1024 * 1024
-	LivenessDeadline    = 10 * time.Second
-	InspectBatch        = 100
+	GCDeadline         = 600 * time.Second
+	DefaultImageMinAge = 6 * time.Hour
+	LivenessDeadline   = 10 * time.Second
+	InspectBatch       = 100
 	// ImageInspectBatch is smaller: a whole image inspect is up to some 30 KB, and docker.StdoutCap is 1 MiB.
-	ImageInspectBatch     = 10
-	ContainerImageFormat  = "{{.Image}} {{.Config.Image}}"
-	AnonymousVolumeLabel  = "com.docker.volume.anonymous"
-	reasonInUse           = "IN_USE"
-	reasonOutOfScope      = "OUT_OF_SCOPE"
-	reasonNamed           = "NAMED"
-	reasonTooYoung        = "TOO_YOUNG"
-	reasonAnonymousUnused = "ANONYMOUS_UNUSED"
+	ImageInspectBatch    = 10
+	ContainerImageFormat = "{{.Image}} {{.Config.Image}}"
+	reasonInUse          = "IN_USE"
+	reasonOutOfScope     = "OUT_OF_SCOPE"
 	// ReasonBusy is a large image held back while an image build lease runs (qits-4367).
 	ReasonBusy = "BUSY"
 	// ReasonNotAttempted is a candidate the pass never reached: the report's stopped says why.
@@ -127,8 +118,7 @@ const (
 )
 
 var (
-	containerID   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	anonymousName = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	containerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// imageID is how docker prints an image id where a name could stand, short or whole.
 	imageID        = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
 	registryDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -182,22 +172,19 @@ func (c *HostCleanup) run(ctx context.Context, argv []string, d time.Duration) r
 // Refused for the request.
 type Report struct {
 	Images  *ImageReport
-	Volumes *VolumeReport
 	Cache   *CacheReport
 	Failure string
 	Refused bool
 }
 
 // OK reports a body.
-func (r Report) OK() bool { return r.Images != nil || r.Volumes != nil || r.Cache != nil }
+func (r Report) OK() bool { return r.Images != nil || r.Cache != nil }
 
 // Body is the report as its JSON value.
 func (r Report) Body() any {
 	switch {
 	case r.Images != nil:
 		return r.Images
-	case r.Volumes != nil:
-		return r.Volumes
 	case r.Cache != nil:
 		return r.Cache
 	}
@@ -216,8 +203,7 @@ type ImageOutcome struct {
 	Tags      []string `json:"tags"`
 	SizeBytes int64    `json:"sizeBytes"`
 	Reason    string   `json:"reason"`
-	// Digests are the registry digests of an IN_USE image, "<name>@sha256:<hex>" each, only when asked
-	// for; and of one DanglingImages removed.
+	// Digests are the registry digests of an IN_USE image, "<name>@sha256:<hex>" each, only when asked for.
 	Digests []string `json:"digests,omitempty"`
 }
 
@@ -243,30 +229,8 @@ type ImageReport struct {
 	Unreadable []string `json:"unreadable,omitempty"`
 }
 
-// VolumeOutcome is one volume removed or kept.
-type VolumeOutcome struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
-// VolumeFailure is one volume docker refused.
-type VolumeFailure struct {
-	Name  string `json:"name"`
-	Error string `json:"error"`
-}
-
-// VolumeReport is GC_VOLUMES' answer.
-type VolumeReport struct {
-	Scope           Scope           `json:"scope"`
-	TargetID        string          `json:"targetId"`
-	DryRun          bool            `json:"dryRun"`
-	Examined        int             `json:"examined"`
-	RemovedByReason map[string]int  `json:"removedByReason"`
-	KeptByReason    map[string]int  `json:"keptByReason"`
-	Removed         []VolumeOutcome `json:"removed"`
-	Kept            []VolumeOutcome `json:"kept"`
-	Failed          []VolumeFailure `json:"failed"`
-}
+// hostCacheDetail is the host row's detail: the runner leaves that cache alone (qits-5496).
+const hostCacheDetail = "docker's own build cache is not cleaned by the runner"
 
 // CacheRow is one cache's row: reclaimedBytes (0 in a dry run), its summary, or its error.
 type CacheRow struct {
@@ -276,7 +240,8 @@ type CacheRow struct {
 	Error          *string `json:"error"`
 }
 
-// CacheReport is GC_BUILD_CACHE's answer.
+// CacheReport is GC_BUILD_CACHE's answer. Host is docker's own cache, always 0
+// bytes: its readers expect the row.
 type CacheReport struct {
 	Scope    Scope      `json:"scope"`
 	TargetID string     `json:"targetId"`
@@ -286,7 +251,7 @@ type CacheReport struct {
 }
 
 // Summary is one line for a person: scope, then what was removed and
-// reclaimed, kept and failed, without the lists. Java: HostCleanupPass.summary.
+// reclaimed, kept and failed, without the lists.
 func (r Report) Summary() string {
 	var b strings.Builder
 	head := func(scope Scope, dry bool) {
@@ -318,11 +283,6 @@ func (r Report) Summary() string {
 		if r.Images.Stopped != nil {
 			fmt.Fprintf(&b, " stopped=%q", *r.Images.Stopped)
 		}
-	case r.Volumes != nil:
-		head(r.Volumes.Scope, r.Volumes.DryRun)
-		fmt.Fprintf(&b, " examined=%d removed=%d removedByReason=%s keptByReason=%s failed=%d",
-			r.Volumes.Examined, len(r.Volumes.Removed), encode(r.Volumes.RemovedByReason),
-			encode(r.Volumes.KeptByReason), len(r.Volumes.Failed))
 	}
 	return b.String()
 }
@@ -344,34 +304,14 @@ func (c *HostCleanup) ImagesRequest(ctx context.Context, gc *string) Report {
 		keep: stringsOf(body["keep"]), keepPrefixes: stringsOf(body["keepPrefixes"]), digests: digests})
 }
 
-// VolumesRequest is GC_VOLUMES for a request body.
-func (c *HostCleanup) VolumesRequest(ctx context.Context, gc *string) Report {
-	body, err := requestBody(gc)
-	if err != nil {
-		return refusedReport(err.Error())
-	}
-	minAge, err := minAgeOf(body, DefaultVolumeMinAge)
-	if err != nil {
-		return refusedReport(err.Error())
-	}
-	return c.Volumes(ctx, dryRunOf(body), minAge)
-}
-
-// BuildCacheRequest is GC_BUILD_CACHE for a request body.
+// BuildCacheRequest is GC_BUILD_CACHE for a request body. The sizes an older
+// caller sends (keepStorageBytes, builderKeepStorageBytes) decide nothing.
 func (c *HostCleanup) BuildCacheRequest(ctx context.Context, gc *string) Report {
 	body, err := requestBody(gc)
 	if err != nil {
 		return refusedReport(err.Error())
 	}
-	keep, err := bytesOf(body, "keepStorageBytes", DefaultKeepStorage)
-	if err != nil {
-		return refusedReport(err.Error())
-	}
-	builderKeep, err := bytesOf(body, "builderKeepStorageBytes", keep)
-	if err != nil {
-		return refusedReport(err.Error())
-	}
-	return c.BuildCache(ctx, dryRunOf(body), keep, builderKeep, stringsOf(body["keepImages"])...)
+	return c.BuildCache(ctx, dryRunOf(body), stringsOf(body["keepImages"])...)
 }
 
 // requestBody: nil or blank is an empty object, anything else must be one.
@@ -408,25 +348,6 @@ func minAgeOf(body map[string]any, fallback time.Duration) (time.Duration, error
 		return 0, fmt.Errorf("Invalid minAge: expected an ISO 8601 duration such as PT6H, not %v", value)
 	}
 	return d, nil
-}
-
-func bytesOf(body map[string]any, key string, fallback int64) (int64, error) {
-	value, present := body[key]
-	if !present || value == nil {
-		return fallback, nil
-	}
-	n, ok := value.(json.Number)
-	if !ok {
-		return 0, fmt.Errorf("Invalid %s: %v", key, value)
-	}
-	f, err := n.Float64()
-	if err != nil || f < 0 {
-		return 0, fmt.Errorf("Invalid %s: %v", key, value)
-	}
-	if i, err := n.Int64(); err == nil {
-		return i, nil
-	}
-	return int64(f), nil
 }
 
 func stringsOf(value any) []string {
@@ -503,19 +424,10 @@ func (c *HostCleanup) Images(ctx context.Context, dryRun bool, minAge time.Durat
 	return c.images(ctx, imageRun{scope: c.ScopeNow(), dryRun: dryRun, minAge: minAge, keep: keep, keepPrefixes: keepPrefixes})
 }
 
-// DanglingImages removes what `docker image prune -f` would, of any age, but
-// nothing PROTECTED (qits-5538): the prune takes an image pulled by digest,
-// which has no tag, as soon as no container uses it.
-func (c *HostCleanup) DanglingImages(ctx context.Context) Report {
-	return c.images(ctx, imageRun{scope: ScopeOwn, dangling: true})
-}
-
 // imageRun is what one run of the image cleanup looks at and may remove.
 type imageRun struct {
-	scope  Scope
-	dryRun bool
-	// dangling looks at the prune's candidates only, and names the registry digests of each removed one.
-	dangling           bool
+	scope              Scope
+	dryRun             bool
 	minAge             time.Duration
 	keep, keepPrefixes []string
 	// digests names the registry digests of every IN_USE image too.
@@ -541,11 +453,7 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 	for id := range configured {
 		inUse = append(inUse, id)
 	}
-	list := argv.ImageLs()
-	if run.dangling {
-		list = ListDanglingImages(c.Docker.Binary)
-	}
-	listed := c.run(ctx, list, GCDeadline)
+	listed := c.run(ctx, argv.ImageLs(), GCDeadline)
 	if why := unread(listed, "docker image ls"); why != "" {
 		return failedReport(why)
 	}
@@ -634,12 +542,8 @@ func (c *HostCleanup) images(ctx context.Context, run imageRun) Report {
 					reason = ReasonChanged
 					break
 				}
-				removed := imageOutcome(image, removal.String())
-				if run.dangling {
-					removed.Digests = digests
-				}
-				if refused := c.removeImage(ctx, image, removed.Digests); refused == "" {
-					report.Removed = append(report.Removed, removed)
+				if refused := c.removeImage(ctx, image); refused == "" {
+					report.Removed = append(report.Removed, imageOutcome(image, removal.String()))
 					report.BytesReclaimed += image.SizeBytes
 				} else {
 					report.Failed = append(report.Failed, ImageFailure{ID: image.ID, Tags: tagsOf(image), Error: brief(refused)})
@@ -755,13 +659,6 @@ func namedByDigest(id string, digests, references []string) bool {
 		_, digest, found := strings.Cut(reference, "@")
 		return found && own[digest]
 	})
-}
-
-// ListDanglingImages is `docker image ls` of exactly what `docker image prune
-// -f` looks at, spelled here: the library's builder takes no filter. --all as
-// in ImageLs; with the filter it lists no intermediate layer of a tagged image.
-func ListDanglingImages(binary string) []string {
-	return []string{binary, "image", "ls", "--all", "--no-trunc", "--filter", "dangling=true", "--format", docker.ImageFormat}
 }
 
 // containerImages is the image id of every container, running or not
@@ -919,17 +816,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // removeImage is "" when gone, docker's words when it refused. Tagged by every
-// tag; dangling by id, or by its digests when it has several: docker refuses
-// the id of an image that two repositories name.
-func (c *HostCleanup) removeImage(ctx context.Context, image docker.ImageSummary, digests []string) string {
+// tag; dangling by id.
+func (c *HostCleanup) removeImage(ctx context.Context, image docker.ImageSummary) string {
 	var argv []string
 	var err error
-	switch {
-	case len(image.Tags) > 0:
+	if len(image.Tags) > 0 {
 		argv, err = c.Docker.Argv.ImageRmRefs(image.Tags)
-	case len(digests) > 1:
-		argv, err = c.Docker.Argv.ImageRmRefs(digests)
-	default:
+	} else {
 		argv, err = c.Docker.Argv.ImageRm(image.ID)
 	}
 	if err != nil {
@@ -953,137 +846,14 @@ func imageOutcome(image docker.ImageSummary, reason string) ImageOutcome {
 	return ImageOutcome{ID: image.ID, Tags: tagsOf(image), SizeBytes: image.SizeBytes, Reason: reason}
 }
 
-// --- volumes -----------------------------------------------------------------------------------
-
-// Volumes is GC_VOLUMES.
-func (c *HostCleanup) Volumes(ctx context.Context, dryRun bool, minAge time.Duration) Report {
-	applied := c.ScopeNow()
-	argv := c.Docker.Argv
-	all := c.run(ctx, argv.VolumeLs("{{.Name}}"), GCDeadline)
-	if why := unread(all, "docker volume ls"); why != "" {
-		return failedReport(why)
-	}
-	names := lines(all.Stdout)
-	report := &VolumeReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun, Examined: len(names),
-		Removed: []VolumeOutcome{}, Kept: []VolumeOutcome{}, Failed: []VolumeFailure{}}
-	done := func() Report {
-		report.RemovedByReason = byReason(report.Removed)
-		report.KeptByReason = byReason(report.Kept)
-		return Report{Volumes: report}
-	}
-	if applied == ScopeOwn {
-		for _, name := range names {
-			report.Kept = append(report.Kept, VolumeOutcome{name, reasonOutOfScope})
-		}
-		return done()
-	}
-	danglingArgv, err := argv.VolumeLsFiltered([]string{"dangling=true"}, "{{.Name}}|{{.Labels}}")
-	if err != nil {
-		return failedReport(err.Error())
-	}
-	dangling := c.run(ctx, danglingArgv, GCDeadline)
-	if why := unread(dangling, "docker volume ls --filter dangling=true"); why != "" {
-		return failedReport(why)
-	}
-	unmounted := map[string]bool{}
-	for _, line := range lines(dangling.Stdout) {
-		name, labels, _ := strings.Cut(line, "|")
-		name = strings.TrimSpace(name)
-		unmounted[name] = Anonymous(name, labels)
-	}
-	youngest := c.youngest(minAge)
-	for _, name := range names {
-		anonymous, found := unmounted[name]
-		if !found {
-			report.Kept = append(report.Kept, VolumeOutcome{name, reasonInUse})
-			continue
-		}
-		if !anonymous {
-			report.Kept = append(report.Kept, VolumeOutcome{name, reasonNamed})
-			continue
-		}
-		if !youngest.IsZero() {
-			detailArgv, err := argv.VolumeInspectDetail(name)
-			if err != nil {
-				report.Failed = append(report.Failed, VolumeFailure{name, brief(err.Error())})
-				continue
-			}
-			detail := c.run(ctx, detailArgv, GCDeadline)
-			if !detail.OK() {
-				report.Failed = append(report.Failed, VolumeFailure{name, brief(detail.Detail())})
-				continue
-			}
-			if created, ok := volumeCreatedAt(lines(detail.Stdout)); ok && created.After(youngest) {
-				report.Kept = append(report.Kept, VolumeOutcome{name, reasonTooYoung})
-				continue
-			}
-		}
-		if dryRun {
-			report.Removed = append(report.Removed, VolumeOutcome{name, reasonAnonymousUnused})
-			continue
-		}
-		rmArgv, err := argv.VolumeRm(name)
-		if err != nil {
-			report.Failed = append(report.Failed, VolumeFailure{name, brief(err.Error())})
-			continue
-		}
-		if gone := c.run(ctx, rmArgv, GCDeadline); gone.OK() {
-			report.Removed = append(report.Removed, VolumeOutcome{name, reasonAnonymousUnused})
-		} else {
-			report.Failed = append(report.Failed, VolumeFailure{name, brief(gone.Detail())})
-		}
-	}
-	return done()
-}
-
-// Anonymous is docker's 64-hex name, or its anonymous label among {{.Labels}}' k=v,...
-func Anonymous(name, labels string) bool {
-	if anonymousName.MatchString(name) {
-		return true
-	}
-	for _, label := range strings.Split(labels, ",") {
-		key, _, _ := strings.Cut(label, "=")
-		if strings.TrimSpace(key) == AnonymousVolumeLabel {
-			return true
-		}
-	}
-	return false
-}
-
-func byReason(outcomes []VolumeOutcome) map[string]int {
-	counts := map[string]int{}
-	for _, o := range outcomes {
-		counts[o.Reason]++
-	}
-	return counts
-}
-
-// volumeCreatedAt is VolumeDetailFormat's first line, RFC 3339.
-func volumeCreatedAt(ls []string) (time.Time, bool) {
-	if len(ls) == 0 {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, ls[0])
-	return t, err == nil
-}
-
 // --- build cache -------------------------------------------------------------------------------
 
-// BuildCache is GC_BUILD_CACHE. The runner's own builder is cleaned by the
-// pins, never by size (qits-5447): keepImages are the pins of now, and with
-// none the ones it was given last.
-func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBytes, builderKeepStorageBytes int64, keepImages ...string) Report {
-	applied := c.ScopeNow()
-	argv := c.Docker.Argv
-	hostArgv := argv.BuildxDu()
-	if !dryRun {
-		var err error
-		if hostArgv, err = argv.BuilderPrune(keepStorageBytes); err != nil {
-			return refusedReport(err.Error())
-		}
-	}
-	report := &CacheReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun,
-		Host: c.cache(ctx, hostArgv, dryRun), Builders: []CacheRow{}}
+// BuildCache is GC_BUILD_CACHE: the runner's own builder is cleaned by the
+// pins, never by size (qits-5447). keepImages are the pins of now, and with
+// none the ones it was given last. Nothing else is cleaned (qits-5496).
+func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepImages ...string) Report {
+	report := &CacheReport{Scope: c.ScopeNow(), TargetID: c.TargetID, DryRun: dryRun,
+		Host: CacheRow{Detail: ptr(hostCacheDetail)}, Builders: []CacheRow{}}
 	if c.OwnBuilder != nil && c.CleanBuilder != nil {
 		// Asked also when the builder is down: the pins are kept for its next build.
 		reclaimed, detail, failure := c.CleanBuilder(ctx, dryRun, keepImages)
@@ -1095,49 +865,8 @@ func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBy
 			report.Builders = append(report.Builders, row)
 		}
 	}
-	if applied == ScopeNode {
-		if listed := c.run(ctx, argv.PsBuildxBuilders(), GCDeadline); listed.OK() {
-			for _, container := range lines(listed.Stdout) {
-				var a []string
-				var err error
-				if dryRun {
-					a, err = argv.BuildctlDu(container)
-				} else {
-					a, err = argv.BuildctlPrune(container, builderKeepStorageBytes)
-				}
-				if err != nil {
-					continue
-				}
-				row := c.cache(ctx, a, dryRun)
-				row.Container = container
-				report.Builders = append(report.Builders, row)
-			}
-		}
-	}
 	return Report{Cache: report}
 }
-
-func (c *HostCleanup) cache(ctx context.Context, argv []string, dryRun bool) CacheRow {
-	answered := c.run(ctx, argv, GCDeadline)
-	if !answered.OK() {
-		return CacheRow{Error: ptr(brief(answered.Detail()))}
-	}
-	output := answered.Stdout + "\n" + answered.Stderr
-	summary := brief(docker.CacheSummary(output))
-	detail := summary
-	if summary == "" {
-		detail = brief(answered.Stdout)
-	}
-	row := CacheRow{Detail: &detail}
-	if !dryRun {
-		row.ReclaimedBytes = docker.ReclaimedBytes(output)
-	}
-	return row
-}
-
-// Megabytes is bytes as buildctl's whole (decimal) megabytes, rounded up so a
-// rounding error keeps cache.
-func Megabytes(b int64) int64 { return (b + 1_000_000 - 1) / 1_000_000 }
 
 // --- the pieces --------------------------------------------------------------------------------
 

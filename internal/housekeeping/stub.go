@@ -13,15 +13,12 @@ const area = "housekeeping"
 // Stub is the not-yet-ported area: docker operations answer FAILED, nothing is
 // cleaned or purged.
 type Stub struct {
-	env    runner.Env
-	passes []runner.HousekeepingPass
-	once   runner.WarnOnce
+	env  runner.Env
+	once runner.WarnOnce
 }
 
-// NewStub is the stub; passes are the other areas' housekeeping passes.
-func NewStub(env runner.Env, passes []runner.HousekeepingPass) *Stub {
-	return &Stub{env: env, passes: passes}
-}
+// NewStub is the stub.
+func NewStub(env runner.Env) *Stub { return &Stub{env: env} }
 
 var _ Housekeeping = (*Stub)(nil)
 

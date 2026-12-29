@@ -179,7 +179,7 @@ func newDispatcherAreas(t *testing.T, mk func(runner.Env) leases.Leases, tweak f
 	env := runner.Env{Settings: settings.Settings{RunnerID: "abc12345", Slots: 4, DockerTimeout: time.Second},
 		Docker: fakeDocker(), Log: logging.Discard(), Session: s, Version: "dev"}
 	a := Areas{
-		Leases: mk(env), Housekeeping: housekeeping.NewStub(env, nil), BuildPlane: buildplane.NewStub(env),
+		Leases: mk(env), Housekeeping: housekeeping.NewStub(env), BuildPlane: buildplane.NewStub(env),
 		NodeMirror: nodemirror.NewStub(env), Edge: edge.NewStub(env), SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
 	}
 	if tweak != nil {
@@ -548,7 +548,7 @@ func TestADecommissionTakesTheNodeOffThePrivateNetworkLast(t *testing.T) {
 	env := runner.Env{Settings: settings.Settings{RunnerID: "abc12345", Slots: 4, DockerTimeout: time.Second},
 		Docker: fakeDocker(), Log: logging.Discard(), Session: s, Version: "dev"}
 	d := New(context.Background(), env, Areas{
-		Leases: l, Housekeeping: housekeeping.NewStub(env, nil), BuildPlane: buildplane.NewStub(env),
+		Leases: l, Housekeeping: housekeeping.NewStub(env), BuildPlane: buildplane.NewStub(env),
 		NodeMirror: nodemirror.NewStub(env), Edge: &leavingEdge{l: l}, SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
 	}, Timing{})
 	d.OnDecommission(context.Background(), s)

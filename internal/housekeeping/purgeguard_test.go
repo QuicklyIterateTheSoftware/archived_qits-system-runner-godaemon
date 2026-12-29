@@ -42,7 +42,7 @@ func (g *guarded) ReleaseWorkKept(key string) {
 // not removed either, and does not hold back the next (qits-5456).
 func TestAPurgeTellsTheReleaseWorkAndSkipsAVolumeHeldAgain(t *testing.T) {
 	g := &guarded{held: []string{"qits-system-runner-work-ws-2-r1"}, stays: []string{"rel-6"}}
-	f := newAreaFixture(nil, Options{WorkVolumes: g})
+	f := newAreaFixture(Options{WorkVolumes: g})
 	f.fake.answer("docker volume rm", "")
 	f.fake.answerWith("docker volume rm qits-system-runner-work-rel-8-r1", 1, "", "Error response from daemon: remove qits-system-runner-work-rel-8-r1: volume is in use")
 	f.fake.timeout("docker volume rm qits-system-runner-work-rel-7-r1")
@@ -61,7 +61,7 @@ func TestAPurgeTellsTheReleaseWorkAndSkipsAVolumeHeldAgain(t *testing.T) {
 // qits-4739: the purge of a work volume leaves the session volume of its
 // project, and one that names a session volume is refused.
 func TestAPurgeNeverRemovesASessionVolume(t *testing.T) {
-	f := newAreaFixture(nil, Options{WorkVolumes: &guarded{}})
+	f := newAreaFixture(Options{WorkVolumes: &guarded{}})
 	f.fake.answer("docker volume rm", "")
 	e := protocol.Estate{Purges: []string{"qits-system-runner-work-ws-2-r1",
 		"qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-r1"}}

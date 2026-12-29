@@ -39,11 +39,6 @@ var (
 	idMoved    = "sha256:" + strings.Repeat("d", 64)
 	cRunning   = strings.Repeat("e", 64)
 	cStopped   = strings.Repeat("f", 64)
-	anonOld    = strings.Repeat("a", 64)
-	anonYoung  = strings.Repeat("b", 64)
-	anonLabel  = "build-scratch"
-	namedVol   = "postgres-data"
-	mountedVol = strings.Repeat("c", 64)
 	pins       = []string{"registry.qits.example/pinned:7"}
 	pinPrefix  = []string{"qits/build-images/"}
 )
@@ -120,14 +115,6 @@ func imageReasons(outcomes []ImageOutcome) map[string]string {
 	out := map[string]string{}
 	for _, o := range outcomes {
 		out[o.ID] = o.Reason
-	}
-	return out
-}
-
-func volumeReasons(outcomes []VolumeOutcome) map[string]string {
-	out := map[string]string{}
-	for _, o := range outcomes {
-		out[o.Name] = o.Reason
 	}
 	return out
 }
@@ -225,7 +212,8 @@ func TestAMissingBodyOrDryRunIsADryRunAndAMalformedOneIsRefused(t *testing.T) {
 	equal(t, 0, len(f.fake.starting("docker image rm")))
 	equal(t, true, f.cleanup.ImagesRequest(ctx, ptr(`{"minAge":"two hours"}`)).Refused)
 	equal(t, true, f.cleanup.ImagesRequest(ctx, ptr(`not json`)).Refused)
-	equal(t, true, f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false,"keepStorageBytes":-1}`)).Refused)
+	equal(t, true, f.cleanup.BuildCacheRequest(ctx, ptr(`not json`)).Refused)
+	equal(t, 0, len(f.cleaned))
 }
 
 func TestImageLinesFoldPerIdAndReadSizeAndCreation(t *testing.T) {
@@ -532,122 +520,37 @@ func TestTheSettingsAreReadFromTheEnvironmentAndAnUnreadableOneIsTheDefault(t *t
 		settings.DefaultHostCleanup)
 }
 
-// --- volumes -----------------------------------------------------------------------------------
-
-func (f *cleanupFixture) volumes() {
-	f.fake.answer("docker volume ls --format {{.Name}}", strings.Join([]string{anonOld, anonYoung, anonLabel, namedVol, mountedVol}, "\n"))
-	f.fake.answer("docker volume ls --filter dangling=true", strings.Join([]string{
-		anonOld + "|",
-		anonYoung + "|com.docker.volume.anonymous=",
-		anonLabel + "|com.docker.volume.anonymous=,x=y",
-		namedVol + "|com.docker.compose.project=db",
-	}, "\n"))
-	f.fake.answer("docker volume inspect --format", "2026-12-01T10:00:00+01:00\n")
-	f.fake.answer("docker volume inspect --format "+docker.VolumeDetailFormat+" "+anonYoung,
-		"2026-12-20T11:30:00Z\ncom.docker.volume.anonymous=\n")
-}
-
-func TestOnANodeTargetOnlyOldAnonymousVolumesNoContainerMountsAreRemoved(t *testing.T) {
-	f := newCleanupFixture()
-	f.volumes()
-	r := f.cleanup.Volumes(ctx, false, time.Hour)
-	body := r.Volumes
-	equal(t, ScopeNode, body.Scope)
-	equal(t, 5, body.Examined)
-	equalMaps(t, map[string]string{anonOld: "ANONYMOUS_UNUSED", anonLabel: "ANONYMOUS_UNUSED"}, volumeReasons(body.Removed))
-	equalMaps(t, map[string]string{anonYoung: "TOO_YOUNG", namedVol: "NAMED", mountedVol: "IN_USE"}, volumeReasons(body.Kept))
-	equalMaps(t, map[string]int{"ANONYMOUS_UNUSED": 2}, body.RemovedByReason)
-	equalMaps(t, map[string]int{"IN_USE": 1, "NAMED": 1, "TOO_YOUNG": 1}, body.KeptByReason)
-	equalSlices(t, []string{"docker volume rm " + anonOld, "docker volume rm " + anonLabel}, f.fake.starting("docker volume rm"))
-	if !strings.Contains(r.Encode(), `"keptByReason":{"IN_USE":1,"NAMED":1,"TOO_YOUNG":1}`) {
-		t.Fatal(r.Encode())
-	}
-}
-
-func TestOnAnOwnTargetTheVolumeCleanupRemovesNothingAndKeepsEveryVolumeOutOfScope(t *testing.T) {
-	f := newCleanupFixture()
-	f.scope = ScopeOwn
-	f.volumes()
-	body := f.cleanup.Volumes(ctx, false, time.Hour).Volumes
-	equal(t, ScopeOwn, body.Scope)
-	equal(t, 0, len(body.Removed))
-	equalMaps(t, map[string]int{"OUT_OF_SCOPE": 5}, body.KeptByReason)
-	equal(t, 0, len(f.fake.starting("docker volume rm")))
-	equal(t, 0, len(f.fake.starting("docker volume ls --filter")))
-}
-
-func TestAVolumeDryRunRemovesNothing(t *testing.T) {
-	f := newCleanupFixture()
-	f.volumes()
-	equal(t, 2, len(f.cleanup.Volumes(ctx, true, time.Hour).Volumes.Removed))
-	equal(t, 0, len(f.fake.starting("docker volume rm")))
-}
-
-func TestAnonymityIsTheHexNameOrDockersLabel(t *testing.T) {
-	equal(t, true, Anonymous(anonOld, ""))
-	equal(t, true, Anonymous("x", "a=b,com.docker.volume.anonymous="))
-	equal(t, false, Anonymous("x", "com.docker.volume.anonymous.not=1"))
-	equal(t, false, Anonymous(strings.Repeat("a", 63), ""))
-}
-
 // --- build cache -------------------------------------------------------------------------------
 
-func TestTheBuildCachePruneBoundsDockersCacheAndCleansTheRunnersBuilderByThePins(t *testing.T) {
-	f := newCleanupFixture()
-	f.scope = ScopeOwn
-	f.fake.answerWith("docker builder prune", 0, "ID\tRECLAIMABLE\nTotal:\t1.2GB\n", "Flag --keep-storage has been deprecated")
-	f.reclaims = 300_000_000
-	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false,"keepImages":["golang:1.27","qits/workspace:1"]}`)).Cache
-	equalSlices(t, []string{
-		"docker builder prune --all --force --keep-storage 10737418240",
-	}, f.fake.lines())
-	equalSlices(t, []string{"dryRun=false pins=[golang:1.27 qits/workspace:1]"}, f.cleaned)
-	equal(t, int64(1_200_000_000), body.Host.ReclaimedBytes)
-	equal(t, true, body.Host.Error == nil)
-	equal(t, hcBuilder, body.Builders[0].Container)
-	equal(t, int64(300_000_000), body.Builders[0].ReclaimedBytes)
-	equal(t, ScopeOwn, body.Scope)
-}
-
-func TestOnANodeTargetEveryBuildxBuilderIsPrunedToTheBuilderKeepStorage(t *testing.T) {
-	f := newCleanupFixture()
-	f.fake.answer("docker ps -a --filter name=buildx_buildkit_", "buildx_buildkit_boot0\n")
-	f.builder = ""
-	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false,"keepStorageBytes":2000000000,"builderKeepStorageBytes":1000000}`)).Cache
-	equalSlices(t, []string{
-		"docker builder prune --all --force --keep-storage 2000000000",
-		"docker ps -a --filter name=buildx_buildkit_ --format {{.Names}}",
-		"docker exec buildx_buildkit_boot0 buildctl prune --keep-storage 1",
-	}, f.fake.lines())
-	equal(t, "buildx_buildkit_boot0", body.Builders[0].Container)
-}
-
-func TestABuildCacheDryRunReadsEachCacheAndReclaimsNothing(t *testing.T) {
-	f := newCleanupFixture()
-	f.scope = ScopeOwn
-	f.fake.answer("docker buildx du", "Reclaimable:\t290MB\nTotal:\t1GB\n")
-	r := f.cleanup.BuildCacheRequest(ctx, nil)
-	body := r.Cache
-	equalSlices(t, []string{"docker buildx du"}, f.fake.lines())
-	equalSlices(t, []string{"dryRun=true pins=[]"}, f.cleaned)
-	equal(t, true, body.DryRun)
-	equal(t, int64(0), body.Host.ReclaimedBytes)
-	equal(t, "Reclaimable: 290MB; Total: 1GB", *body.Host.Detail)
-	if !strings.HasPrefix(r.Encode(), `{"scope":"OWN","targetId":"r1","dryRun":true,"host":{"reclaimedBytes":0,"detail":`) {
-		t.Fatal(r.Encode())
+// qits-5496: docker's cache and other builders stay, also for a caller of before that sends sizes.
+func TestTheBuildCacheCleanupCleansTheRunnersBuilderByThePinsAndNothingElse(t *testing.T) {
+	for _, scope := range []Scope{ScopeOwn, ScopeNode} {
+		f := newCleanupFixture()
+		f.scope = scope
+		f.reclaims = 300_000_000
+		r := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false,"keepStorageBytes":2000000000,"builderKeepStorageBytes":1000000,"keepImages":["golang:1.27","qits/workspace:1"]}`))
+		equal(t, 0, len(f.fake.lines()), "docker is not asked")
+		equalSlices(t, []string{"dryRun=false pins=[golang:1.27 qits/workspace:1]"}, f.cleaned)
+		equal(t, `{"scope":"`+string(scope)+`","targetId":"r1","dryRun":false,"host":{"reclaimedBytes":0,"detail":"`+hostCacheDetail+
+			`","error":null},"builders":[{"container":"`+hcBuilder+`","reclaimedBytes":300000000,"detail":"kept 3 layers","error":null}]}`, r.Encode())
 	}
 }
 
-func TestACacheDockerFailsIsItsOwnErrorAndTheOthersStillRun(t *testing.T) {
+func TestABuildCacheRequestWithoutABodyIsADryRun(t *testing.T) {
 	f := newCleanupFixture()
-	f.scope = ScopeOwn
-	f.fake.answerWith("docker builder prune", 1, "", "buildx: permission denied")
-	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
-	equal(t, "buildx: permission denied", *body.Host.Error)
-	equal(t, 1, len(body.Builders))
+	equal(t, true, f.cleanup.BuildCacheRequest(ctx, nil).Cache.DryRun)
+	equalSlices(t, []string{"dryRun=true pins=[]"}, f.cleaned)
+}
+
+func TestABuilderThatFailsIsItsRowsErrorAndOneThatIsDownHasNoRow(t *testing.T) {
+	f := newCleanupFixture()
 	f.fails = "buildctl du: no answer"
-	body = f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
+	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
 	equal(t, "buildctl du: no answer", *body.Builders[0].Error)
+	f.builder = ""
+	body = f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
+	equal(t, 0, len(body.Builders))
+	equal(t, 2, len(f.cleaned), "it gets the pins all the same")
 }
 
 // --- through the docker frame ------------------------------------------------------------------
@@ -657,8 +560,8 @@ const requestID = "6f1e2d3c-4b5a-4968-8776-655443322110"
 func TestTheDockerFrameAnswersTheReportAMalformedRequestRefusedAndADockerFailureFailed(t *testing.T) {
 	f := newCleanupFixture()
 	ops := NewDockerOperations(hcTarget, f.cleanup.Docker, f.cleanup, nil)
-	f.volumes()
-	okResult := ops.Answer(ctx, protocol.Docker{RequestID: requestID, Op: protocol.DockerGCVolumes})
+	f.node()
+	okResult := ops.Answer(ctx, protocol.Docker{RequestID: requestID, Op: protocol.DockerGCImages})
 	equal(t, protocol.StatusOK, okResult.Status)
 	var body map[string]any
 	if err := json.Unmarshal([]byte(okResult.Body), &body); err != nil {
@@ -681,12 +584,21 @@ func TestTheDockerFrameAnswersTheReportAMalformedRequestRefusedAndADockerFailure
 func TestADockerOperationsWithoutAScopeIsOwn(t *testing.T) {
 	f := newCleanupFixture()
 	ops := NewDockerOperations(hcTarget, f.cleanup.Docker, nil, nil)
-	f.volumes()
-	r := ops.Answer(ctx, protocol.Docker{RequestID: requestID, Op: protocol.DockerGCVolumes, GC: ptr(`{"dryRun":false}`)})
+	f.node()
+	r := ops.Answer(ctx, protocol.Docker{RequestID: requestID, Op: protocol.DockerGCImages})
 	if !strings.Contains(r.Body, `"scope":"OWN"`) {
 		t.Fatal(r.Body)
 	}
-	equal(t, 0, len(f.fake.starting("docker volume rm")))
+}
+
+// qits-5496: nobody deletes a volume here, whatever the request says.
+func TestTheVolumeCleanupIsRefusedAndDockerIsNotAsked(t *testing.T) {
+	f := newCleanupFixture()
+	ops := NewDockerOperations(hcTarget, f.cleanup.Docker, f.cleanup, nil)
+	for _, gc := range []*string{nil, ptr(`{"dryRun":false}`), ptr(`{"dryRun":true}`)} {
+		equal(t, protocol.StatusRefused, ops.Answer(ctx, protocol.Docker{RequestID: requestID, Op: protocol.DockerGCVolumes, GC: gc}).Status)
+	}
+	equal(t, 0, len(f.fake.lines()))
 }
 
 func TestTheScopeIsNodeOnlyWhenTheEstateSaysSo(t *testing.T) {
@@ -697,39 +609,10 @@ func TestTheScopeIsNodeOnlyWhenTheEstateSaysSo(t *testing.T) {
 	equal(t, ScopeOwn, ScopeOf(ptr("EVERYTHING")))
 }
 
-// --- the scheduled pass ------------------------------------------------------------------------
-
-func TestTheScheduledPassOnAnOwnTargetPrunesTheBuildCacheAloneAndNeverTouchesAnImage(t *testing.T) {
-	f := newCleanupFixture()
-	f.scope = ScopeOwn
-	f.volumes()
-	_ = HostCleanupPass{Cleanup: f.cleanup, Log: discard()}.Run(ctx)
-	equalSlices(t, []string{
-		"docker builder prune --all --force --keep-storage 10737418240",
-	}, f.fake.lines())
-	equalSlices(t, []string{"dryRun=false pins=[]"}, f.cleaned)
-}
-
-func TestTheScheduledPassOnANodeTargetAlsoRemovesOldAnonymousVolumesButNeverAnImage(t *testing.T) {
-	f := newCleanupFixture()
-	f.volumes()
-	f.node()
-	_ = HostCleanupPass{Cleanup: f.cleanup, Log: discard()}.Run(ctx)
-	if !strings.HasPrefix(f.fake.lines()[0], "docker builder prune --all --force --keep-storage") {
-		t.Fatal(f.fake.lines())
-	}
-	equalSlices(t, []string{"docker volume rm " + anonOld, "docker volume rm " + anonLabel}, f.fake.starting("docker volume rm"))
-	equal(t, 0, len(f.fake.starting("docker image")))
-	equal(t, 0, len(f.fake.starting("docker ps -a --no-trunc")))
-}
-
 func TestTheSummaryIsOneLineWithTheCounts(t *testing.T) {
 	f := newCleanupFixture()
-	f.volumes()
-	equal(t, `scope=NODE dryRun examined=5 removed=2 removedByReason={"ANONYMOUS_UNUSED":2} keptByReason={"IN_USE":1,"NAMED":1,"TOO_YOUNG":1} failed=0`,
-		f.cleanup.Volumes(ctx, true, time.Hour).Summary())
 	f.node()
 	equal(t, "scope=NODE examined=7 removed=2 bytesReclaimed=11000000 kept=5 failed=0 unreadable=0",
 		f.cleanup.Images(ctx, false, 2*time.Hour, pins, pinPrefix).Summary())
-	equal(t, "scope=NODE builders=1 reclaimedBytes=0 errors=0", f.cleanup.BuildCache(ctx, false, 1, 1).Summary())
+	equal(t, "scope=NODE builders=1 reclaimedBytes=0 errors=0", f.cleanup.BuildCache(ctx, false).Summary())
 }

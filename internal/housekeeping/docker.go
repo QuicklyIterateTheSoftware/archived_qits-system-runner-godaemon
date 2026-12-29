@@ -156,7 +156,7 @@ func (o *DockerOperations) Answer(ctx context.Context, request protocol.Docker) 
 	case protocol.DockerGCImages:
 		return o.cleanupAnswer(request, o.cleanup.ImagesRequest(ctx, request.GC))
 	case protocol.DockerGCVolumes:
-		return o.cleanupAnswer(request, o.cleanup.VolumesRequest(ctx, request.GC))
+		return refused(request.RequestID, "the runner no longer cleans up volumes (qits-5496)")
 	case protocol.DockerGCBuildCache:
 		return o.cleanupAnswer(request, o.cleanup.BuildCacheRequest(ctx, request.GC))
 	}
