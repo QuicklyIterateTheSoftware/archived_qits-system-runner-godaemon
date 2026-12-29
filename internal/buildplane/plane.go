@@ -525,8 +525,17 @@ func (p *Plane) run(ctx context.Context, argv []string, err error) runner.Docker
 
 // EnsureNetwork makes the build network when docker says it is absent; "" when
 // it is there, else why not. Ensure's first step, and the node mirror's (qits-3005).
+// It makes the shared network with it: the image builder that qits-release requests
+// from nodes-control is on that one, and can only be made once it is there
+// (qits-5760). A build makes it too (Connect), so without it nothing here fails.
 func (p *Plane) EnsureNetwork(ctx context.Context) string {
-	return p.ensureNetwork(ctx, p.names.Network)
+	why := p.ensureNetwork(ctx, p.names.Network)
+	if why == "" {
+		if no := p.ensureNetwork(ctx, p.names.Shared); no != "" {
+			p.log.Warn("system-runner has no shared build network yet: " + no)
+		}
+	}
+	return why
 }
 
 func (p *Plane) ensureNetwork(ctx context.Context, name string) string {
@@ -649,11 +658,16 @@ type shared struct {
 	capInPlace string
 }
 
+// nodesLabel is on every container that the agent of nodes-control made.
+const nodesLabel = "qits.nodes.id"
+
 // Users is the running containers on the builder's networks besides the builder;
 // known false when docker does not answer (the builder is then in use). On the
 // build network are those an older runner joined. Docker lists what is on either.
+// A container of nodes-control is no user: qits-release's own image builder is on the
+// shared network for good (qits-5760), and builds nothing in this one.
 func (p *Plane) Users(ctx context.Context) ([]string, bool) {
-	argv, err := p.docker.Argv.PsFormatFirst(false, "{{.Names}}", []string{"network=" + p.names.Shared, "network=" + p.names.Network})
+	argv, err := p.docker.Argv.PsFormatFirst(false, `{{.Names}}|{{.Label "`+nodesLabel+`"}}`, []string{"network=" + p.names.Shared, "network=" + p.names.Network})
 	listed := p.run(ctx, argv, err)
 	if !listed.OK() {
 		p.log.Warn(fmt.Sprintf("system-runner cannot list the containers on %s: %s", p.names.Shared, listed.Detail()))
@@ -661,7 +675,8 @@ func (p *Plane) Users(ctx context.Context) ([]string, bool) {
 	}
 	users := []string{}
 	for _, line := range strings.Split(listed.Stdout, "\n") {
-		if name := strings.TrimSpace(line); name != "" && name != p.names.Builder {
+		name, nodes, _ := strings.Cut(strings.TrimSpace(line), "|")
+		if name != "" && name != p.names.Builder && nodes == "" {
 			users = append(users, name)
 		}
 	}

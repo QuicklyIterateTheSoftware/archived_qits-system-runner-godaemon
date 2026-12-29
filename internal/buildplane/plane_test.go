@@ -424,11 +424,11 @@ func TestALeaseLeavesTheBuildNetworkToo(t *testing.T) {
 
 func TestTheUsersAreTheContainersOnEitherNetworkOfTheBuilder(t *testing.T) {
 	f := newFixture(t)
-	f.docker.Answer("ps", 0, builder+"\n"+lease1+"\n", "")
+	f.docker.Answer("ps", 0, builder+"|\n"+lease1+"|\nnodes-1|1\n", "")
 	if users, known := f.plane.Users(f.ctx); !known || !slices.Equal(users, []string{lease1}) {
 		t.Errorf("%v %v", users, known)
 	}
-	if !f.has("ps", "--format", "{{.Names}}", "--filter", "network="+shared, "--filter", "network="+network) {
+	if !f.has("ps", "--format", `{{.Names}}|{{.Label "qits.nodes.id"}}`, "--filter", "network="+shared, "--filter", "network="+network) {
 		t.Errorf("asked %v", f.docker.Calls())
 	}
 }
@@ -1236,5 +1236,19 @@ func TestAJsonStringIsUnquoted(t *testing.T) {
 	}
 	if _, ok := buildplane.Unquote(`"\u00"`); ok {
 		t.Error("a short escape unquoted")
+	}
+}
+
+// qits-release's own builder is on the shared network and is asked for before any build here (qits-5760).
+func TestTheSharedNetworkIsMadeWithTheBuildNetwork(t *testing.T) {
+	f := newFixture(t)
+	f.docker.Answer("network-inspect", 1, "", "Error response from daemon: network not found")
+	if why := f.plane.EnsureNetwork(f.ctx); why != "" {
+		t.Fatal(why)
+	}
+	for _, name := range []string{network, shared} {
+		if !f.has("network", "create", "--driver", "bridge", "--label", "qits.system.runner=r1", name) {
+			t.Errorf("%s was not made: %v", name, f.docker.Calls())
+		}
 	}
 }

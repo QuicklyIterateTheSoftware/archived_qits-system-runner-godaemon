@@ -458,6 +458,8 @@ func (n *node) ps(args []string) string {
 			out = append(out, c.id+"|"+c.status+"|"+c.labels[identity.WorkLabel()])
 		case format == "{{.Names}}":
 			out = append(out, c.name)
+		case format == `{{.Names}}|{{.Label "qits.nodes.id"}}`:
+			out = append(out, c.name+"|"+c.labels["qits.nodes.id"])
 		default:
 			out = append(out, c.id)
 		}
