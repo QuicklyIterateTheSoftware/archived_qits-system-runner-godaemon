@@ -130,6 +130,10 @@ image is unpacked once for the node (qits-5447).
   not move there: a connection it opens meanwhile would go silent when the build ends (qits-5521). Docker gives the route to
   the highest gateway priority, so the runner connects with `-1`. An Engine before 28 ignores that; of equal priorities it
   takes the network whose name sorts first. So `shared` must sort after `leases`, and a new network of a lease before it.
+- **A builder that is not the runner's** (qits-5760): on a node that is switched on for it, qits-release has a builder of its
+  own from nodes-control on the shared network, and the runner only joins the release containers to that network, by the
+  same frames. So the network is made with the build network, also before any build; and a container with the label
+  `qits.nodes.id` is no user of the runner's builder: it holds up neither its update nor its clean-up.
 - **The frames:** `BEGIN` is answered with the address, or with why there is none
   (`OK` without an address), or `REFUSED`: wait and ask again, as for a short disk or a node mirror that is about to go.
   Asked again for a build that has not ended, it answers the address again, also during such a wait. `END` says that the
