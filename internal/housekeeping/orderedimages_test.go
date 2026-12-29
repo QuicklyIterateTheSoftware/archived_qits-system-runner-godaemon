@@ -434,3 +434,28 @@ func TestAnImageDockerCannotReadIsAFailedRowAndTheRunCarriesOn(t *testing.T) {
 	equalSlices(t, []string{idBig, idMoved, idInUse, idUnpinned}, s.ids())
 	equal(t, idMoved, report.Failed[0].ID)
 }
+
+// qits-5496: the registry's clean-up keeps what the dry run names as in use, so
+// a list that docker's cap cut short is a failure, never a shorter answer.
+func TestAListThatWasCutOffFailsTheCleanupAndRemovesNothing(t *testing.T) {
+	for _, call := range []string{"docker ps -a --no-trunc", "docker ps -a -q", "docker inspect --type container",
+		"docker image ls", "docker image inspect"} {
+		for _, body := range []string{`{"dryRun":true,"digests":true}`, `{"dryRun":false}`} {
+			f, s := imagesFixture(Options{ProtectedImages: namesRelease})
+			f.area.HostCleanup(ctx, ptr(protocol.HostCleanupNode))
+			serve, cut := f.fake.hook, 0
+			f.fake.hook = func(argv []string) (docker.Separated, bool) {
+				r, ok := serve(argv)
+				if strings.HasPrefix(strings.Join(argv, " "), call) {
+					cut++
+					r.StdoutTruncated, ok = true, true
+				}
+				return r, ok
+			}
+			r := f.area.Docker(ctx, protocol.Docker{RequestID: "1", Op: protocol.DockerGCImages, GC: ptr(body)})
+			equal(t, true, cut > 0, call, body, "was not asked")
+			equal(t, protocol.StatusFailed, r.Status, call, body, r.Body)
+			equal(t, 5, len(s.ids()), call, body)
+		}
+	}
+}
