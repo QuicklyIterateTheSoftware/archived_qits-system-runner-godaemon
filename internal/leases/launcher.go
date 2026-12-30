@@ -1367,9 +1367,6 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			return l.unable(leaseID, "docker could not create the volume "+sessions+": "+names.Brief(made.Detail), true)
 		}
 	}
-	if policy.AgentVolumes() {
-		l.seedFirstRunKeys(ctx, leaseID, entry.Spec.Image, driver)
-	}
 	if project != "" {
 		if why := l.sessions.ensure(ctx, sessions, entry.Spec.Image, deadline); why != "" {
 			return l.unable(leaseID, why, true)
@@ -1515,24 +1512,6 @@ func (l *Launcher) discard(ctx context.Context, driver docker.ContainersDriver, 
 	gone := remove(ctx, driver, name, deadline)
 	if !gone.OK && !names.Absent(gone.Detail) {
 		l.log.Warn(fmt.Sprintf("system-runner could not remove %s after a failed start: %s", name, gone.Detail))
-	}
-}
-
-// seedFirstRunKeys writes claude's first-run keys on the credential volume an
-// agent lease is about to mount (qits-2088), in the probe image when it is on
-// the node, else in the lease's own. A merge that fails never fails the lease.
-func (l *Launcher) seedFirstRunKeys(ctx context.Context, leaseID, leaseImage string, driver docker.ContainersDriver) {
-	if l.deps.FirstRun == nil {
-		return
-	}
-	image := leaseImage
-	if probe := l.probeImage(); strings.TrimSpace(probe) != "" && l.present(ctx, probe) {
-		image = probe
-	}
-	keys := l.deps.FirstRun.EnsureFirstRun(ctx, driver, image)
-	if !keys.OK() {
-		l.log.Warn(fmt.Sprintf("system-runner could not write claude's first-run keys before lease %s (exit %d): %s",
-			leaseID, keys.ExitCode, names.Brief(keys.Detail())))
 	}
 }
 

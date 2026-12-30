@@ -46,18 +46,11 @@ var ProjectID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 const ProjectIDPattern = "[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 
 const (
-	Lease            = "lease"
-	Work             = "work"
-	GitSuffix        = "-git"
-	Sessions         = "sessions"
-	SessionFiles     = "session-files"
-	LoginProbe       = "login-probe"
-	FirstRun         = "first-run"
-	SignInPrefix     = "sign-in-"
-	ClaudeCredential = "claude-credential"
-	ClaudeSignInHome = "claude-sign-in-home"
-	AgyCredential    = "agy-credential"
-	AgySignInHome    = "agy-sign-in-home"
+	Lease        = "lease"
+	Work         = "work"
+	GitSuffix    = "-git"
+	Sessions     = "sessions"
+	SessionFiles = "session-files"
 )
 
 // Label key suffixes of a lease container (LeaseContainers).
@@ -220,33 +213,6 @@ func (n Names) IsSessionFiles(container string) bool {
 
 // Node is qits-system-runner-<purpose>-<id8>.
 func (n Names) Node(purpose string) string { return identity.MustNodeName(n.targetID, purpose) }
-
-// LoginProbe is qits-system-runner-login-probe-<id8>.
-func (n Names) LoginProbe() string { return n.Node(LoginProbe) }
-
-// FirstRun is qits-system-runner-first-run-<id8>.
-func (n Names) FirstRun() string { return n.Node(FirstRun) }
-
-// ClaudeCredential is qits-system-runner-claude-credential-<id8>.
-func (n Names) ClaudeCredential() string { return n.Node(ClaudeCredential) }
-
-// ClaudeSignInHome is qits-system-runner-claude-sign-in-home-<id8>.
-func (n Names) ClaudeSignInHome() string { return n.Node(ClaudeSignInHome) }
-
-// AgyCredential is qits-system-runner-agy-credential-<id8>.
-func (n Names) AgyCredential() string { return n.Node(AgyCredential) }
-
-// AgySignInHome is qits-system-runner-agy-sign-in-home-<id8>.
-func (n Names) AgySignInHome() string { return n.Node(AgySignInHome) }
-
-// SignIn is qits-system-runner-sign-in-<harness>-<id8>.
-func (n Names) SignIn(harness string) (string, error) {
-	h, err := Require("harness", harness)
-	if err != nil {
-		return "", err
-	}
-	return identity.NodeName(n.targetID, SignInPrefix+h)
-}
 
 func (n Names) between(name, purpose string) (string, bool) {
 	prefix := identity.NamePrefix + "-" + purpose + "-"

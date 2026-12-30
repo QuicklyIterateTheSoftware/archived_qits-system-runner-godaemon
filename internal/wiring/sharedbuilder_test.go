@@ -35,8 +35,7 @@ func TestTheRunnerGivesABuildTheSharedBuilder(t *testing.T) {
 	registry := selfupdate.NewRegistryLogin(env.Docker, selfupdate.StateClient(t.TempDir()), env.Logger("registry"))
 	nm := newNodeMirror(env, bp, registry)
 	f := newFacts(env, newOtlp(env), bp)
-	si := newSignIns(env, registry)
-	l := newLeases(env, ed, f, registry, si, bp, nm)
+	l := newLeases(env, ed, f, registry, bp, nm)
 	defer l.Close()
 	defer nm.Stop()
 	w, image := "rel-me", "svc||Dockerfile|"

@@ -22,7 +22,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/signin"
 )
 
 // fakeSession records what the dispatcher sends and holds.
@@ -180,7 +179,7 @@ func newDispatcherAreas(t *testing.T, mk func(runner.Env) leases.Leases, tweak f
 		Docker: fakeDocker(), Log: logging.Discard(), Session: s, Version: "dev"}
 	a := Areas{
 		Leases: mk(env), Housekeeping: housekeeping.NewStub(env), BuildPlane: buildplane.NewStub(env),
-		NodeMirror: nodemirror.NewStub(env), Edge: edge.NewStub(env), SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
+		NodeMirror: nodemirror.NewStub(env), Edge: edge.NewStub(env), Facts: facts.NewStub(env),
 	}
 	if tweak != nil {
 		tweak(&a)
@@ -278,9 +277,8 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 1}, s)
 	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
 	d.OnFrame(ctx, protocol.Docker{RequestID: "7a2d1c9f-3b5e-4e7c-8d2f-1b2c3d4e5f60", Op: protocol.DockerListContainers}, s)
-	d.OnFrame(ctx, protocol.SignIn{SignInID: "s1", Harness: "claude"}, s)
 	d.OnFrame(ctx, protocol.HealthCheck{RequestID: protocol.Ptr("h1")}, s)
-	var dock, sign, healthy, failedLease bool
+	var dock, healthy, failedLease bool
 	waitFor(t, "every frame answered", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -288,10 +286,8 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 			switch m := f.(type) {
 			case protocol.DockerResult:
 				dock = m.Status == protocol.StatusFailed
-			case protocol.SignInProgress:
-				sign = m.State == protocol.SignInFailed
 			case protocol.HealthChecked:
-				healthy = len(m.Checks) == 8
+				healthy = len(m.Checks) == 7
 			case protocol.Inventory:
 				for _, r := range m.Leases {
 					if r.State == protocol.LeaseFailed && r.Detail != nil {
@@ -300,7 +296,7 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 				}
 			}
 		}
-		return dock && sign && healthy && failedLease
+		return dock && healthy && failedLease
 	})
 	for _, f := range s.sent {
 		if _, err := protocol.Encode(f); err != nil {
@@ -311,7 +307,7 @@ func TestTheStubsReportNotPortedCleanly(t *testing.T) {
 
 func TestTheHealthChecksAreTheJavasInTheJavasOrder(t *testing.T) {
 	d, _ := newDispatcher(t, &slowLeases{})
-	want := []string{"docker", "nodeInventory", "login", "session", "buildkit", "network", "resolvers", "nodeMirror"}
+	want := []string{"docker", "nodeInventory", "session", "buildkit", "network", "resolvers", "nodeMirror"}
 	if !slices.Equal(d.HealthCheckNames(), want) {
 		t.Fatal(d.HealthCheckNames())
 	}
@@ -388,7 +384,7 @@ func TestEveryDomainGoldenFrameIsDispatchedWithoutPanic(t *testing.T) {
 		d.OnFrame(ctx, f, s)
 	}
 	caps := d.Capabilities(ctx, session.HostFacts{Docker: true, Arch: "amd64", OS: "linux"})
-	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn || caps.SharedBuilder {
+	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || caps.RenewsSignIn || caps.SharedBuilder {
 		t.Fatalf("%+v", caps)
 	}
 }
@@ -549,7 +545,7 @@ func TestADecommissionTakesTheNodeOffThePrivateNetworkLast(t *testing.T) {
 		Docker: fakeDocker(), Log: logging.Discard(), Session: s, Version: "dev"}
 	d := New(context.Background(), env, Areas{
 		Leases: l, Housekeeping: housekeeping.NewStub(env), BuildPlane: buildplane.NewStub(env),
-		NodeMirror: nodemirror.NewStub(env), Edge: &leavingEdge{l: l}, SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
+		NodeMirror: nodemirror.NewStub(env), Edge: &leavingEdge{l: l}, Facts: facts.NewStub(env),
 	}, Timing{})
 	d.OnDecommission(context.Background(), s)
 	if !slices.Equal(l.calls, []string{"leases stopped", "left the network"}) {

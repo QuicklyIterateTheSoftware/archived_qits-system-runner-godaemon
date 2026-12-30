@@ -28,12 +28,6 @@ func TestNamesAreDerivedAndReadBack(t *testing.T) {
 	if k, ok := n.WorkKeyOf(w); !ok || k != "rel-qsysd-rr-1" {
 		t.Fatal(k)
 	}
-	if n.LoginProbe() != "qits-system-runner-login-probe-r1234567" {
-		t.Fatal(n.LoginProbe())
-	}
-	if s, _ := n.SignIn("claude"); s != "qits-system-runner-sign-in-claude-r1234567" {
-		t.Fatal(s)
-	}
 }
 
 func TestWorkAliasAndBrief(t *testing.T) {

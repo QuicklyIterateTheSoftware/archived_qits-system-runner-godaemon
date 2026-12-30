@@ -4,7 +4,6 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.16
-	qits.wohlben.eu/qits-egress-golden-masters v0.20261230.163617
 	qits.wohlben.eu/qits-idp-golden-masters v0.20261228.175516
 	qits.wohlben.eu/qits-integrations-golib v0.20261230.183332
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261230.114627

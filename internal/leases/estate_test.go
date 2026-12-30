@@ -4,17 +4,14 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
 // EstateReconcileTest's other lease cases: adoption, release steps and the
@@ -307,51 +304,12 @@ func TestALeaseNetworkDockerCannotSayAboutKeepsTheLeaseWaitingWithDockersWords(t
 	}
 }
 
-type firstRun struct {
-	mu     sync.Mutex
-	images []string
-	fail   bool
-}
-
-func (f *firstRun) EnsureFirstRun(_ context.Context, _ docker.ContainersDriver, image string) runner.DockerResult {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.images = append(f.images, image)
-	if f.fail {
-		return runner.DockerResult{ExitCode: 1, Stderr: "qits-first-run: the first-run keys are still missing"}
-	}
-	return runner.DockerResult{}
-}
-
-func TestAWorkspaceAndADeskLeaseHaveTheFirstRunKeysMadeSureOfBeforeTheyRunInTheProbeImage(t *testing.T) {
-	keys := &firstRun{}
-	fx := newFixture(t, withDeps(func(d *Deps) { d.FirstRun = keys }))
-	fx.node.image(wsImage)
-	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages, ProbeImage: str(wsImage)})
-	fx.converge(workspace(l1, h1))
-	fx.converge(workspace(l2, h1))
-	eq(t, []string{wsImage, wsImage}, keys.images)
-}
-
-func TestAFirstRunMergeThatFailsNeverFailsTheLease(t *testing.T) {
-	keys := &firstRun{fail: true}
-	fx := newFixture(t, withDeps(func(d *Deps) { d.FirstRun = keys }))
-	fx.node.image(wsImage)
-	if o := fx.converge(workspace(l1, h1)); !o.Running || !strings.Contains(fx.logs.String(), "could not write claude's first-run keys") {
-		t.Fatalf("%+v", o)
-	}
-}
-
-func TestAnImageBuildLeaseNeverRunsTheFirstRunKeysAndJoinsTheBuildPlane(t *testing.T) {
-	keys := &firstRun{}
+func TestAnImageBuildLeaseJoinsTheBuildPlane(t *testing.T) {
 	p := &plane{present: true}
-	fx := newFixture(t, withDeps(func(d *Deps) { d.FirstRun = keys }), withPlane(p))
+	fx := newFixture(t, withPlane(p))
 	fx.node.image(releaseImage)
 	if o := fx.converge(imageBuild(l1, h1)); !o.Running {
 		t.Fatalf("%+v %s", o, detail(o))
-	}
-	if len(keys.images) != 0 {
-		t.Fatal(keys.images)
 	}
 	eq(t, []string{lease(l1)}, p.connected)
 	run := strings.Join(fx.runsOf(lease(l1))[0], " ")

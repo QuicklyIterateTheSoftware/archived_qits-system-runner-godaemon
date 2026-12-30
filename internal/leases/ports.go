@@ -82,16 +82,9 @@ type Mirror interface {
 	ImageBefore() string
 }
 
-// FirstRun writes claude's first-run keys on the credential volume before an
-// agent lease mounts it (signin: ClaudeFirstRun.ensure, qits-2088). Missing:
-// nothing is written; the login probe's own run does it.
-type FirstRun interface {
-	EnsureFirstRun(ctx context.Context, driver docker.ContainersDriver, image string) runner.DockerResult
-}
-
-// Registry pulls a lease's image under the session's registry login (signin:
-// RegistryLogin). "" on success, else docker's words. Missing: a plain docker
-// pull under the pull deadline.
+// Registry pulls a lease's image under the session's registry login. "" on
+// success, else docker's words. Missing: a plain docker pull under the pull
+// deadline.
 type Registry interface {
 	PullImage(ctx context.Context, image string) string
 }
@@ -103,7 +96,6 @@ type Deps struct {
 	BuildPlane BuildPlane
 	Networking Networking
 	Mirror     Mirror
-	FirstRun   FirstRun
 	Registry   Registry
 	// OwnImage is the image this runner's container runs, "" while it cannot
 	// be told. Missing: read once docker answers, from this process's container.
@@ -142,9 +134,6 @@ func DepsOf(areas ...any) Deps {
 		}
 		if v, ok := a.(Mirror); ok && d.Mirror == nil {
 			d.Mirror = v
-		}
-		if v, ok := a.(FirstRun); ok && d.FirstRun == nil {
-			d.FirstRun = v
 		}
 		if v, ok := a.(Registry); ok && d.Registry == nil {
 			d.Registry = v

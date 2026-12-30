@@ -27,7 +27,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/selfupdate"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/signin"
 )
 
 // --- one constructor per area: the seams -------------------------------------------------------
@@ -99,10 +98,6 @@ func useReaders(nm nodemirror.NodeMirror, l leases.Leases) {
 }
 
 func newEdge(env runner.Env) edge.Edge { return edge.New(env, edge.Options{}) }
-
-func newSignIns(env runner.Env, registry signin.Registry) signin.SignIns {
-	return signin.New(env, signin.Options{Registry: registry})
-}
 
 func newFacts(env runner.Env, shipper otlp.Shipper, bp buildplane.BuildPlane) facts.Facts {
 	o := facts.Options{}
@@ -212,10 +207,9 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	bp := newBuildPlane(env, e)
 	nm := newNodeMirror(env, bp, registry)
 	f := newFacts(env, shipper, bp)
-	si := newSignIns(env, registry)
 	// leases.DepsOf picks each port off the area that serves it: resolvers and networking from edge,
-	// KVM from facts, the registry pull, FirstRun from the sign-ins, the build plane and the mirror.
-	l := newLeases(env, e, f, registry, si, bp, nm)
+	// KVM from facts, the registry pull, the build plane and the mirror.
+	l := newLeases(env, e, f, registry, bp, nm)
 	useReaders(nm, l)
 	areas := dispatch.Areas{
 		Leases:       l,
@@ -223,7 +217,6 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 		BuildPlane:   bp,
 		NodeMirror:   nm,
 		Edge:         e,
-		SignIns:      si,
 		Facts:        f,
 	}
 	timing := dispatch.DefaultTiming()
@@ -313,7 +306,6 @@ var (
 	_ leases.Resolvers    = (*edge.Area)(nil)
 	_ leases.Networking   = (*edge.Area)(nil)
 	_ leases.Registry     = (*selfupdate.RegistryLogin)(nil)
-	_ leases.FirstRun     = (*signin.Area)(nil)
 	_ leases.KVMDevices   = (*facts.Area)(nil)
 	_ facts.NodeRecorder  = (*otlp.Area)(nil)
 	_ leases.BuildPlane   = (*buildplane.Area)(nil)
@@ -321,5 +313,4 @@ var (
 	_ nodemirror.Registry = (*selfupdate.RegistryLogin)(nil)
 	_ nodemirror.Plane    = (*buildplane.Area)(nil)
 	_ nodemirror.Readers  = (*leases.Domain)(nil)
-	_ signin.Registry     = (*selfupdate.RegistryLogin)(nil)
 )

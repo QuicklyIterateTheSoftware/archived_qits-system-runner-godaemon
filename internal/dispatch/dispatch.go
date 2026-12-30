@@ -20,7 +20,6 @@
 //	report            the inventory, coalesced
 //	usage             the usage frame
 //	health            healthCheck answers, in order
-//	signin            signIn, signInCode, signInCancel, in order
 //	docker/<request>  one docker frame each: concurrent
 //
 // So a slow docker call for lease A (a 47 s volume create inside Converge)
@@ -53,7 +52,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/signin"
 )
 
 // Timing is the domain's clocks. Java: SystemRunnerDomain.Timing.
@@ -74,7 +72,6 @@ type Areas struct {
 	BuildPlane   buildplane.BuildPlane
 	NodeMirror   nodemirror.NodeMirror
 	Edge         edge.Edge
-	SignIns      signin.SignIns
 	Facts        facts.Facts
 }
 
@@ -90,7 +87,6 @@ const (
 	laneReport      = "report"
 	laneUsage       = "usage"
 	laneHealth      = "health"
-	laneSignIn      = "signin"
 )
 
 // finishes reports whether a lane's running job is let finish when the
@@ -186,7 +182,6 @@ func (d *Dispatcher) RegisterHealthChecks() error {
 	var checks []runner.HealthCheck
 	checks = append(checks, health.Docker(d.env.Docker),
 		health.NodeInventory(d.env.Docker, d.env.Settings.RunnerID, d.env.Version))
-	checks = append(checks, d.a.SignIns.Checks()...)
 	checks = append(checks, health.Session(d.sessionFacts))
 	checks = append(checks, d.a.BuildPlane.Checks()...)
 	checks = append(checks, d.a.Edge.Checks()...)
@@ -242,8 +237,6 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 		Docker:    host.Docker, Arch: protocol.Ptr(host.Arch), OS: protocol.Ptr(host.OS),
 		Slots: d.env.Settings.Slots, EngineID: d.engineID, Hostname: d.engineHost,
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
-		// A signIn with renew signs in although claude is logged in (qits-4997).
-		RenewsSignIn: true,
 		// It answers image-build frames with a builder of its own (qits-5338).
 		SharedBuilder: d.a.Leases.SharesBuilder(),
 		// qits-4739: only an engine too old says no. One whose version is not
@@ -337,8 +330,6 @@ func (d *Dispatcher) OnAck(ctx context.Context, ack protocol.Ack, s runner.Sessi
 	})
 	d.lanes.Coalesce(laneMirror, "converge", func(ctx context.Context) { d.a.NodeMirror.Converge(ctx, ack) })
 	d.lanes.Coalesce(laneBuildPlane, "ack", func(ctx context.Context) { d.a.BuildPlane.OnAck(ctx, ack) })
-	d.a.SignIns.OnAck(ctx, ack)
-	d.a.SignIns.ScheduleProbe(0)
 	d.a.Edge.Start(ctx)
 	d.Report(true)
 	d.startTicks()
@@ -378,18 +369,10 @@ func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Ses
 			unread = map[runner.LeaseID]string{}
 		}
 		d.onEstate(m.Estate, unread)
-	case protocol.ProbeLogin:
-		d.a.SignIns.ScheduleProbe(0)
 	case protocol.HealthCheck:
 		d.lanes.Submit(laneHealth, func(ctx context.Context) {
 			_ = d.session().Send(ctx, health.Answer(m.RequestID, d.health.Run(ctx)))
 		})
-	case protocol.SignIn:
-		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.SignIn(ctx, m) })
-	case protocol.SignInCode:
-		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Code(ctx, m) })
-	case protocol.SignInCancel:
-		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Cancel(ctx, m) })
 	case protocol.Docker:
 		d.onDocker(ctx, m, s)
 	case protocol.SharedImageBuild:
@@ -514,7 +497,6 @@ func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
 	d.mu.Lock()
 	d.live = false
 	d.mu.Unlock()
-	d.a.SignIns.StopAll(refusedDecommissioning)
 	d.stop()
 	d.a.Leases.StopAll(ctx)
 }
@@ -540,7 +522,6 @@ func (d *Dispatcher) Close(ctx context.Context) {
 	d.lanes.Close()
 	d.lanes.Wait(ctx)
 	d.a.Leases.Close()
-	d.a.SignIns.Stop()
 	d.a.BuildPlane.Stop()
 	d.a.NodeMirror.Stop()
 	d.a.Edge.Stop()
@@ -558,7 +539,6 @@ func (d *Dispatcher) stop() {
 func (d *Dispatcher) Teardown() []runner.TeardownItem {
 	var out, volumes []runner.TeardownItem
 	out = append(out, d.a.BuildPlane.Teardown()...)
-	out = append(out, d.a.SignIns.Teardown()...)
 	for _, item := range d.a.NodeMirror.Teardown() {
 		if item.Kind == runner.TeardownVolume {
 			volumes = append(volumes, item)

@@ -24,19 +24,16 @@ import (
 	"testing"
 	"time"
 
-	egressgoldenmasters "qits.wohlben.eu/qits-egress-golden-masters"
 	idpgoldenmasters "qits.wohlben.eu/qits-idp-golden-masters"
 	"qits.wohlben.eu/qits-integrations-golib/contracts"
 	observabilitygoldenmasters "qits.wohlben.eu/qits-observability-golden-masters"
 	systemgoldenmasters "qits.wohlben.eu/qits-system-golden-masters"
-	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/exits"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/otlp"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/signin"
 )
 
 const consumerName = "qits-system-runner-godaemon"
@@ -66,7 +63,7 @@ func TestMain(m *testing.M) {
 
 func ownPacts(t *testing.T) []contracts.ConsumerPact {
 	t.Helper()
-	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), egressPact(t), nodesControlPact(t)}
+	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), nodesControlPact(t)}
 }
 
 func TestOwnPacts(t *testing.T) {
@@ -170,50 +167,6 @@ func observabilityPact(t *testing.T) contracts.ConsumerPact {
 			return w.err()
 		},
 	})
-}
-
-// --- qits-egress: the claude login --------------------------------------------------------------
-
-func egressPact(t *testing.T) contracts.ConsumerPact {
-	gm := contracts.MustReadGoldenMasters(t, egressgoldenmasters.FS, "qits-egress-service")
-	probe := contracts.OnSchedule("claude login probe")
-	const held, notHeld = "a claude credential is held", "no claude credential is held"
-	header := map[string]string{"Authorization": "{authorization}"}
-	put := func(trigger contracts.Trigger, state, mode string, want int) contracts.GoldenRow {
-		return contracts.GoldenRow{
-			Trigger: trigger, State: state, OperationID: "putClaudeCredential",
-			Client: "internal/signin.httpDoor.Put", RequestHeaders: header, Query: map[string]string{"mode": mode},
-			Call: func(ctx context.Context, base string, op contracts.Operation) error {
-				login := signin.ParseCredential(`{"claudeAiOauth":`+string(op.Body)+`}`, nil)
-				answer, err := signin.HTTPDoor(base+"/egress", bearerFor(op)).Put(ctx, mode, signin.Body(login))
-				if err == nil && answer.Status != want {
-					err = fmt.Errorf("want %d, got %d", want, answer.Status)
-				}
-				return err
-			},
-		}
-	}
-	get := func(state string, want protocol.LoginPresence) contracts.GoldenRow {
-		return contracts.GoldenRow{
-			Trigger: probe, State: state, OperationID: "getClaudeCredential",
-			Client: "internal/signin.httpDoor.Get", RequestHeaders: header, Consumes: []string{"held", "lastRefreshError"},
-			Call: func(ctx context.Context, base string, op contracts.Operation) error {
-				answer, err := signin.HTTPDoor(base+"/egress", bearerFor(op)).Get(ctx)
-				if got := signin.Presence(answer, nil); err == nil && got != want {
-					err = fmt.Errorf("want %s, got %s", want, got)
-				}
-				return err
-			},
-		}
-	}
-	return gm.Pact(t, consumerName, nil,
-		put(probe, held, signin.ModeAdopt, 409),
-		put(probe, notHeld, signin.ModeAdopt, 204),
-		// The provider records no mode=replace; with none held its answer is adopt's.
-		put(contracts.OnEvent("a claude sign-in"), notHeld, signin.ModeReplace, 204),
-		get(held, protocol.LoginPresent),
-		get(notHeld, protocol.LoginAbsent),
-	)
 }
 
 // --- helpers ------------------------------------------------------------------------------------
