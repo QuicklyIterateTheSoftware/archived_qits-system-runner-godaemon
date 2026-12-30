@@ -28,7 +28,6 @@ contracts:
   # so there is nothing this repository would serve on its behalf.
   pacts:
     nodes-control-goservice: { packages: [maven] }
-    qits-egress-service: { packages: [maven] }
     qits-idp-service: { packages: [maven] }
     qits-observability-goservice: { packages: [maven] }
     qits-system-goservice: { packages: [maven] }
