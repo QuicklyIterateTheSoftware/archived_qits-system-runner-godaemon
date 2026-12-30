@@ -6,10 +6,10 @@ require (
 	github.com/coder/websocket v1.8.16
 	qits.wohlben.eu/qits-egress-golden-masters v0.20261228.235819
 	qits.wohlben.eu/qits-idp-golden-masters v0.20261228.175516
-	qits.wohlben.eu/qits-integrations-golib v0.20261230.93454
+	qits.wohlben.eu/qits-integrations-golib v0.20261230.110851
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261230.93238
 	qits.wohlben.eu/qits-system-golden-masters v0.20261229.233724
-	qits.wohlben.eu/qits-system-golib v0.20261230.95607
+	qits.wohlben.eu/qits-system-golib v0.20261230.111938
 )
 
 require (
