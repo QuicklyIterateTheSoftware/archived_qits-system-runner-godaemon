@@ -9,7 +9,7 @@ require (
 	qits.wohlben.eu/qits-integrations-golib v0.20261230.183332
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261230.114627
 	qits.wohlben.eu/qits-system-golden-masters v0.20261229.233724
-	qits.wohlben.eu/qits-system-golib v0.20261230.180900
+	qits.wohlben.eu/qits-system-golib v0.20261230.190520
 )
 
 require (

@@ -62,5 +62,5 @@ qits.wohlben.eu/qits-observability-golden-masters v0.20261230.114627 h1:ICCRLdqY
 qits.wohlben.eu/qits-observability-golden-masters v0.20261230.114627/go.mod h1:JoJ9jN8HrWY62wXXdi5aqKNs76J8MswrHYJFu7oh/Qo=
 qits.wohlben.eu/qits-system-golden-masters v0.20261229.233724 h1:gLd+c5Px6xuC6H7NiSM46heXlItYuNU8mRkJ03cWOJo=
 qits.wohlben.eu/qits-system-golden-masters v0.20261229.233724/go.mod h1:OwHtCpguTY0POF1QxZp+uCFvVXN5nEK4BBrxcI0YY20=
-qits.wohlben.eu/qits-system-golib v0.20261230.180900 h1:WWOZerj/HEs+a4PAybTSFlgoZQcOe/ctsKagXHgiEzY=
-qits.wohlben.eu/qits-system-golib v0.20261230.180900/go.mod h1:n9pxlC6q7Yf9+rzbMKpJ+PyiXVmKuH4G39NCQpsps/E=
+qits.wohlben.eu/qits-system-golib v0.20261230.190520 h1:SDWS6+5SzpSwA7hArrmXphVC8P0awf5ccVb/AWhYkXs=
+qits.wohlben.eu/qits-system-golib v0.20261230.190520/go.mod h1:1v2HFQyS8KxfIrvbsg8Zt6mHDiRTnG2UY6Flpw/wLLs=
