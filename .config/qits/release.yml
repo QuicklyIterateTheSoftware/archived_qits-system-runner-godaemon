@@ -30,6 +30,5 @@ contracts:
     nodes-control-goservice: { packages: [maven] }
     qits-egress-service: { packages: [maven] }
     qits-idp-service: { packages: [maven] }
-    qits-network-access-service: { packages: [maven] }
     qits-observability-goservice: { packages: [maven] }
     qits-system-goservice: { packages: [maven] }

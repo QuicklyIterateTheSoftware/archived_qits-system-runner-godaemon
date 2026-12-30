@@ -84,7 +84,7 @@ func TestTheNodeIsAskedOncePerMinuteAndTheAnswerKeptInBetween(t *testing.T) {
 func TestQitsDnsWinsAndTheTunnelIsThenNotAsked(t *testing.T) {
 	f := newResolversFixture()
 	f.platform = Lookup{VIP: "10.231.0.110", Upstreams: []string{"185.12.64.1"}, Overlay: true}
-	f.tunnel = []string{TunnelDNSAddress}
+	f.tunnel = []string{NodesDNSAddress}
 
 	eq(t, []string{"10.231.0.110", "185.12.64.1"}, f.resolvers.Choice(bg))
 	eq(t, 0, f.tunnelAsked)
@@ -94,7 +94,7 @@ func TestTheOverlayWithoutQitsDnsIsNoChoiceAndNeverTheTunnel(t *testing.T) {
 	// No lease is created there, so none may be reported stale against the tunnel either.
 	f := newResolversFixture()
 	f.platform = miss("no swarm service labelled for qits-dns")
-	f.tunnel = []string{TunnelDNSAddress}
+	f.tunnel = []string{NodesDNSAddress}
 
 	eq(t, 0, len(f.resolvers.Choice(bg)))
 	eq(t, 0, f.tunnelAsked)

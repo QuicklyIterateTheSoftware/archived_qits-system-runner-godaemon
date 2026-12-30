@@ -3,28 +3,20 @@ package edge
 import (
 	"context"
 	"encoding/json"
-	"strconv"
 	"strings"
-	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
-// What an admin may ask of the machine itself (nodes-15): two fixed modes of the helpers, of which one takes minutes and
-// nothing else. Who asked and why is in the target's audit at qits-system, which asks for the runner.
-
-// modeRefused is the exit of a pause that is refused. 10 is that there is nothing of the kind on the machine, anything else a failure.
-const modeRefused = 14
-
-// pauseWithin is how long after its request a pause may begin. qits-system waits longer for the answer, so that nothing goes after
-// it has told the caller that no answer came.
-const pauseWithin = time.Minute
+// What an admin may ask of the machine itself (nodes-15): fixed modes of the helper.
+// Who asked and why is in the target's audit at qits-system, which asks for the runner.
 
 const busy = "the machine is being changed right now, for example by an update; try again"
 
-// NodeMode answers a TUNNEL_PAUSE or USE_OFF. The body of an OK is {"backAt": …} or {"said": …}.
+// NodeMode answers USE_OFF (and refuses TUNNEL_PAUSE, as qits-node-tunnel is no longer managed).
+// The body of an OK is {"said": …}.
 func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerResult {
 	answer := func(status protocol.DockerStatus, body any, why string) protocol.DockerResult {
 		result := protocol.DockerResult{RequestID: r.RequestID, Status: status}
@@ -41,32 +33,7 @@ func (a *Area) NodeMode(ctx context.Context, r protocol.Docker) protocol.DockerR
 	ctx = context.WithoutCancel(ctx)
 	switch r.Op {
 	case protocol.DockerTunnelPause:
-		if r.Minutes == nil || *r.Minutes < 1 || *r.Minutes > protocol.MaxPauseMinutes {
-			return answer(protocol.StatusRefused, nil, "a pause is 1 to "+strconv.Itoa(protocol.MaxPauseMinutes)+" minutes")
-		}
-		asked := a.env.Clock()
-		latest := asked.Add(pauseWithin)
-		ran, turn := a.turn.now(func() runner.DockerResult {
-			ran := a.host.PauseTunnel(ctx, *r.Minutes, latest)
-			// nodes-agent stays as it is until the tunnel is back: also when nobody knows whether it goes.
-			if ran.OK() || ran.TimedOut {
-				a.turn.last = latest.Add(time.Duration(*r.Minutes) * time.Minute)
-			}
-			return ran
-		})
-		if !turn {
-			return answer(protocol.StatusRefused, nil, busy)
-		}
-		if !ran.OK() {
-			return answer(modeStatus(ran, modeRefused), nil, modeWhy(ran, "qits-node-tunnel is not installed on this machine"))
-		}
-		end, err := strconv.ParseInt(lastLine(ran.Stdout), 10, 64)
-		if err != nil {
-			return answer(protocol.StatusFailed, nil, "the helper did not say when the pause ends")
-		}
-		backAt := time.Unix(end, 0).UTC().Format(time.RFC3339)
-		a.log.Info("system-runner pauses qits-node-tunnel for "+strconv.Itoa(*r.Minutes)+" minutes, as an admin asked", "request", r.RequestID, "backAt", backAt)
-		return answer(protocol.StatusOK, map[string]string{"backAt": backAt}, "")
+		return answer(protocol.StatusRefused, nil, "qits-node-tunnel is no longer managed by this runner")
 	case protocol.DockerUseOff:
 		// The emergency way, so it does not need the turn: an update is watched for minutes. While the helper itself installs, restores or
 		// mends, Docker refuses a second one of its name. To the watch, the agent's new start is one by hand (restartedSince).

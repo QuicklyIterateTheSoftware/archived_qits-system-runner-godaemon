@@ -14,7 +14,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -25,18 +24,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pact-foundation/pact-go/v2/consumer"
-	"github.com/pact-foundation/pact-go/v2/matchers"
-
 	egressgoldenmasters "qits.wohlben.eu/qits-egress-golden-masters"
 	idpgoldenmasters "qits.wohlben.eu/qits-idp-golden-masters"
 	"qits.wohlben.eu/qits-integrations-golib/contracts"
-	networkaccessgoldenmasters "qits.wohlben.eu/qits-network-access-golden-masters"
 	observabilitygoldenmasters "qits.wohlben.eu/qits-observability-golden-masters"
 	systemgoldenmasters "qits.wohlben.eu/qits-system-golden-masters"
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/edge"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/exits"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/otlp"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
@@ -72,7 +66,7 @@ func TestMain(m *testing.M) {
 
 func ownPacts(t *testing.T) []contracts.ConsumerPact {
 	t.Helper()
-	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), egressPact(t), networkAccessPact(t), nodesControlPact(t)}
+	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), egressPact(t), nodesControlPact(t)}
 }
 
 func TestOwnPacts(t *testing.T) {
@@ -221,109 +215,6 @@ func egressPact(t *testing.T) contracts.ConsumerPact {
 		get(notHeld, protocol.LoginAbsent),
 	)
 }
-
-// --- qits-network-access: the node's tunnel -----------------------------------------------------
-
-func networkAccessPact(t *testing.T) contracts.ConsumerPact {
-	gm := contracts.MustReadGoldenMasters(t, networkaccessgoldenmasters.FS, "qits-network-access-service")
-	round := contracts.OnSchedule("the node tunnel round, every 5 min")
-	const client = "internal/edge.HTTPFetch"
-	// The provider records neither a caller nor the bearer; the mock still wants one.
-	header := map[string]string{"Authorization": "Bearer a-contract-test-bearer"}
-
-	file := gm.Pact(t, consumerName, nil, contracts.GoldenRow{
-		Trigger: round, State: "a joined node", OperationID: "getNodeTunnelAnswer", Client: client, RequestHeaders: header,
-		Consumes: []string{"peerId", "tunnelIp", "edge.publicKey", "edge.publicAddress", "edge.listenPort",
-			"edge.dnsAddress", "edge.tunnelCidr", "edge.mtu", "edge.domain"},
-		Call: func(ctx context.Context, base string, op contracts.Operation) error {
-			onNode, err := fs.ReadFile(networkaccessgoldenmasters.FS, "golden-masters/"+op.File)
-			if err != nil {
-				return err
-			}
-			w, host := &warnings{}, &node{tunnel: string(onNode)}
-			f := edge.NewTunnelFile(tlsFront(t, base)+"/network-access", op.Params["targetId"], t.TempDir(), host,
-				edge.HTTPFetch("application/json"), testBearer, nil, "", nil, slog.New(w))
-			f.Round(ctx)
-			if f.State() != "current" {
-				return fmt.Errorf("the answer is not the node's own tunnel: %s: %w", f.State(), w.err())
-			}
-			return nil
-		},
-	})
-
-	// The binary's download is written by hand: its golden master holds the body but
-	// not the ETag, and the runner installs a body only when the ETag is its SHA-256.
-	const announced = "an announced private edge"
-	op, err := gm.Operation(announced, "getNodeTunnel")
-	if err != nil {
-		t.Fatal(err)
-	}
-	recorded, err := gm.Answer(announced, "getNodeTunnel")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, ok := recorded.(string)
-	if !ok {
-		t.Fatalf("the recorded binary is a %T", recorded)
-	}
-	params := map[string]any{}
-	for k, v := range op.Params {
-		params[k] = v
-	}
-	digest := edge.Sha256([]byte(binary))
-	older := edge.Sha256([]byte("an older qits-node-tunnel"))
-	download := func(variant, onNode, installed string, status int, answer func(*consumer.V4ResponseBuilder)) contracts.Row {
-		return contracts.Row{
-			Trigger: round, State: announced, Params: params, OperationID: op.OperationID, Variant: variant, Client: client,
-			Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-				return i.WithRequest(consumer.Method(op.Method), op.Path, func(b *consumer.V4RequestBuilder) {
-					b.Header("Authorization", matchers.S(header["Authorization"]))
-					b.Header("If-None-Match", etag(onNode))
-				}).WillRespondWith(status, answer)
-			},
-			Call: func(ctx context.Context, base string) error {
-				w, host := &warnings{}, &node{digest: onNode}
-				edge.NewTunnelUpdate(tlsFront(t, base)+"/network-access", t.TempDir(), host,
-					edge.HTTPFetch("application/octet-stream"), testBearer, slog.New(w)).Check(ctx)
-				if host.installed != installed {
-					return fmt.Errorf("want %q installed, got %q: %w", installed, host.installed, w.err())
-				}
-				return w.err()
-			},
-		}
-	}
-	file.Rows = append(file.Rows,
-		// X-Qits-Version is not bound: the runner only logs it, and does without it.
-		download("(a newer binary)", older, digest, 200, func(b *consumer.V4ResponseBuilder) {
-			b.Header("ETag", etag(digest))
-			b.Body("application/octet-stream", []byte(binary))
-		}),
-		download("(the node's binary is current)", digest, "", 304, func(*consumer.V4ResponseBuilder) {}),
-	)
-	return file
-}
-
-// etag is exactly digest, quoted. Not matchers.S: pact-go would write its quotes escaped.
-func etag(digest string) matchers.Matcher {
-	return matchers.Term(`"`+digest+`"`, `^"`+digest+`"$`)
-}
-
-// node is the host's side of the tunnel: what it runs, and what was installed.
-type node struct{ digest, tunnel, installed string }
-
-func (n *node) Digest(context.Context) (string, bool) { return n.digest, true }
-func (n *node) Install(_ context.Context, sha string) runner.DockerResult {
-	n.installed = sha
-	return runner.DockerResult{}
-}
-func (n *node) Leave(context.Context) runner.DockerResult            { return runner.DockerResult{} }
-func (n *node) SharedWithAnotherRunner(context.Context) (bool, bool) { return false, true }
-func (n *node) ReadTunnel(context.Context) (string, bool)            { return n.tunnel, true }
-func (n *node) InstallTunnel(context.Context, string) runner.DockerResult {
-	return runner.DockerResult{}
-}
-func (n *node) RestoreTunnel(context.Context) runner.DockerResult    { return runner.DockerResult{} }
-func (n *node) PauseTunnel(context.Context, int) runner.DockerResult { return runner.DockerResult{} }
 
 // --- helpers ------------------------------------------------------------------------------------
 

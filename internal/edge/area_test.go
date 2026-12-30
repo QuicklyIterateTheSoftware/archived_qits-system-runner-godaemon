@@ -185,23 +185,6 @@ func TestResolversNeverWaitAndAreAskedOnTheAreasOwnGoroutine(t *testing.T) {
 	eq(t, 1, len(f.fake.callsWith("network inspect")), "asked once, then kept a minute")
 }
 
-// --- leaving the private network (qits-4390) ---------------------------------------------------
-
-func TestADecommissionReachesTheNodesTunnel(t *testing.T) {
-	f := newAreaFixture(t)
-	f.fake.prefix("docker ps", ok("r1\n"))
-	f.fake.prefix("docker run", ok("left\n"))
-	f.area.Start(bg)
-
-	f.area.LeaveNetwork(bg)
-
-	eq(t, 1, len(f.fake.callsWith("ps --format {{.Label \"qits.system.runner.process\"}} --filter label=qits.system.runner.process")), f.fake.recorded())
-	runs := f.fake.callsWith("docker run --rm --name qits-system-runner-node-tunnel-r1")
-	eq(t, 1, len(runs))
-	eq(t, "leave", runs[0][len(runs[0])-1])
-	check(t, strings.Contains(f.log.String(), "system-runner took its node off the private network: left"), f.log)
-}
-
 func TestTheStubIsReplacedWithoutTouchingTheStateDir(t *testing.T) {
 	f := newAreaFixture(t)
 	f.area.Start(bg)

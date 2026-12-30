@@ -411,57 +411,6 @@ func TestWhatCannotBeInstalled(t *testing.T) {
 	check(t, n.agent.load().Failed == nil)
 }
 
-func TestTheTunnelAndTheAgentTakeTurns(t *testing.T) {
-	n := newAgentNode(t)
-	tunnel := tunnelTurn{nodeHost: &turnHost{during: func() { n.agent.RoundSafely(bg) }}, turn: n.turn, now: func() time.Time { return n.at }}
-	for name, change := range map[string]func(){
-		"Install": func() { tunnel.Install(bg, "") }, "InstallTunnel": func() { tunnel.InstallTunnel(bg, "") }, "RestoreTunnel": func() { tunnel.RestoreTunnel(bg) },
-	} {
-		change()
-		n.agent.RoundSafely(bg)
-		eq(t, 0, len(n.asked), "not while the tunnel changes, nor right after: "+name)
-	}
-	n.at = n.at.Add(AgentEvery)
-
-	// The tunnel's change waits for the agent's round, and Close ends the wait of that.
-	n.answer = offers(false)
-	changed := make(chan struct{})
-	n.paused = func(n *agentNode) {
-		n.paused = nil
-		go func() {
-			(tunnelTurn{nodeHost: &turnHost{}, turn: n.turn, now: func() time.Time { return offered }}).Install(bg, "")
-			close(changed)
-		}()
-		select {
-		case <-changed:
-			t.Error("the tunnel changed during the agent's round")
-		case <-time.After(50 * time.Millisecond):
-		}
-		n.agent.Close()
-	}
-	n.agent.RoundSafely(n.agent.ctx)
-	select {
-	case <-changed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the tunnel waits on")
-	}
-}
-
-type turnHost struct {
-	nodeHost
-	during func()
-}
-
-func (h *turnHost) do() runner.DockerResult {
-	if h.during != nil {
-		h.during()
-	}
-	return ok("")
-}
-func (h *turnHost) Install(context.Context, string) runner.DockerResult       { return h.do() }
-func (h *turnHost) InstallTunnel(context.Context, string) runner.DockerResult { return h.do() }
-func (h *turnHost) RestoreTunnel(context.Context) runner.DockerResult         { return h.do() }
-
 func TestTheURLOfTheControlService(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://system.qits.example.eu":      "https://nodes.example.eu",

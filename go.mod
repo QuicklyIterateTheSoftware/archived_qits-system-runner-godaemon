@@ -4,11 +4,9 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.16
-	github.com/pact-foundation/pact-go/v2 v2.9.1
 	qits.wohlben.eu/qits-egress-golden-masters v0.20261228.235819
 	qits.wohlben.eu/qits-idp-golden-masters v0.20261228.175516
 	qits.wohlben.eu/qits-integrations-golib v0.20261230.93454
-	qits.wohlben.eu/qits-network-access-golden-masters v0.20261229.115509
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261230.93238
 	qits.wohlben.eu/qits-system-golden-masters v0.20261229.233724
 	qits.wohlben.eu/qits-system-golib v0.20261230.95607
@@ -18,6 +16,7 @@ require (
 	github.com/hashicorp/go-version v1.9.0 // indirect
 	github.com/hashicorp/logutils v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/pact-foundation/pact-go/v2 v2.9.1 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect

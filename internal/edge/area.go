@@ -36,14 +36,12 @@ import (
 type Area struct {
 	env      runner.Env
 	log      *slog.Logger
-	host     nodeHost
 	agents   AgentHost
 	turn     *hostTurn
 	platform *PlatformDNS
 	tunnel   *NodeTunnel
 	steady   *SteadyResolvers
 	node     *NodeResolvers
-	update   *TunnelUpdate
 	agent    *NodesAgent
 	sweep    *ConntrackSweep
 	checks   []runner.HealthCheck
@@ -58,14 +56,10 @@ type Area struct {
 type Options struct {
 	// ResolvConf is the runner's own resolv.conf: /etc/resolv.conf.
 	ResolvConf string
-	// Probe asks the tunnel's DNS: UDPAnswers.
+	// Probe asks the shared network's DNS: UDPAnswers.
 	Probe Probe
-	// Fetch is the download from network-access: HTTPFetch.
-	Fetch func(accept string) Fetch
 	// OwnImage is the image this runner's container runs, "" while it cannot be told.
 	OwnImage func(ctx context.Context) string
-	// TunnelHost replaces the helpers on the node (tests).
-	TunnelHost nodeHost
 	// AgentHost replaces the helpers for nodes-agent, and AgentService its control service (tests).
 	AgentHost    AgentHost
 	AgentService AgentService
@@ -81,9 +75,6 @@ func New(env runner.Env, o Options) *Area {
 	if o.ResolvConf == "" {
 		o.ResolvConf = ResolvConf
 	}
-	if o.Fetch == nil {
-		o.Fetch = HTTPFetch
-	}
 	if o.OwnImage == nil {
 		own := &ownImage{docker: env.Docker, self: selfContainer, log: log}
 		o.OwnImage = own.get
@@ -96,10 +87,6 @@ func New(env runner.Env, o Options) *Area {
 	a.tunnel = NewNodeTunnel(o.Probe, probeHost, o.ResolvConf, log)
 	a.steady = NewSteadyResolvers(a.tunnel.Resolvers, env.Clock, SteadyHold, log)
 	a.node = NewNodeResolvers(a.platform.Choice, a.steady.Get, env.Clock, log)
-	var host nodeHost = o.TunnelHost
-	if host == nil {
-		host = &dockerTunnelHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
-	}
 	bearer := func(ctx context.Context) (string, error) {
 		if env.Session == nil {
 			return "", runner.ErrNotConnected
@@ -107,8 +94,7 @@ func New(env runner.Env, o Options) *Area {
 		return env.Session.Bearer(ctx)
 	}
 	turn := &hostTurn{}
-	a.host, a.turn = host, turn // a pause takes its turn itself
-	host = tunnelTurn{nodeHost: host, turn: turn, now: env.Clock}
+	a.turn = turn
 	if o.AgentHost == nil {
 		o.AgentHost = &dockerAgentHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
 	}
@@ -119,40 +105,24 @@ func New(env runner.Env, o Options) *Area {
 	// Not sure counts as the platform host, which is updated last.
 	platformHost := func(ctx context.Context) bool { return a.platform.lookupSafely(ctx).Overlay }
 	a.agent = NewNodesAgent(s.RunnerID, "linux-"+runtime.GOARCH, s.StateDir, o.AgentHost, o.AgentService, platformHost, turn, env.Clock, nil, log)
-	networkAccess := NetworkAccessURL(s.URL)
-	a.update = NewTunnelUpdate(networkAccess, s.StateDir, host, o.Fetch("application/octet-stream"), bearer, log).
-		WithFile(NewTunnelFile(networkAccess, s.RunnerID, s.StateDir, host, o.Fetch("application/json"), bearer,
-			o.Probe, probeHost, nil, log))
 	a.sweep = NewConntrackSweep(env.Docker, o.OwnImage, s.RunnerID, o.Conntrack, log)
 	a.checks = []runner.HealthCheck{NetworkCheck(env.Docker, s.RunnerID), ResolversCheck(o.ResolvConf)}
 	return a
 }
 
-// Start runs the tunnel update and the conntrack sweep after an Ack; once per
+// Start runs the nodes-agent updater and the conntrack sweep after an Ack; once per
 // process, later calls change nothing.
 func (a *Area) Start(context.Context) {
-	a.update.Start()
 	a.agent.Start()
 	a.sweep.Start()
 	a.refresh()
 }
 
-// Stop ends the area's goroutines; a tunnel round under way finishes, and so does an
-// installation of nodes-agent.
+// Stop ends the area's goroutines; an installation of nodes-agent under way finishes.
 func (a *Area) Stop() {
 	a.agent.Close()
-	a.update.Close()
 	a.sweep.Close()
 	a.cancel()
-}
-
-// LeaveNetwork takes the node off the private network when the target is
-// deleted (qits-4390): the dispatcher calls it last on decommission. The
-// decommission may have ended ctx already; the leave is bounded by LeaveWait
-// and docker's deadlines instead, and returns within about a minute plus them.
-func (a *Area) LeaveNetwork(ctx context.Context) {
-	a.agent.Close() // a round of the tunnel may wait for its turn; nodes-agent itself stays on the node
-	a.update.Leave(context.WithoutCancel(ctx))
 }
 
 // SuccessorNetworking is how a successor runner container is networked

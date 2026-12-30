@@ -957,11 +957,7 @@ func (d *Domain) warnOffNetwork(off map[string][]string) {
 }
 
 // nodesDNS is the shared network's resolver address (edge: NodesDNSAddress).
-// tunnelDNS is the old node tunnel's resolver address (edge: TunnelDNSAddress).
-const (
-	nodesDNS  = "10.231.0.1"
-	tunnelDNS = "100.96.0.1"
-)
+const nodesDNS = "10.231.0.1"
 
 func (d *Domain) warnStale(stale map[string]bool, choice string) {
 	d.mu.Lock()
@@ -981,11 +977,8 @@ func (d *Domain) warnStale(stale map[string]bool, choice string) {
 	}
 	d.mu.Unlock()
 	which := "qits-dns"
-	switch choice {
-	case nodesDNS:
+	if choice == nodesDNS {
 		which = "nodes network"
-	case tunnelDNS:
-		which = "node tunnel"
 	}
 	sort.Strings(warn)
 	for _, id := range warn {

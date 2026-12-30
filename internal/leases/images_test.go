@@ -19,7 +19,7 @@ import (
 // EstateReconcileTest's stale resolvers (qits-2091, qits-2269) and its pulls
 // and warm images (qits-1692).
 
-var tunnel = []string{"100.96.0.1", "192.168.188.1"}
+var tunnel = []string{"10.231.0.1", "192.168.188.1"}
 
 // resolvers is the edge's node resolvers, changed as the tunnel comes and goes.
 type resolvers struct {
@@ -52,7 +52,7 @@ func TestAWorkspaceLeaseStillOnBridgeIsStaleWhateverItsResolversAndClearsOnTheLe
 	fx.converge(workspace(l1, h1))
 	run := fx.runsOf(lease(l1))[0]
 	dns := indexOfArg(run, "--dns")
-	eq(t, []string{"--dns", "100.96.0.1", "--dns", "192.168.188.1"}, run[dns:dns+4])
+	eq(t, []string{"--dns", "10.231.0.1", "--dns", "192.168.188.1"}, run[dns:dns+4])
 	c := fx.node.get(lease(l1))
 	c.dns = nil
 	if !fx.look()[l1].ResolversStale {
@@ -127,7 +127,7 @@ func TestALeaseCreatedWhileTheTunnelWasSilentIsReportedStaleOnceAndRecreatedOnly
 		}
 		fx.converge(workspace(l1, h1))
 	}
-	warned := "system-runner's lease " + l1 + " runs without the node tunnel resolver although 100.96.0.1 answers"
+	warned := "system-runner's lease " + l1 + " runs without the nodes network resolver although 10.231.0.1 answers"
 	if strings.Count(fx.logs.String(), warned) != 1 || strings.Count(fx.logs.String(), "level=WARN") != 1 {
 		t.Fatal(fx.logs)
 	}
@@ -150,7 +150,7 @@ func TestALeaseCreatedWhileTheTunnelWasSilentIsReportedStaleOnceAndRecreatedOnly
 		t.Fatal(calls)
 	}
 	dns := indexOfArg(runs[1], "--dns")
-	eq(t, []string{"--dns", "100.96.0.1", "--dns", "192.168.188.1"}, runs[1][dns:dns+4])
+	eq(t, []string{"--dns", "10.231.0.1", "--dns", "192.168.188.1"}, runs[1][dns:dns+4])
 	if !strings.Contains(strings.Join(runs[1], " "), "qits.system.runner.generation=1") {
 		t.Fatal(runs[1])
 	}
