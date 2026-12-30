@@ -107,10 +107,15 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	if last != nil {
 		data["configuredStamp"], data["gateway"] = last.Stamp, last.Gateway
 	}
+	written, writtenArts := a.written, a.writtenArts
+	if a.guest.on && a.guest.routes { // the agent writes them; what this runner knows is where its own leases go
+		arts := a.leaseArtifacts["QITS_MAVEN_REPOSITORY_URL"]
+		written, writtenArts = &a.leaseGit, &arts
+	}
 	switch {
-	case a.written == nil && a.gitReach.last != unknownTimedOut:
+	case written == nil && a.gitReach.last != unknownTimedOut:
 		data["routing"] = "unwritten"
-	case a.written != nil && *a.written != "":
+	case written != nil && *written != "":
 		data["routing"] = "mirror"
 	case a.gitReach.last == unknownTimedOut:
 		data["routing"] = unknownTimedOut
@@ -128,7 +133,7 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	data["artifacts"] = map[string]any{
 		"on":     wanted.Artifacts,
 		"ready":  wanted.Artifacts && current && key == a.artifactsReach.reachedFor,
-		"routed": a.writtenArts != nil && *a.writtenArts != "",
+		"routed": writtenArts != nil && *writtenArts != "",
 	}
 	var buildGateway any
 	if last != nil && last.BuildGateway != "" {

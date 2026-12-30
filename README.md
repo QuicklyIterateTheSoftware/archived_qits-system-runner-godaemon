@@ -325,13 +325,17 @@ mirror of a node", has the steps), and off by default. The two agree by Docker's
 | the volume `qits-system-runner-mirror-hold-<id8>`, label `qits.nodes.mirror.until` | the agent | the mirror is replaced now: no image build begins until then |
 
 - **While the agent has it,** the runner makes, starts, stops, replaces and resets no mirror, and writes neither `release-waits`
-  nor `mirror-stopped`: the agent does. The runner goes on writing `gitconfig` and `artifacts.env`, sees to the networks whose gateways
-  the mirror binds, and keeps the image it would run itself on the node.
+  nor `mirror-stopped`: the agent does. The runner sees to the networks whose gateways the mirror binds, and keeps the image it would
+  run itself on the node.
+- **`gitconfig` and `artifacts.env`** are the agent's as well once its container has the label `qits.nodes.mirror.routes` (nodes-80), as it
+  empties them before it stops the mirror. The runner then only routes its own leases, and writes both anew when it has the mirror back.
+  With an agent from before, whose container has no such label, it goes on writing them.
 - **Before it makes way,** it ends a hold or a swap of its own that has begun. A wait for an idle moment is given up.
 - **The way back:** once no container of the agent is there, the next look (15 seconds at most) starts the runner's mirror on the same data.
 - **A reset** asked of this runner waits, with the reason in `resetWaits`, and is done when it has the mirror back.
 - **When docker does not say** whose the mirror is, nothing is changed.
-- **A decommission** leaves the agent's mirror and its data, but takes the networks, and with them the addresses.
+- **A decommission** leaves the agent's mirror and its data, but takes the networks, and with them the addresses. The agent makes both
+  again with the same ones within seconds, since nodes-80.
 - **An older runner** leaves the agent's container alone, as one that is not its own, but routes nothing to it: its releases wait. Switch
   the node back before you put an older runner there.
 - **To see it:** the `nodeMirror` health check has `manager: agent`.

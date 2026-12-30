@@ -305,8 +305,13 @@ func (a *Area) writtenOf(f RoutingFile) *string {
 
 // writeIfChanged writes content unless this process already wrote exactly
 // that and nothing may have written over it. True when the file holds content
-// afterwards; also when only a second write of the same content failed.
+// afterwards; also when only a second write of the same content failed. An
+// agent that has the mirror writes them itself (nodes-80): this runner's own
+// leases go to the mirror all the same.
 func (a *Area) writeIfChanged(ctx context.Context, f RoutingFile, content string) bool {
+	if a.agentRoutes() {
+		return true
+	}
 	a.mu.Lock()
 	w := a.writtenOf(f)
 	same := w != nil && *w == content
