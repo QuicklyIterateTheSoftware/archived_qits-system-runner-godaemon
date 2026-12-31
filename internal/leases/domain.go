@@ -291,9 +291,10 @@ func (d *Domain) Running(ctx context.Context) ([]runner.LeaseID, error) {
 	return out, nil
 }
 
-// OnAck keeps the Ack and, off the caller, makes the node volumes (owned and
-// the git routing), retires the CI caches, reads the runner's own image and
-// pre-pulls what the kept estate runs. Java: onAck, prePull, retireCiCaches.
+// OnAck keeps the Ack and, off the caller, retires the CI caches, reads the
+// runner's own image and pre-pulls what the kept estate runs. Node Docker
+// volumes are no longer pre-created on Ack (qits-5999): components store files
+// under /srv/<project>/<component>/ instead of Docker volumes.
 func (d *Domain) OnAck(_ context.Context, ack protocol.Ack) error {
 	d.mu.Lock()
 	d.ack = ack
@@ -307,12 +308,6 @@ func (d *Domain) OnAck(_ context.Context, ack protocol.Ack) error {
 	d.pulls.NewSession()
 	d.background(func(ctx context.Context) {
 		d.ownImage(ctx)
-		driver := d.env.Docker.Driver
-		for _, node := range append(d.volumes.Owned(), d.volumes.NodeGit()) {
-			if made := d.volumes.EnsureNode(ctx, driver, node, d.env.Docker.Deadline); !made.OK {
-				d.log.Warn(fmt.Sprintf("system-runner could not create %s: %s", node, made.Detail))
-			}
-		}
 		d.retireCICaches(ctx)
 		d.prePull(ctx, kept)
 	})
