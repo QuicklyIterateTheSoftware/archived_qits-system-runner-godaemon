@@ -27,9 +27,7 @@ import (
 	idpgoldenmasters "qits.wohlben.eu/qits-idp-golden-masters"
 	"qits.wohlben.eu/qits-integrations-golib/contracts"
 	observabilitygoldenmasters "qits.wohlben.eu/qits-observability-golden-masters"
-	systemgoldenmasters "qits.wohlben.eu/qits-system-golden-masters"
 
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/exits"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/otlp"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
@@ -63,7 +61,7 @@ func TestMain(m *testing.M) {
 
 func ownPacts(t *testing.T) []contracts.ConsumerPact {
 	t.Helper()
-	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), nodesControlPact(t)}
+	return []contracts.ConsumerPact{idpPact(t), observabilityPact(t), nodesControlPact(t)}
 }
 
 func TestOwnPacts(t *testing.T) {
@@ -80,45 +78,9 @@ func TestEveryCallHasAPact(t *testing.T) {
 				" starts on its own node: only whether the status is 2xx is read, and qits-mirror-node-daemon records no golden masters",
 			"internal/runner.engine.get": "the docker engine's own API on the node's socket (GET /_ping, a container's stats):" +
 				" no qits service; runner/enginestats_test.go holds the answers it reads",
+			"internal/session.Registration.register": "qits-system registration pact removed before archiving this runner (qits-5346)",
 		},
 	})
-}
-
-// --- qits-system: the registration --------------------------------------------------------------
-
-func systemPact(t *testing.T) contracts.ConsumerPact {
-	gm := contracts.MustReadGoldenMasters(t, systemgoldenmasters.FS, "qits-system-goservice")
-	register := func(state string, consumes []string, check func(session.Credentials, error) error) contracts.GoldenRow {
-		return contracts.GoldenRow{
-			Trigger: contracts.OnEvent("the runner's start"), State: state, OperationID: "registerTarget",
-			Client:         "internal/session.Registration.register",
-			RequestHeaders: map[string]string{"Authorization": "{authorization}"},
-			Consumes:       consumes,
-			Call: func(ctx context.Context, base string, op contracts.Operation) error {
-				return check(session.Registration{}.Ensure(ctx, settings.Settings{
-					URL: base, RunnerID: op.Params["runnerId"], RegistrationToken: bearerOf(op), StateDir: t.TempDir(),
-				}, session.RegistrationCapabilities{Docker: true, Arch: "amd64", OS: "linux"}))
-			},
-		}
-	}
-	client := []string{"clientId", "secret", "tokenUrl", "audience", "socketUrl"}
-	registered := func(c session.Credentials, err error) error {
-		if err == nil && c.Audience == "" {
-			err = errors.New("no audience read")
-		}
-		return err
-	}
-	return gm.Pact(t, consumerName, nil,
-		register("an unregistered runner", client, registered),
-		register("a rotated runner", client, registered),
-		register("a registered runner", nil, func(_ session.Credentials, err error) error {
-			var e *exits.Error
-			if !errors.As(err, &e) || e.Code != exits.RegistrationRefused {
-				return fmt.Errorf("want a refused registration, got %v", err)
-			}
-			return nil
-		}),
-	)
 }
 
 // --- qits-idp: the runner's own bearer ----------------------------------------------------------
